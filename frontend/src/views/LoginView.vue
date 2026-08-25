@@ -36,7 +36,7 @@ async function handleLogin() {
         >
           M
         </div>
-        <h1 class="text-xl font-semibold text-slate-800">登录 MediZJ</h1>
+        <h1 class="text-xl font-semibold text-slate-800">登录 MedicalMind</h1>
         <p class="mt-2 text-sm text-slate-500">输入用户名即可登录，首次使用会自动创建账号</p>
       </div>
       <form class="space-y-4" @submit.prevent="handleLogin">

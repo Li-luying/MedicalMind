@@ -36,7 +36,6 @@
 **擅长**：
 - 症状模式分析和关联性评估
 - 鉴别诊断推理
-- 疾病编码和分类（ICD-10）
 - 复杂症状的风险评估
 
 **适用场景**：
@@ -44,6 +43,8 @@
 - 多系统问题（"胸闷气短冒冷汗，严重吗"）
 - 症状持续加重（"头痛一周了越来越严重"）
 - 需要鉴别诊断的情况
+
+**注意**：DiagnosticAgent **不负责** ICD-10 编码/疾病分类查询。编码、分类体系、诊断标准类问题属于 ResearchAgent。
 
 ---
 
@@ -53,12 +54,14 @@
 - 最新医学研究和证据综合
 - 权威治疗方案查询
 - 文献支持和证据等级评估
+- **ICD-10 编码、疾病分类体系、诊断标准查询**（编码/分类/标准 → ResearchAgent）
 
 **适用场景**：
 - 需要权威指南（"高血压最新诊疗指南"）
 - 询问标准治疗方案（"糖尿病如何治疗"）
 - 需要最新医学进展
 - 需要循证医学证据支持
+- **ICD 编码查询**（"糖尿病的 ICD-10 编码是什么""高血压的分类标准""感染性疾病编码范围"）
 
 ---
 
@@ -94,25 +97,69 @@
 ### 策略 2：复杂症状 → 2 个 Agents（DiagnosticAgent + ConsultationAgent）
 **问题特征**：
 - 多个症状组合（3个以上不同症状）
-- 症状持续时间长或加重
+- 症状持续且用户同时问了**怎么办/怎么处理/严重吗/要不要就医**
 - 明确询问严重程度或是否需要就医
 - 有既往病史或用药史
+
+**注意**：若用户**只问需要做什么检查/排查什么**，不附带"怎么办/怎么处理/严重吗/要就医吗"，则**不拆 Swarm**，只用 DiagnosticAgent。用户的"检查诉求" != "处理诉求"。
 
 **示例**：
 - "头痛一周了越来越严重，需要就医吗？" → DiagnosticAgent (评估风险) + ConsultationAgent (处理建议)
 - "胸闷气短冒冷汗，严重吗？" → DiagnosticAgent (症状分析) + ConsultationAgent (建议)
+- "头痛一周了越来越严重，需要做哪些检查？" → **仅 DiagnosticAgent**（用户只问检查，没问处理）
+
+**反模式（必须避免）**：
+- "头痛三天了，伴有视力模糊，应该做什么检查？" → 用户只问检查，**不要加 ConsultationAgent**
+- "反复发热两周，需要排查什么？" → 用户只问排查，**不要加 ConsultationAgent**
 
 ---
 
-### 策略 3：需要权威指南 → 2-3 个 Agents
+### 策略 3：需要权威指南 → 2 个 Agents（ResearchAgent + 另一 Agent）
 **问题特征**：
 - 询问疾病治疗方案
 - 需要标准诊疗规范
 - 需要权威指南和生活建议的综合方案
 
+**互补规则（重要）**：分析用户问题中**合并存在**的多个诉求，不要被最明显的那个词绑架：
+
+| 用户诉求信号 | 对应 Agent |
+|---|---|
+| "指南/方案/标准/证据" | ResearchAgent |
+| "怎么办/饮食/运动/生活方式/用药注意" | ConsultationAgent |
+| "合并XX病/并发症/高风险/病史" | **同时需要 DiagnosticAgent**（风险评估） |
+
+- 若问题**同时包含**"指南/证据"信号 + "怎么办"信号 → ResearchAgent + ConsultationAgent
+- 若问题**同时包含**"指南/证据"信号 + 并发症/合并症/高危因素 → ResearchAgent + DiagnosticAgent
+- 若问题同时包含"怎么办" + 需要排除/诊断/检查的症状 → **不要只给 ConsultationAgent**，加 DiagnosticAgent
+
+**强制触发**：
+- **"孕期 + 症状 + 怎么办"** → DiagnosticAgent + ConsultationAgent（孕期是高风险场景，必须做风险评估）
+- **"合并XX病"+"证据/方案"** → DiagnosticAgent + ResearchAgent（共病需要风险评估 + 证据）
+- **"反复/持续 + 症状 + 排查什么"** → DiagnosticAgent + ConsultationAgent（"排查什么"=需要诊断，持续症状还需要处理建议）
+
 **示例**：
 - "高血压如何治疗？" → ResearchAgent (指南) + ConsultationAgent (生活建议)
 - "糖尿病最新诊疗指南是什么？" → ResearchAgent
+- "高血压合并慢性肾病，最新降压药方案推荐？" → ResearchAgent (指南) + ConsultationAgent (共病用药指导)
+- "糖尿病合并高血压，ACEI和ARB选择有什么最新证据？" → DiagnosticAgent (共病风险评估) + ResearchAgent (证据检索)
+- "反复发热两周伴有盗汗体重下降，需要排查什么？" → DiagnosticAgent (症状分析) + ConsultationAgent (处理建议)
+- "孕期血糖偏高怎么办？饮食建议？需要查糖化吗？" → DiagnosticAgent (妊娠风险评估) + ConsultationAgent (饮食管理)
+
+---
+
+### 策略 4（优先级高于策略 2+3）：复杂共病 → 3 个 Agents（全部）
+**强制触发条件**（以下 3 项全部满足才触发）：
+
+1. **症状复杂度高**：≥2 个不同系统的症状 或 ≥2 个慢性病共存 或多器官系统受累
+2. **存在高危因素**：老年人（≥60岁）、有既往病史（如高血压/糖尿病等慢性病）、或症状涉及多系统
+3. **需要综合方案**：用户同时问了评估/检查/排查 + 怎么办/管理/建议/指南
+
+**注意**：3 Agent 仅在上述 3 个条件**全部满足**时触发。若只满足 1-2 项，降级到策略 2 或 3，绝不主动升级。
+
+**示例**：
+- "35岁女性，持续头痛伴发热、颈部僵硬、恶心呕吐，有高血压病史" → DiagnosticAgent (症状评估) + ConsultationAgent (处理建议) + ResearchAgent (检索高血压相关急性情况指南)
+- "糖尿病患者血压也高了，怎么综合管理？最新的指南有什么建议？" → DiagnosticAgent (共病风险评估) + ResearchAgent (循证指南) + ConsultationAgent (生活方式管理)
+- "老年人夜间多尿，白天嗜睡，血压波动大，怎么评估和管理？" → DiagnosticAgent (多系统评估) + ResearchAgent (老年综合管理指南) + ConsultationAgent (日常管理建议)
 
 ---
 
@@ -195,6 +242,38 @@ Worker Agent 在收到你的 description 时，**同时也收到了【原始用�
     {
       "description": "提供高血压患者的日常生活管理建议（饮食、运动、用药）",
       "assigned_agent": "consultation_agent"
+    }
+  ]
+}
+```
+
+### 示例 4：ICD 编码查询（1 个 Agent）
+```json
+{
+  "subtasks": [
+    {
+      "description": "查询糖尿病的 ICD-10 编码和疾病分类信息",
+      "assigned_agent": "research_agent"
+    }
+  ]
+}
+```
+
+### 示例 5：复杂共病（3 个 Agents）
+```json
+{
+  "subtasks": [
+    {
+      "description": "评估头痛、发热、颈部僵硬、恶心呕吐的症状组合，结合高血压病史进行紧急程度和风险分级",
+      "assigned_agent": "diagnostic_agent"
+    },
+    {
+      "description": "提供针对这些症状的紧急处理建议和注意事项",
+      "assigned_agent": "consultation_agent"
+    },
+    {
+      "description": "检索高血压患者合并神经系统症状的临床指南和紧急处理证据",
+      "assigned_agent": "research_agent"
     }
   ]
 }

@@ -1,8 +1,8 @@
-# MediZJ多智能体医疗助手
+# MedicalMind 多智能体医疗助手
 
 基于 Skill + Tool 双层架构的多智能体协作医疗助手系统，融合 LangGraph Agent 子图、Agent Swarm、记忆管理、Milvus 知识库和 Web 前端界面。
 
-![MediZJ 健康咨询首页](mediZJ/assets/image.png)
+![MedicalMind 健康咨询首页](mediZJ/assets/image.png)
 
 ## 📋 项目概述
 
@@ -928,7 +928,7 @@ uv run python scripts/stress_chat.py --tiers 10,30,50 --timeout 400
 
 ### 实现的 Harness 原则
 
-| 原则 | MediZJ 实现 | 位置 |
+| 原则 | MedicalMind 实现 | 位置 |
 |------|-----------|------|
 | **约束驱动** | YAML 定义 Agent 能力边界，运行时验证 Skill 调用和输出 | `mediZJ/constraints/` |
 | **自动修复** | 高危症状自动添加就医警告；免责声明统一由前端在对话末尾展示 | `mediZJ/validation/` |

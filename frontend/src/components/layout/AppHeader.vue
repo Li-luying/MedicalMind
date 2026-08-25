@@ -27,7 +27,7 @@ const title = computed(() => {
   if (name === 'ChatSession') {
     return chatStore.sessionTitle || '健康咨询'
   }
-  return pageTitles[name] || 'MediZJ'
+  return pageTitles[name] || 'MedicalMind'
 })
 
 const portalLabel = computed(() => (route.meta.portal === 'o' ? '运营端' : '用户端'))

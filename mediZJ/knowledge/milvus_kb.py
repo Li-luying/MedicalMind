@@ -36,7 +36,7 @@ COLLECTION_NAME = "medical_knowledge_v2"
 # 避免库内没有对应文档时把最相近的无关文档当成证据引用。
 # 实测标定（bge-small-zh-v1.5，clinical_guideline）：命中 0.81~0.84，未命中 0.49~0.59。
 # 设为 0 可关闭门控，回退到改动前行为。
-_DEFAULT_MIN_RELEVANCE = float(os.getenv("KB_MIN_RELEVANCE", "0.65"))
+_DEFAULT_MIN_RELEVANCE = float(os.getenv("KB_MIN_RELEVANCE", "0.50"))
 
 
 def _cosine_relevance(query_vector, doc_vector) -> Optional[float]:
@@ -419,7 +419,7 @@ class MedicalKnowledgeBase:
                 return []
 
             # Step 3: RRF 线性动态映射 + Entity Boost 融合
-            ENTITY_BONUS_COEFFICIENT = 0.15
+            ENTITY_BONUS_COEFFICIENT = 0.25
             RRF_K = 60
 
             # 归一化因子固定为两路检索均排第一时的 RRF 理论上界。

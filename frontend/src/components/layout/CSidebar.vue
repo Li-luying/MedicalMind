@@ -207,7 +207,7 @@ watch(
           M
         </div>
         <div class="min-w-0">
-          <div class="text-sm font-semibold text-white leading-tight">MediZJ</div>
+          <div class="text-sm font-semibold text-white leading-tight">MedicalMind</div>
           <div class="text-[11px] text-slate-400 mt-0.5">健康咨询助手</div>
         </div>
       </div>
@@ -355,6 +355,6 @@ watch(
     </div>
 
     <!-- 版本信息 -->
-    <div class="px-3 pb-3 text-xs text-slate-600">MediZJ Agent Swarm v0.1.0</div>
+    <div class="px-3 pb-3 text-xs text-slate-600">MedicalMind v0.1.0</div>
   </aside>
 </template>

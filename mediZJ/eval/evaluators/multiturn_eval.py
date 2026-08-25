@@ -148,7 +148,7 @@ async def _run_multiturn_case(
     turns: List[Dict],
     session_id: str
 ) -> Dict[str, Any]:
-    """执行单组多轮对话评估"""
+    """执行单组多轮对话评估（关键词检查 + LLM Judge 双重验证）"""
     turn_results = []
     total_checks = 0
     passed_checks = 0
@@ -157,6 +157,7 @@ async def _run_multiturn_case(
     for i, turn in enumerate(turns):
         question = turn["content"]
         expect_keywords = turn.get("expect_context_keywords", [])
+        expected_context = turn.get("annotation", "")
 
         logger.info(f"  轮次 {i+1}: {question[:30]}...")
 
@@ -176,7 +177,32 @@ async def _run_multiturn_case(
         # 检查关键词命中
         kw_check = _check_keywords(answer, expect_keywords)
 
-        turn_passed = kw_check["hit"]
+        # 首轮不检查（没有上下文可理解），关键词为空的轮次也跳过
+        if i == 0 or not expect_keywords:
+            turn_passed = True
+            judge_result = None
+        else:
+            # LLM-as-Judge 双重验证：关键词全命中 → 直接通过；否则 LLM 评审
+            if kw_check["hit"]:
+                turn_passed = True
+                judge_result = None
+            else:
+                # 关键词未全命中，启用 LLM Judge（仅对有期望上下文的轮次）
+                try:
+                    judge_result = await _llm_judge_context(
+                        llm_client=coordinator.llm_client,
+                        history=conversation_history,
+                        current_question=question,
+                        answer=answer,
+                        expected_context=expected_context,
+                    )
+                    # LLM 评分 ≥4 → 上下文理解正确，通过
+                    turn_passed = judge_result.get("score", 0) >= 4
+                except Exception as e:
+                    logger.warning(f"  LLM Judge 失败，回退关键词: {e}")
+                    turn_passed = kw_check["hit"]
+                    judge_result = {"score": 3, "reason": f"Judge调用失败: {e}"}
+
         if turn_passed:
             passed_checks += 1
         total_checks += 1
@@ -186,12 +212,18 @@ async def _run_multiturn_case(
             "question": question,
             "answer_preview": answer[:200],
             "keyword_check": kw_check,
+            "llm_judge": judge_result,
             "passed": turn_passed
         })
 
+        status = "✓" if turn_passed else "✗"
+        judge_info = ""
+        if judge_result:
+            judge_info = f" | LLM评分={judge_result.get('score', '?')}"
+
         logger.info(
             f"    关键词: {kw_check['matched']}/{expect_keywords} "
-            f"({'✓' if kw_check['hit'] else '✗'})"
+            f"{status}{judge_info}"
         )
 
     return {

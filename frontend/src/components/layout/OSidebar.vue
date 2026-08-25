@@ -55,7 +55,7 @@ async function handleLogout() {
           O
         </div>
         <div class="min-w-0">
-          <div class="text-sm font-semibold text-white leading-tight">MediZJ 运营端</div>
+          <div class="text-sm font-semibold text-white leading-tight">MedicalMind 运营端</div>
           <div class="text-[11px] text-slate-400 mt-0.5">平台管理与观测</div>
         </div>
       </div>
@@ -116,6 +116,6 @@ async function handleLogout() {
       </div>
     </div>
 
-    <div class="px-3 pb-3 text-xs text-slate-500">MediZJ Agent Swarm v0.1.0</div>
+    <div class="px-3 pb-3 text-xs text-slate-500">MedicalMind v0.1.0</div>
   </aside>
 </template>
