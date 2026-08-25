@@ -775,7 +775,7 @@ def build_supervisor_graph(
             subgraph = build_agent_subgraph(
                 worker=worker,
                 tool_registry=tool_registry,
-                max_iterations=worker.config.get('max_iterations', 10),
+                max_iterations=worker.config.get('max_iterations', 5),
                 max_tool_calls=2,
                 on_thinking=worker.on_thinking,
                 on_tool_step=worker.on_tool_step,
@@ -985,17 +985,18 @@ def build_supervisor_graph(
                         data={"token": reference_text, "is_final": True},
                     ))
 
-        # 合并子会话到主会话
+        # 保存综合回复到主会话（用户真实看到的回答，与单 Agent / 闲聊对齐）
+        await coordinator.short_term_memory.add_message(
+            session_id=session_id,
+            role="assistant",
+            content=final_answer,
+        )
+
+        # 清理 Worker 子会话（综合回复已保存，子会话不再需要）
         for agent_id, contribs in contributions.items():
             for contrib in contribs:
                 sub_session_id = f"{session_id}:{agent_id}:{contrib.get('subtask_id', '')}"
-                answer = contrib["result"].get("answer", "")
-                coordinator.short_term_memory.merge_sub_session(
-                    main_session_id=session_id,
-                    sub_session_id=sub_session_id,
-                    summary_text=f"[{agent_id}] {answer}" if answer else "",
-                    role="assistant",
-                )
+                coordinator.short_term_memory.clear_session(sub_session_id)
 
         # 保存用户问题到主会话
         await coordinator.short_term_memory.add_message(

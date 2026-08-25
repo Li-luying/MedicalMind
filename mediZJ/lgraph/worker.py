@@ -301,7 +301,7 @@ def create_worker(
         raise ValueError(f"未知 Worker agent_id: {agent_id}")
 
     default_config = {
-        "max_iterations": 5,
+        "max_iterations": 3,
         "temperature": {"consultation_agent": 0.8}.get(agent_id, 0.7),
     }
     return Worker(

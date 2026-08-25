@@ -64,7 +64,6 @@ class LeadAgent:
     - 不分配任务给特定 Agent
     - 不控制 Worker 行为
     """
-
     def __init__(self, llm_client: Optional[LLMClient] = None,
                  questionnaire_manager: Optional[Any] = None):
         self.agent_id = "lead_agent"

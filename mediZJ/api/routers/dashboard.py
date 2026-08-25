@@ -32,7 +32,7 @@ async def health_check():
     try:
         from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
         kb = MedicalKnowledgeBase()
-        knowledge_base_ready = kb.collection is not None
+        knowledge_base_ready = kb.milvus_client.has_collection(kb.collection_name)
     except Exception:
         pass
 
