@@ -349,6 +349,38 @@ cd frontend && npm install && npm run dev
 python mediZJ/main.py
 ```
 
+### Docker Compose 一键启动（推荐）
+
+项目已提供 Docker Compose 部署，前端、后端和 Redis 只需一条命令启动。当前应用使用 Milvus Lite（文件型）和 SQLite 持久化业务数据，Redis 用于存储短期记忆中的工作记忆与压缩历史摘要。Docker 镜像默认使用 CPU-only PyTorch，不需要本机安装 CUDA 或配置 GPU。
+
+前置条件：安装并启动 Docker Desktop，并准备好 `.env` 中的 LLM 配置。
+
+```bash
+# 首次使用
+cp .env.example .env
+# 编辑 .env，至少填写 LLM_API_KEY、LLM_BASE_URL 和 LLM_MODEL_NAME
+# Compose 默认使用 Redis：SHORT_TERM_MEMORY_STORAGE=redis
+
+# 一键构建并后台启动
+./scripts/start.sh
+```
+
+也可以直接执行 Compose 命令：
+
+```bash
+docker compose up --build -d
+```
+
+启动后访问：
+
+- Web：<http://localhost:5173>
+- API 文档：<http://localhost:8000/docs>
+- 查看状态：`docker compose ps`
+- 查看日志：`docker compose logs -f backend frontend`
+- 停止服务：`./scripts/stop.sh`
+
+首次启动会自动下载 Embedding 模型，并将仓库内置医学知识文档导入 Milvus Lite；后续启动检测到已有数据后会跳过导入。Redis 数据通过 `redis_data` 卷持久化，Milvus Lite 数据通过 `milvus_data` 卷持久化，模型缓存、会话数据库和上传文件也会保留。执行 `docker compose down` 不会删除这些数据。若需要关闭自动导入，可在 `.env` 中设置 `KNOWLEDGE_AUTO_IMPORT=false`。
+
 ## 📦 项目结构
 
 ```
@@ -749,17 +781,17 @@ EVOLUTION_TRUSTED_DOMAINS=                # 可信域名白名单（逗号分隔
 
 **配置**：
 ```python
-# 方式1: 内存存储（默认，无需配置）
+# 方式1: 内存存储（适合本地调试）
 from mediZJ.memory.short_term import ShortTermMemory
 memory = ShortTermMemory(storage_type="memory")
 
-# 方式2: Redis持久化（可选）
+# 方式2: Redis持久化（Docker Compose 默认启用）
 memory = ShortTermMemory(storage_type="redis", redis_config={"host": "localhost", "port": 6379})
 ```
 
 **存储方式**：
-- **内存**（默认）：无需配置，保留时间 60 分钟（ttl_seconds=3600，memory/redis 均生效，周期性过期清理）
-- **Redis**（可选）：通过 `redis_config` 参数传入配置，支持持久化
+- **内存**：无需配置，保留时间 60 分钟（`ttl_seconds=3600`）
+- **Redis**：通过 `SHORT_TERM_MEMORY_STORAGE=redis` 启用，连接参数读取 `REDIS_HOST`、`REDIS_PORT`、`REDIS_DB` 和 `REDIS_PASSWORD`，支持持久化
 - 存储容量：累积消息，写入时熵驱动压缩
 
 **智能压缩（写时增量压缩）**：
@@ -867,7 +899,7 @@ Memory turn summary — short_term=5 msgs | personal=1 items saved | mem0=PASS
 **注意事项**：
 
 - 未设置 `MEM0_API_KEY` 时，系统会优雅降级，仅使用短期记忆和个人档案
-- 短期记忆默认使用内存存储，无需配置 Redis
+- 短期记忆由 `SHORT_TERM_MEMORY_STORAGE` 控制；Docker Compose 默认使用 Redis，未配置环境变量的本机调试仍使用内存
 - 个人档案始终可用（本地 SQLite，无外部依赖）
 
 ## 🚦 并发与压测

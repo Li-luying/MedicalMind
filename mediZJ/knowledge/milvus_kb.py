@@ -293,7 +293,12 @@ class MedicalKnowledgeBase:
             data.append(entry)
 
         self.milvus_client.insert(self.collection_name, data)
-        logger.info(f"Successfully added {len(data)} chunks")
+        # The seed import runs in a short-lived bootstrap process and the API
+        # starts in a new process afterwards. Explicitly flush so Milvus Lite
+        # persists both the rows and the native BM25 statistics before the
+        # bootstrap process exits.
+        self.milvus_client.flush(self.collection_name)
+        logger.info(f"Successfully added and flushed {len(data)} chunks")
 
         # 完全删除了原来庞大的库内 query 全量拉取并 fit/save 离线 pkl 的代码，彻底根治延迟高/崩溃隐患
 

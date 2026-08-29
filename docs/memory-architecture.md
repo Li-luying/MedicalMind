@@ -404,7 +404,11 @@ MEM0_API_KEY=                 # Mem0 长期记忆服务（可选）
 EMBEDDING_MODEL_NAME=BAAI/bge-small-zh-v1.5  # 共享 embedding 模型
 
 # 短期记忆
-# TTL 默认 3600s，在 ShortTermMemory(ttl_seconds=...) 初始化时指定
-# Redis 连接: ShortTermMemory(storage_type="redis", redis_config={host, port, db, password})
-# 存储类型: "memory"（默认）或 "redis"
+# Docker Compose 默认启用 Redis；本机未配置时使用内存模式
+SHORT_TERM_MEMORY_STORAGE=redis       # "memory" 或 "redis"
+SHORT_TERM_MEMORY_TTL=3600            # 秒
+REDIS_HOST=redis                       # 本机直接启动时通常为 localhost
+REDIS_PORT=6379
+REDIS_DB=0
+REDIS_PASSWORD=
 ```

@@ -3,7 +3,7 @@
 
 功能：
 - 管理会话级的对话历史（messages）
-- 支持两种存储后端：内存（默认）和 Redis（可选）
+- 支持两种存储后端：内存和 Redis（由 SHORT_TERM_MEMORY_STORAGE 控制）
 - 自动过期机制（默认 1 小时，可配置）
 - 熵管理：自动去重和压缩（Harness Engineering）
 
@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 import asyncio
 import json
+import os
 import time
 from loguru import logger
 
@@ -118,8 +119,8 @@ class ShortTermMemory:
     短期记忆管理器（单例模式）
 
     支持两种存储后端：
-    1. memory：纯内存存储（默认，快速但不持久）
-    2. redis：Redis 存储（可选，持久但需要 Redis 服务）
+    1. memory：纯内存存储（快速但不持久）
+    2. redis：Redis 存储（持久，需要 Redis 服务）
 
     Redis 模式数据模型（分离存储）：
     - wm:{session_id}: List，LPUSH 工作记忆消息
@@ -141,17 +142,29 @@ class ShortTermMemory:
 
     def __init__(
             self,
-            storage_type: str = "memory",
+            storage_type: Optional[str] = None,
             redis_config: Optional[Dict[str, Any]] = None,
             llm_client=None,
-            ttl_seconds: int = 3600
+            ttl_seconds: Optional[int] = None
     ):
         """初始化短期记忆管理器"""
         # 防止重复初始化
         if hasattr(self, '_initialized'):
             return
 
-        self.storage_type = storage_type
+        configured_storage = storage_type or os.getenv(
+            "SHORT_TERM_MEMORY_STORAGE", "memory"
+        )
+        self.storage_type = configured_storage.strip().lower()
+        if self.storage_type not in {"memory", "redis"}:
+            raise ValueError(
+                "SHORT_TERM_MEMORY_STORAGE must be 'memory' or 'redis'"
+            )
+
+        if ttl_seconds is None:
+            ttl_seconds = self._env_int("SHORT_TERM_MEMORY_TTL", 3600)
+        if ttl_seconds <= 0:
+            raise ValueError("SHORT_TERM_MEMORY_TTL must be greater than 0")
         self.ttl_seconds = ttl_seconds
         self.sessions: Dict[str, ConversationHistory] = {}
         # per-session 写锁：防止同会话并发 add_message 与增量压缩交错导致消息丢失
@@ -174,10 +187,10 @@ class ShortTermMemory:
         else:
             self.entropy_manager = None
 
-        if storage_type == "redis":
+        if self.storage_type == "redis":
             try:
                 import redis
-                config = redis_config or {}
+                config = redis_config or self._redis_config_from_env()
                 self.redis_client = redis.Redis(
                     host=config.get("host", "localhost"),
                     port=config.get("port", 6379),
@@ -189,13 +202,36 @@ class ShortTermMemory:
                 self.redis_client.ping()
                 # 注册 Lua 压缩脚本
                 self._compress_script = self.redis_client.register_script(_COMPRESS_LUA)
-                logger.info("ShortTermMemory initialized with Redis")
+                logger.info(
+                    "ShortTermMemory initialized with Redis "
+                    f"({config.get('host', 'localhost')}:{config.get('port', 6379)} "
+                    f"db={config.get('db', 0)})"
+                )
             except Exception as e:
                 logger.error(f"Failed to connect to Redis: {e}. Falling back to memory storage.")
                 self.storage_type = "memory"
                 self.redis_client = None
         else:
             logger.info("ShortTermMemory initialized with in-memory storage")
+
+    @staticmethod
+    def _env_int(name: str, default: int) -> int:
+        """Read an integer environment variable with a useful error message."""
+        raw_value = os.getenv(name, str(default))
+        try:
+            return int(raw_value)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+
+    @classmethod
+    def _redis_config_from_env(cls) -> Dict[str, Any]:
+        """Build Redis connection settings from the process environment."""
+        return {
+            "host": os.getenv("REDIS_HOST", "localhost"),
+            "port": cls._env_int("REDIS_PORT", 6379),
+            "db": cls._env_int("REDIS_DB", 0),
+            "password": os.getenv("REDIS_PASSWORD") or None,
+        }
 
     # ===== Redis key helpers =====
 
@@ -297,10 +333,12 @@ class ShortTermMemory:
             msg_json = json.dumps(msg, ensure_ascii=False)
 
             wm_key = self._wm_key(session_id)
+            summary_key = self._summary_key(session_id)
             await asyncio.to_thread(
                 lambda: (
                     self.redis_client.lpush(wm_key, msg_json),
                     self.redis_client.expire(wm_key, self.ttl_seconds),
+                    self.redis_client.expire(summary_key, self.ttl_seconds),
                 )
             )
 
@@ -619,20 +657,22 @@ class ShortTermMemory:
         """Redis 模式：从 SQlite 回填消息到 Redis List"""
         async with self._get_session_lock(session_id):
             wm_key = self._wm_key(session_id)
+            summary_key = self._summary_key(session_id)
             existing_len = await asyncio.to_thread(self.redis_client.llen, wm_key)
             if existing_len > 0:
                 return False  # 已有消息，视为已恢复
 
-            # 批量 RPUSH（消息按时间正序，用 RPUSH 保持右端最旧）
+            # 按时间正序逐条 LPUSH，保持 Redis List 的约定：最新消息在左侧。
             if messages:
                 pipe = self.redis_client.pipeline()
                 for msg in messages:
-                    pipe.rpush(wm_key, json.dumps({
+                    pipe.lpush(wm_key, json.dumps({
                         "role": msg.get("role", ""),
                         "content": msg.get("content", ""),
                         "timestamp": msg.get("timestamp", datetime.now().isoformat()),
                     }, ensure_ascii=False))
                 pipe.expire(wm_key, self.ttl_seconds)
+                pipe.expire(summary_key, self.ttl_seconds)
                 await asyncio.to_thread(pipe.execute)
 
             # 回填后执行压缩检查
@@ -748,8 +788,10 @@ class ShortTermMemory:
                 "timestamp": datetime.now().isoformat(),
             }
             wm_key = self._wm_key(main_session_id)
+            summary_key = self._summary_key(main_session_id)
             self.redis_client.lpush(wm_key, json.dumps(msg, ensure_ascii=False))
             self.redis_client.expire(wm_key, self.ttl_seconds)
+            self.redis_client.expire(summary_key, self.ttl_seconds)
             self.clear_session(sub_session_id)
 
         logger.debug(f"Merged sub-session {sub_session_id} into {main_session_id}")

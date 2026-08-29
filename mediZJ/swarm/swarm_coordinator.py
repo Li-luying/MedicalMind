@@ -169,7 +169,10 @@ class SwarmCoordinator:
 
         # 记忆管理器
         self.session_manager = SessionSummaryManager()
-        self.short_term_memory = ShortTermMemory(storage_type="memory", llm_client=self.llm_client)  # 或 "redis"
+        # ShortTermMemory reads SHORT_TERM_MEMORY_STORAGE and Redis settings
+        # from the environment. This keeps the API history endpoint and the
+        # coordinator on the same singleton-backed storage mode.
+        self.short_term_memory = ShortTermMemory(llm_client=self.llm_client)
         self.long_term_memory = LongTermMemory(user_id=user_id or "default")
         self.personal_profile = PersonalProfile(user_id=user_id or "default")
         self.ltm_save_task = None

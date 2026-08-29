@@ -1,0 +1,90 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    command:
+      - sh
+      - -c
+      - |
+        if [ -n "$${REDIS_PASSWORD:-}" ]; then
+          exec redis-server --appendonly yes --appendfsync everysec --requirepass "$${REDIS_PASSWORD}";
+        else
+          exec redis-server --appendonly yes --appendfsync everysec;
+        fi
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          if [ -n "$${REDIS_PASSWORD:-}" ]; then
+            redis-cli --no-auth-warning -a "$${REDIS_PASSWORD}" ping;
+          else
+            redis-cli ping;
+          fi
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TORCH_CPU_VERSION: ${TORCH_CPU_VERSION:-2.9.1+cpu}
+    env_file:
+      - .env
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      # Keep the default convenient for a fresh checkout. Set it to false when
+      # the knowledge database is managed outside the bundled seed documents.
+      KNOWLEDGE_AUTO_IMPORT: ${KNOWLEDGE_AUTO_IMPORT:-true}
+      KNOWLEDGE_DOCUMENTS_DIR: /opt/medicalmind/seed-documents
+      SHORT_TERM_MEMORY_STORAGE: ${SHORT_TERM_MEMORY_STORAGE:-redis}
+      SHORT_TERM_MEMORY_TTL: ${SHORT_TERM_MEMORY_TTL:-3600}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      # Milvus Lite cannot reliably open its database from a Docker Desktop
+      # host bind mount, so keep its runtime files in a named Docker volume.
+      - milvus_data:/app/mediZJ/knowledge/data
+      # SQLite, uploads, and logs remain visible on the host for local use.
+      - ./mediZJ/memory/data:/app/mediZJ/memory/data
+      - ./mediZJ/data/uploads:/app/mediZJ/data/uploads
+      - ./logs:/app/logs
+      - huggingface_cache:/root/.cache/huggingface
+    healthcheck:
+      # The detailed /api/health endpoint may load the embedding model. Use
+      # the lightweight root endpoint for container readiness instead.
+      test:
+        ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    restart: unless-stopped
+
+volumes:
+  huggingface_cache:
+  milvus_data:
+  redis_data:
