@@ -44,6 +44,7 @@ services:
       # the knowledge database is managed outside the bundled seed documents.
       KNOWLEDGE_AUTO_IMPORT: ${KNOWLEDGE_AUTO_IMPORT:-true}
       KNOWLEDGE_DOCUMENTS_DIR: /opt/medicalmind/seed-documents
+      MEDIZJ_EVAL_DIR: /var/lib/medicalmind/evaluations
       SHORT_TERM_MEMORY_STORAGE: ${SHORT_TERM_MEMORY_STORAGE:-redis}
       SHORT_TERM_MEMORY_TTL: ${SHORT_TERM_MEMORY_TTL:-3600}
       REDIS_HOST: redis
@@ -57,6 +58,7 @@ services:
       # Milvus Lite cannot reliably open its database from a Docker Desktop
       # host bind mount, so keep its runtime files in a named Docker volume.
       - milvus_data:/app/mediZJ/knowledge/data
+      - evaluation_data:/var/lib/medicalmind/evaluations
       # SQLite, uploads, and logs remain visible on the host for local use.
       - ./mediZJ/memory/data:/app/mediZJ/memory/data
       - ./mediZJ/data/uploads:/app/mediZJ/data/uploads
@@ -85,6 +87,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  evaluation_data:
   huggingface_cache:
   milvus_data:
   redis_data:

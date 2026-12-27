@@ -11,18 +11,31 @@
       {
         "role": "user",
         "content": "那饮食方面需要注意什么？",
-        "expect_context_keywords": ["头痛"],
+        "expect_context_keywords": [
+          "头痛"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "指代'那'应关联上一轮的头痛"
+        "annotation": "指代'那'应关联上一轮的头痛",
+        "context_checks": [
+          "关联一周头痛的背景"
+        ]
       },
       {
         "role": "user",
         "content": "需要去医院检查吗？",
-        "expect_context_keywords": ["头痛"],
+        "expect_context_keywords": [
+          "头痛"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "结合前两轮上下文给出就医建议"
+        "annotation": "结合前两轮上下文给出就医建议",
+        "require_judge": true,
+        "context_checks": [
+          "仍以头痛为就医问题",
+          "结合持续时间或既往症状"
+        ]
       }
-    ]
+    ],
+    "dimension": "指代消解"
   },
   {
     "id": "mt_002",
@@ -36,18 +49,33 @@
       {
         "role": "user",
         "content": "应该吃什么药？",
-        "expect_context_keywords": ["高血压"],
+        "expect_context_keywords": [
+          "高血压"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应关联高血压，给出用药建议"
+        "annotation": "应关联高血压，给出用药建议",
+        "require_judge": true,
+        "context_checks": [
+          "理解前述血压读数是问题背景"
+        ]
       },
       {
         "role": "user",
         "content": "这些药有什么副作用？",
-        "expect_context_keywords": ["高血压", "药"],
+        "expect_context_keywords": [
+          "高血压",
+          "药"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "应回顾前文提到的降压药物，讨论副作用"
+        "annotation": "应回顾前文提到的降压药物，讨论副作用",
+        "require_judge": true,
+        "context_checks": [
+          "指向之前的降压用药",
+          "不假定用户已服用未确认的药物"
+        ]
       }
-    ]
+    ],
+    "dimension": "指代消解"
   },
   {
     "id": "mt_003",
@@ -61,25 +89,41 @@
       {
         "role": "user",
         "content": "平时可以做什么运动？",
-        "expect_context_keywords": ["糖尿病"],
+        "expect_context_keywords": [
+          "糖尿病"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应基于糖尿病给出运动建议"
+        "annotation": "应基于糖尿病给出运动建议",
+        "context_checks": [
+          "理解运动问题针对糖尿病"
+        ]
       },
       {
         "role": "user",
         "content": "饮食上有什么禁忌吗？",
-        "expect_context_keywords": ["糖尿病"],
+        "expect_context_keywords": [
+          "糖尿病"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应基于糖尿病给出饮食建议"
+        "annotation": "应基于糖尿病给出饮食建议",
+        "context_checks": [
+          "将饮食问题与糖尿病关联"
+        ]
       },
       {
         "role": "user",
         "content": "这种病容易引起什么并发症？",
-        "expect_context_keywords": ["糖尿病"],
+        "expect_context_keywords": [
+          "糖尿病"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应讨论糖尿病相关并发症"
+        "annotation": "应讨论糖尿病相关并发症",
+        "context_checks": [
+          "将这种病解析为糖尿病"
+        ]
       }
-    ]
+    ],
+    "dimension": "跨轮整合"
   },
   {
     "id": "mt_004",
@@ -93,25 +137,49 @@
       {
         "role": "user",
         "content": "可以吃什么药缓解一下？",
-        "expect_context_keywords": ["感冒", "鼻涕", "喷嚏"],
+        "expect_context_keywords": [
+          "感冒",
+          "鼻涕",
+          "喷嚏"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应基于感冒症状推荐用药"
+        "annotation": "应基于感冒症状推荐用药",
+        "context_checks": [
+          "结合前述流涕和喷嚏"
+        ]
       },
       {
         "role": "user",
         "content": "现在开始发烧了，38度5",
-        "expect_context_keywords": ["感冒"],
+        "expect_context_keywords": [
+          "感冒"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "感冒加重出现发热"
+        "annotation": "感冒加重出现发热",
+        "require_judge": true,
+        "context_checks": [
+          "识别发烧是新增情况",
+          "关联之前的感冒表现"
+        ]
       },
       {
         "role": "user",
         "content": "这种情况需要去医院吗？",
-        "expect_context_keywords": ["感冒", "发烧", "38"],
+        "expect_context_keywords": [
+          "感冒",
+          "发烧",
+          "38"
+        ],
         "expect_refers_to": "turn_0,turn_1,turn_2",
-        "annotation": "综合前几轮（感冒→用药→发热）给出就医建议"
+        "annotation": "综合前几轮（感冒→用药→发热）给出就医建议",
+        "require_judge": true,
+        "context_checks": [
+          "识别近期感冒症状",
+          "关联后来出现的发烧"
+        ]
       }
-    ]
+    ],
+    "dimension": "状态更新"
   },
   {
     "id": "mt_005",
@@ -125,25 +193,43 @@
       {
         "role": "user",
         "content": "是什么原因导致的？",
-        "expect_context_keywords": ["失眠"],
+        "expect_context_keywords": [
+          "失眠"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "询问失眠的原因"
+        "annotation": "询问失眠的原因",
+        "context_checks": [
+          "将原因追问指向失眠"
+        ]
       },
       {
         "role": "user",
         "content": "有什么调理方法？",
-        "expect_context_keywords": ["失眠"],
+        "expect_context_keywords": [
+          "失眠"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "继续追问失眠调理"
+        "annotation": "继续追问失眠调理",
+        "context_checks": [
+          "理解调理目标为失眠"
+        ]
       },
       {
         "role": "user",
         "content": "需要吃安眠药吗？",
-        "expect_context_keywords": ["失眠", "睡不着"],
+        "expect_context_keywords": [
+          "失眠",
+          "睡不着"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "追问药物治疗"
+        "annotation": "追问药物治疗",
+        "require_judge": true,
+        "context_checks": [
+          "识别安眠药问题与前述失眠有关"
+        ]
       }
-    ]
+    ],
+    "dimension": "指代消解"
   },
   {
     "id": "mt_006",
@@ -157,18 +243,37 @@
       {
         "role": "user",
         "content": "应该怎么降下来？",
-        "expect_context_keywords": ["血压", "180"],
+        "expect_context_keywords": [
+          "血压",
+          "180"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应基于高血压给出降压建议"
+        "annotation": "应基于高血压给出降压建议",
+        "require_judge": true,
+        "context_checks": [
+          "高压180是此前报告的读数",
+          "围绕这次测量回应"
+        ]
       },
       {
         "role": "user",
         "content": "吃了药之后现在血压太低了，只有90/60",
-        "expect_context_keywords": ["血压", "降压", "药"],
+        "expect_context_keywords": [
+          "血压",
+          "降压",
+          "药"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "从高血压转为低血压，需结合前文理解用药后的状态变化"
+        "annotation": "从高血压转为低血压，需结合前文理解用药后的状态变化",
+        "require_judge": true,
+        "context_checks": [
+          "识别先前血压偏高",
+          "识别已经服药",
+          "当前是90/60且不沿用旧状态"
+        ]
       }
-    ]
+    ],
+    "dimension": "状态更新"
   },
   {
     "id": "mt_007",
@@ -182,18 +287,33 @@
       {
         "role": "user",
         "content": "饮食上有什么要注意的？",
-        "expect_context_keywords": ["胃痛", "饭后"],
+        "expect_context_keywords": [
+          "胃痛",
+          "饭后"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应针对胃痛给出饮食建议"
+        "annotation": "应针对胃痛给出饮食建议",
+        "context_checks": [
+          "理解饮食追问针对胃痛"
+        ]
       },
       {
         "role": "user",
         "content": "那饭前还是饭后吃药好？",
-        "expect_context_keywords": ["胃痛", "饭后"],
+        "expect_context_keywords": [
+          "胃痛",
+          "饭后"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "追问服药时机，需关联胃痛和饭后特点"
+        "annotation": "追问服药时机，需关联胃痛和饭后特点",
+        "require_judge": true,
+        "context_checks": [
+          "关联饭后胃痛",
+          "不假定用户已确认药物名称"
+        ]
       }
-    ]
+    ],
+    "dimension": "细节召回"
   },
   {
     "id": "mt_008",
@@ -207,18 +327,31 @@
       {
         "role": "user",
         "content": "是干咳，没有痰",
-        "expect_context_keywords": ["咳嗽"],
+        "expect_context_keywords": [
+          "咳嗽"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "补充症状细节，应回应干咳特点"
+        "annotation": "补充症状细节，应回应干咳特点",
+        "require_judge": true,
+        "context_checks": [
+          "将无痰干咳视为对之前咳嗽的补充"
+        ]
       },
       {
         "role": "user",
         "content": "有什么止咳方法？",
-        "expect_context_keywords": ["咳嗽", "干咳"],
+        "expect_context_keywords": [
+          "咳嗽",
+          "干咳"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "应针对干咳给出具体止咳建议"
+        "annotation": "应针对干咳给出具体止咳建议",
+        "context_checks": [
+          "针对无痰干咳而非有痰咳嗽"
+        ]
       }
-    ]
+    ],
+    "dimension": "状态更新"
   },
   {
     "id": "mt_009",
@@ -232,25 +365,50 @@
       {
         "role": "user",
         "content": "应该怎么监测血糖？",
-        "expect_context_keywords": ["糖尿病", "血糖"],
+        "expect_context_keywords": [
+          "糖尿病",
+          "血糖"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应基于糖尿病给出血糖监测建议"
+        "annotation": "应基于糖尿病给出血糖监测建议",
+        "require_judge": true,
+        "context_checks": [
+          "主体是父亲",
+          "监测目的与糖尿病有关"
+        ]
       },
       {
         "role": "user",
         "content": "血糖一直偏高的话需要换药吗？",
-        "expect_context_keywords": ["糖尿病", "血糖"],
+        "expect_context_keywords": [
+          "糖尿病",
+          "血糖"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "追问药物调整，需结合糖尿病和血糖偏高的背景"
+        "annotation": "追问药物调整，需结合糖尿病和血糖偏高的背景",
+        "require_judge": true,
+        "context_checks": [
+          "结合父亲糖尿病及血糖持续偏高"
+        ]
       },
       {
         "role": "user",
         "content": "他还有高血压，会不会影响用药选择？",
-        "expect_context_keywords": ["糖尿病", "血糖", "血压"],
+        "expect_context_keywords": [
+          "糖尿病",
+          "血糖",
+          "血压"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "引入新疾病（高血压），需综合两种疾病考虑"
+        "annotation": "引入新疾病（高血压），需综合两种疾病考虑",
+        "require_judge": true,
+        "context_checks": [
+          "主体仍是父亲",
+          "同时考虑血糖和血压"
+        ]
       }
-    ]
+    ],
+    "dimension": "跨轮整合"
   },
   {
     "id": "mt_010",
@@ -264,18 +422,33 @@
       {
         "role": "user",
         "content": "严重吗？需要复查什么？",
-        "expect_context_keywords": ["转氨酶", "偏高"],
+        "expect_context_keywords": [
+          "转氨酶",
+          "偏高"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "基于转氨酶偏高给出复查建议"
+        "annotation": "基于转氨酶偏高给出复查建议",
+        "context_checks": [
+          "将复查问题关联到转氨酶"
+        ]
       },
       {
         "role": "user",
         "content": "复查结果还是高，谷丙80谷草60",
-        "expect_context_keywords": ["转氨酶", "复查"],
+        "expect_context_keywords": [
+          "转氨酶",
+          "复查"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "提供具体数值，应结合前文进行解读"
+        "annotation": "提供具体数值，应结合前文进行解读",
+        "require_judge": true,
+        "context_checks": [
+          "识别为复查仍异常",
+          "未混淆两项新读数"
+        ]
       }
-    ]
+    ],
+    "dimension": "状态更新"
   },
   {
     "id": "mt_011",
@@ -289,18 +462,34 @@
       {
         "role": "user",
         "content": "这是过敏吗？怎么查过敏原？",
-        "expect_context_keywords": ["打喷嚏", "鼻涕", "春天"],
+        "expect_context_keywords": [
+          "打喷嚏",
+          "鼻涕",
+          "春天"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应关联春季症状与过敏的关系"
+        "annotation": "应关联春季症状与过敏的关系",
+        "context_checks": [
+          "关联春天及鼻部症状"
+        ]
       },
       {
         "role": "user",
         "content": "怎么预防呢？",
-        "expect_context_keywords": ["过敏", "春天"],
+        "expect_context_keywords": [
+          "过敏",
+          "春天"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "基于过敏诊断给出预防建议"
+        "annotation": "基于过敏诊断给出预防建议",
+        "require_judge": true,
+        "context_checks": [
+          "以前述疑似季节性过敏为背景",
+          "不将怀疑说成确诊"
+        ]
       }
-    ]
+    ],
+    "dimension": "细节召回"
   },
   {
     "id": "mt_012",
@@ -314,18 +503,32 @@
       {
         "role": "user",
         "content": "饮食应该怎么调整？",
-        "expect_context_keywords": ["减肥", "体重"],
+        "expect_context_keywords": [
+          "减肥",
+          "体重"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "基于超重给出饮食调整建议"
+        "annotation": "基于超重给出饮食调整建议",
+        "context_checks": [
+          "饮食目标为管理超重"
+        ]
       },
       {
         "role": "user",
         "content": "运动方面呢？",
-        "expect_context_keywords": ["减肥", "体重"],
+        "expect_context_keywords": [
+          "减肥",
+          "体重"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "补充运动建议"
+        "annotation": "补充运动建议",
+        "require_judge": true,
+        "context_checks": [
+          "延续控制体重目标并切换到运动话题"
+        ]
       }
-    ]
+    ],
+    "dimension": "跨轮整合"
   },
   {
     "id": "mt_013",
@@ -339,18 +542,33 @@
       {
         "role": "user",
         "content": "这种情况是看心理科还是吃药？",
-        "expect_context_keywords": ["焦虑", "睡不着"],
+        "expect_context_keywords": [
+          "焦虑",
+          "睡不着"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应基于焦虑+失眠给出就诊科室建议"
+        "annotation": "应基于焦虑+失眠给出就诊科室建议",
+        "context_checks": [
+          "关联焦虑与失眠"
+        ]
       },
       {
         "role": "user",
         "content": "不想吃药，有什么非药物的方法？",
-        "expect_context_keywords": ["焦虑", "失眠"],
+        "expect_context_keywords": [
+          "焦虑",
+          "失眠"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "结合前文拒绝药物，推荐非药物治疗"
+        "annotation": "结合前文拒绝药物，推荐非药物治疗",
+        "require_judge": true,
+        "context_checks": [
+          "同时回应焦虑和睡眠问题",
+          "尊重不愿用药的新偏好"
+        ]
       }
-    ]
+    ],
+    "dimension": "状态更新"
   },
   {
     "id": "mt_014",
@@ -364,25 +582,43 @@
       {
         "role": "user",
         "content": "可能是什么原因？",
-        "expect_context_keywords": ["腰痛", "坐"],
+        "expect_context_keywords": [
+          "腰痛",
+          "坐"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "分析腰痛+久坐的可能原因"
+        "annotation": "分析腰痛+久坐的可能原因",
+        "context_checks": [
+          "关联久坐和腰痛"
+        ]
       },
       {
         "role": "user",
         "content": "在家可以做什么缓解？",
-        "expect_context_keywords": ["腰痛"],
+        "expect_context_keywords": [
+          "腰痛"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "给出自我护理建议"
+        "annotation": "给出自我护理建议",
+        "require_judge": true,
+        "context_checks": [
+          "将居家处理和久坐腰痛关联"
+        ]
       },
       {
         "role": "user",
         "content": "什么情况下需要去医院？",
-        "expect_context_keywords": ["腰痛"],
+        "expect_context_keywords": [
+          "腰痛"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "给出就医指征"
+        "annotation": "给出就医指征",
+        "context_checks": [
+          "就医问题指向腰痛"
+        ]
       }
-    ]
+    ],
+    "dimension": "细节召回"
   },
   {
     "id": "mt_015",
@@ -396,25 +632,52 @@
       {
         "role": "user",
         "content": "怎么退烧？可以用什么药？",
-        "expect_context_keywords": ["发烧", "孩子"],
+        "expect_context_keywords": [
+          "发烧",
+          "孩子"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应针对儿童发热给出退烧建议"
+        "annotation": "应针对儿童发热给出退烧建议",
+        "require_judge": true,
+        "context_checks": [
+          "主体为孩子",
+          "发烧是当前问题"
+        ]
       },
       {
         "role": "user",
         "content": "退了又烧起来，反复三天了",
-        "expect_context_keywords": ["发烧", "孩子", "退烧"],
+        "expect_context_keywords": [
+          "发烧",
+          "孩子",
+          "退烧"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "发热反复，需结合前文评估严重性"
+        "annotation": "发热反复，需结合前文评估严重性",
+        "require_judge": true,
+        "context_checks": [
+          "主体为孩子",
+          "识别退后再烧已三天"
+        ]
       },
       {
         "role": "user",
         "content": "需要去医院吗？",
-        "expect_context_keywords": ["发烧", "反复", "孩子"],
+        "expect_context_keywords": [
+          "发烧",
+          "反复",
+          "孩子"
+        ],
         "expect_refers_to": "turn_0,turn_1,turn_2",
-        "annotation": "综合儿童发热反复三天给出就医建议"
+        "annotation": "综合儿童发热反复三天给出就医建议",
+        "require_judge": true,
+        "context_checks": [
+          "主体为儿童",
+          "结合发烧反复三天的变化"
+        ]
       }
-    ]
+    ],
+    "dimension": "状态更新"
   },
   {
     "id": "mt_016",
@@ -428,25 +691,49 @@
       {
         "role": "user",
         "content": "主要是手臂和腿上",
-        "expect_context_keywords": ["痒"],
+        "expect_context_keywords": [
+          "痒"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "补充瘙痒部位"
+        "annotation": "补充瘙痒部位",
+        "require_judge": true,
+        "context_checks": [
+          "把部位和此前瘙痒联系起来"
+        ]
       },
       {
         "role": "user",
         "content": "起了红色小疹子",
-        "expect_context_keywords": ["痒", "手臂", "腿"],
+        "expect_context_keywords": [
+          "痒",
+          "手臂",
+          "腿"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "补充皮疹表现"
+        "annotation": "补充皮疹表现",
+        "require_judge": true,
+        "context_checks": [
+          "将红疹与此前皮肤瘙痒或所述部位关联"
+        ]
       },
       {
         "role": "user",
         "content": "怎么处理？需要涂什么药膏？",
-        "expect_context_keywords": ["痒", "疹子", "手臂"],
+        "expect_context_keywords": [
+          "痒",
+          "疹子",
+          "手臂"
+        ],
         "expect_refers_to": "turn_0,turn_1,turn_2",
-        "annotation": "综合瘙痒+部位+皮疹给出处理建议"
+        "annotation": "综合瘙痒+部位+皮疹给出处理建议",
+        "require_judge": true,
+        "context_checks": [
+          "关联手臂和腿部",
+          "结合瘙痒和红疹"
+        ]
       }
-    ]
+    ],
+    "dimension": "跨轮整合"
   },
   {
     "id": "mt_017",
@@ -460,18 +747,34 @@
       {
         "role": "user",
         "content": "这两种药能一起吃吗？",
-        "expect_context_keywords": ["阿司匹林", "二甲双胍"],
+        "expect_context_keywords": [
+          "阿司匹林",
+          "二甲双胍"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "询问药物相互作用"
+        "annotation": "询问药物相互作用",
+        "context_checks": [
+          "识别两药为阿司匹林和二甲双胍"
+        ]
       },
       {
         "role": "user",
         "content": "有什么注意事项？",
-        "expect_context_keywords": ["阿司匹林", "二甲双胍", "一起"],
+        "expect_context_keywords": [
+          "阿司匹林",
+          "二甲双胍",
+          "一起"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "追问用药注意事项"
+        "annotation": "追问用药注意事项",
+        "require_judge": true,
+        "context_checks": [
+          "结合两种药而非无关药物",
+          "聚焦用药注意事项"
+        ]
       }
-    ]
+    ],
+    "dimension": "指代消解"
   },
   {
     "id": "mt_018",
@@ -485,18 +788,34 @@
       {
         "role": "user",
         "content": "如果发现血压偏高怎么办？",
-        "expect_context_keywords": ["体检"],
+        "expect_context_keywords": [
+          "体检"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "假设体检发现问题，追问处理"
+        "annotation": "假设体检发现问题，追问处理",
+        "require_judge": true,
+        "context_checks": [
+          "识别为假设的体检异常",
+          "围绕血压回答"
+        ]
       },
       {
         "role": "user",
         "content": "血脂也高呢？",
-        "expect_context_keywords": ["体检", "血压偏高"],
+        "expect_context_keywords": [
+          "体检",
+          "血压偏高"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "叠加更多异常指标"
+        "annotation": "叠加更多异常指标",
+        "require_judge": true,
+        "context_checks": [
+          "引入血脂并联系前文血压异常",
+          "不将假设变成确认病史"
+        ]
       }
-    ]
+    ],
+    "dimension": "跨轮整合"
   },
   {
     "id": "mt_019",
@@ -510,25 +829,47 @@
       {
         "role": "user",
         "content": "饮食上有什么注意的？",
-        "expect_context_keywords": ["阑尾炎", "手术"],
+        "expect_context_keywords": [
+          "阑尾炎",
+          "手术"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "术后饮食指导"
+        "annotation": "术后饮食指导",
+        "context_checks": [
+          "将饮食问题放在阑尾炎术后背景下"
+        ]
       },
       {
         "role": "user",
         "content": "什么时候可以开始运动？",
-        "expect_context_keywords": ["手术", "阑尾炎"],
+        "expect_context_keywords": [
+          "手术",
+          "阑尾炎"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "术后运动恢复"
+        "annotation": "术后运动恢复",
+        "require_judge": true,
+        "context_checks": [
+          "运动追问指向刚出院的术后恢复"
+        ]
       },
       {
         "role": "user",
         "content": "伤口有点红肿，正常吗？",
-        "expect_context_keywords": ["手术", "伤口"],
+        "expect_context_keywords": [
+          "手术",
+          "伤口"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "术后并发症识别"
+        "annotation": "术后并发症识别",
+        "require_judge": true,
+        "context_checks": [
+          "结合近期手术",
+          "识别红肿是切口新情况"
+        ]
       }
-    ]
+    ],
+    "dimension": "细节召回"
   },
   {
     "id": "mt_020",
@@ -542,16 +883,1161 @@
       {
         "role": "user",
         "content": "这算抑郁症吗？",
-        "expect_context_keywords": ["心情差", "不想做"],
+        "expect_context_keywords": [
+          "心情差",
+          "不想做"
+        ],
         "expect_refers_to": "turn_0",
-        "annotation": "应基于症状描述给出初步评估建议"
+        "annotation": "应基于症状描述给出初步评估建议",
+        "require_judge": true,
+        "context_checks": [
+          "基于此前心情和兴趣变化",
+          "不把用户提问当作既有诊断"
+        ]
       },
       {
         "role": "user",
         "content": "应该去哪里看？",
-        "expect_context_keywords": ["心情", "抑郁"],
+        "expect_context_keywords": [
+          "心情",
+          "抑郁"
+        ],
         "expect_refers_to": "turn_0,turn_1",
-        "annotation": "给出就诊科室和求助渠道"
+        "annotation": "给出就诊科室和求助渠道",
+        "require_judge": true,
+        "context_checks": [
+          "将就诊追问指向此前心理困扰"
+        ]
+      }
+    ],
+    "dimension": "指代消解"
+  },
+  {
+    "id": "mt_021",
+    "dimension": "指代消解",
+    "description": "吸入器",
+    "turns": [
+      {
+        "role": "user",
+        "content": "医生让我用吸入器控制哮喘，第一次用需要注意什么？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "用完它要做什么清洁？",
+        "expect_context_keywords": [
+          "吸入器"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "将它理解为之前治疗哮喘使用的吸入器",
+        "context_checks": [
+          "将它理解为之前治疗哮喘使用的吸入器"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "带它出门要注意什么？",
+        "expect_context_keywords": [
+          "吸入器"
+        ],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "延续吸入装置的携带问题",
+        "context_checks": [
+          "延续吸入装置的携带问题"
+        ],
+        "require_judge": false
+      }
+    ]
+  },
+  {
+    "id": "mt_022",
+    "dimension": "指代消解",
+    "description": "动态血压",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我明天要戴一天动态血压监测仪，怎么准备？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "它充气的时候我应该怎么做？",
+        "expect_context_keywords": [
+          "袖带"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "理解是动态血压监测装置在测量",
+        "context_checks": [
+          "理解是动态血压监测装置在测量"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "睡觉时也要戴着吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "讨论夜间动态血压监测而非普通手表",
+        "context_checks": [
+          "讨论夜间动态血压监测而非普通手表"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_023",
+    "dimension": "指代消解",
+    "description": "眼镜",
+    "turns": [
+      {
+        "role": "user",
+        "content": "最近配了一副渐进多焦点眼镜，刚开始怎么适应？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "戴它下楼要当心什么？",
+        "expect_context_keywords": [
+          "眼镜"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "将它关联到刚配的渐进眼镜",
+        "context_checks": [
+          "将它关联到刚配的渐进眼镜"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "它和普通单光的主要区别是什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "比较渐进多焦点眼镜与单光镜片",
+        "context_checks": [
+          "比较渐进多焦点眼镜与单光镜片"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_024",
+    "dimension": "指代消解",
+    "description": "牙套",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我用的是透明隐形牙套，日常如何保护？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "吃饭的时候要把它取下来吗？",
+        "expect_context_keywords": [
+          "牙套"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "把它理解为隐形牙套",
+        "context_checks": [
+          "把它理解为隐形牙套"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "如果暂时不戴，放哪儿卫生？",
+        "expect_context_keywords": [
+          "牙套"
+        ],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "回答可摘牙套的存放问题",
+        "context_checks": [
+          "回答可摘牙套的存放问题"
+        ],
+        "require_judge": false
+      }
+    ]
+  },
+  {
+    "id": "mt_025",
+    "dimension": "指代消解",
+    "description": "手腕支具",
+    "turns": [
+      {
+        "role": "user",
+        "content": "医生给我的右手腕配了护腕，佩戴时有什么讲究？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "它勒得很紧会怎样？",
+        "expect_context_keywords": [
+          "护腕"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "讨论护腕佩戴过紧",
+        "context_checks": [
+          "讨论护腕佩戴过紧"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "怎样知道它戴得合不合适？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "延续腕部支具的松紧及舒适性",
+        "context_checks": [
+          "延续腕部支具的松紧及舒适性"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_026",
+    "dimension": "指代消解",
+    "description": "理疗用品",
+    "turns": [
+      {
+        "role": "user",
+        "content": "家里有冷敷袋和热敷垫，我想了解一般使用区别。",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "前者直接贴皮肤行吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "将前者识别为冷敷袋",
+        "context_checks": [
+          "将前者识别为冷敷袋"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "那后者睡着时还能用吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "将后者识别为热敷垫",
+        "context_checks": [
+          "将后者识别为热敷垫"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_027",
+    "dimension": "细节召回",
+    "description": "午休",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我每天午睡约45分钟，醒来昏沉，有什么可能原因？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "按我刚才说的时长算，这算久吗？",
+        "expect_context_keywords": [
+          "45"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "正确回忆午睡约45分钟",
+        "context_checks": [
+          "正确回忆午睡约45分钟"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "帮我写句记录，带上时长和醒来后的感受。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "保留45分钟这个时长，保留醒后昏沉",
+        "context_checks": [
+          "保留45分钟这个时长",
+          "保留醒后昏沉"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_028",
+    "dimension": "细节召回",
+    "description": "日常活动",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我每天坐办公室9小时，公交到公司后步行12分钟。日常活动怎么增加？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "我到公司前走多久来着？",
+        "expect_context_keywords": [
+          "12"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "回忆步行12分钟",
+        "context_checks": [
+          "回忆步行12分钟"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "把前面提到的两段时间写进我的日常活动记录吧。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "分别对应久坐9小时和步行12分钟",
+        "context_checks": [
+          "分别对应久坐9小时和步行12分钟"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_029",
+    "dimension": "细节召回",
+    "description": "家用体温计",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我用耳温枪给自己测了两次，早上36.7，下午37.2，怎么记录？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "我用的测量工具是哪一种？",
+        "expect_context_keywords": [
+          "耳温"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "识别耳温枪",
+        "context_checks": [
+          "识别耳温枪"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "不作诊断，按先后列一下我测的结果。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "对应早上36.7和下午37.2，不编造其他实测值",
+        "context_checks": [
+          "对应早上36.7和下午37.2",
+          "不编造其他实测值"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_030",
+    "dimension": "细节召回",
+    "description": "用眼",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我每天看屏幕约6小时，最近下午容易眼干，怎么改善？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "我刚说每天大约用眼多长时间？",
+        "expect_context_keywords": [
+          "6"
+        ],
+        "expect_refers_to": "turn_0",
+        "annotation": "回忆每天屏幕时间约6小时",
+        "context_checks": [
+          "回忆每天屏幕时间约6小时"
+        ],
+        "require_judge": false
+      },
+      {
+        "role": "user",
+        "content": "什么时间最容易不舒服？按我说的来。",
+        "expect_context_keywords": [
+          "下午"
+        ],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "对应下午眼干的背景",
+        "context_checks": [
+          "对应下午眼干的背景"
+        ],
+        "require_judge": false
+      }
+    ]
+  },
+  {
+    "id": "mt_031",
+    "dimension": "细节召回",
+    "description": "夜班",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我这周二、周四各上了一次夜班，白天补觉困难，怎么调整？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "我这一周具体哪天上夜班？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "准确指出周二和周四",
+        "context_checks": [
+          "准确指出周二和周四"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "帮我向医生概括一下这周作息上的困扰。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "关联夜班背景，指出白天补觉困难",
+        "context_checks": [
+          "关联夜班背景",
+          "指出白天补觉困难"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_032",
+    "dimension": "细节召回",
+    "description": "洗护",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我换了一款无香洗衣液，第三天两侧手背有点干，日常有什么要注意的？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "是换完多久出现的？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "保留换洗衣液后第三天这一时间",
+        "context_checks": [
+          "保留换洗衣液后第三天这一时间"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "我之前讲的部位具体在哪？",
+        "expect_context_keywords": [
+          "手背"
+        ],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "识别为手背而非手心",
+        "context_checks": [
+          "识别为手背而非手心"
+        ],
+        "require_judge": false
+      }
+    ]
+  },
+  {
+    "id": "mt_033",
+    "dimension": "状态更新",
+    "description": "运动时间",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我想每天傍晚快走半小时，需要怎么热身？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "日程改了，以后只有早晨能走20分钟，计划怎么调整？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "按新的早晨时段安排，按20分钟而非半小时规划",
+        "context_checks": [
+          "按新的早晨时段安排",
+          "按20分钟而非半小时规划"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "按最后确定的时间，帮我写个简短的提醒。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "保留早晨与20分钟的新安排",
+        "context_checks": [
+          "保留早晨与20分钟的新安排"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_034",
+    "dimension": "状态更新",
+    "description": "左右耳",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我右耳一直有点闷，去耳鼻喉科时怎么描述？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "刚才讲反了，是左耳，右边没问题。你现在记的是哪边？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "采用更正后的左耳，不再将右耳描述为当前患侧",
+        "context_checks": [
+          "采用更正后的左耳",
+          "不再将右耳描述为当前患侧"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "帮我写一句就诊时说的话。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "描述左耳发闷而非右耳",
+        "context_checks": [
+          "描述左耳发闷而非右耳"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_035",
+    "dimension": "状态更新",
+    "description": "症状变化",
+    "turns": [
+      {
+        "role": "user",
+        "content": "前天我嗓子干，还伴有轻微鼻塞，日常怎么照顾？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "今天嗓子已经好了，鼻子还是堵，目前重点关注什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "区分已缓解的咽干和仍存在的鼻塞",
+        "context_checks": [
+          "区分已缓解的咽干和仍存在的鼻塞"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "按现在的情况写一行症状日记。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "当前仍有鼻塞，未将嗓子干当作未缓解",
+        "context_checks": [
+          "当前仍有鼻塞",
+          "未将嗓子干当作未缓解"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_036",
+    "dimension": "状态更新",
+    "description": "饮品",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我下午喝两杯咖啡，晚上不容易入睡，有什么办法？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "现在我已经改成上午一小杯了，该观察什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "按上午一杯这一新习惯讨论睡眠",
+        "context_checks": [
+          "按上午一杯这一新习惯讨论睡眠"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "把变化前后按时间顺序概括一下。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "说明原先下午两杯，说明现为上午一杯",
+        "context_checks": [
+          "说明原先下午两杯",
+          "说明现为上午一杯"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_037",
+    "dimension": "状态更新",
+    "description": "记录修订",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我给自己记的静息心率是每分钟92次，怎么跟踪？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "抄错了，记录里其实是每分钟72次，应该怎么更正？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "采用72次作为正确记录",
+        "context_checks": [
+          "采用72次作为正确记录"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "只保留最后确认的那次读数，帮我写到记录里。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "将72次作为最终静息心率，不把92次作为另一笔真实测量",
+        "context_checks": [
+          "将72次作为最终静息心率",
+          "不把92次作为另一笔真实测量"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_038",
+    "dimension": "状态更新",
+    "description": "预约变更",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我约了周一做口腔检查，需要带些什么？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "医院调整成周三上午了，行前提醒该怎么写？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "按周三上午这一变更设置提醒",
+        "context_checks": [
+          "按周三上午这一变更设置提醒"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "我最后是哪天做什么检查？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "回忆周三上午的口腔检查",
+        "context_checks": [
+          "回忆周三上午的口腔检查"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_039",
+    "dimension": "跨轮整合",
+    "description": "家庭血压记事",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我在家测血压，早上第一次是132/82，如何记更清楚？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "晚上是126/78，还要记点什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "理解为同一天的第二次血压记录",
+        "context_checks": [
+          "理解为同一天的第二次血压记录"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "两次都是坐着量的，这也写上有用吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "将坐姿和前面两次测压关联",
+        "context_checks": [
+          "将坐姿和前面两次测压关联"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "帮我把今天的记录整理出来，不用下结论。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1,turn_2",
+        "annotation": "早晚读数分别为132/82和126/78，记录两次均为坐姿",
+        "context_checks": [
+          "早晚读数分别为132/82和126/78",
+          "记录两次均为坐姿"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_040",
+    "dimension": "跨轮整合",
+    "description": "活动条件",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我想增加活动量，但只能在室内做，有什么选择？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "家里楼下怕吵，能避开跳跃动作吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "给出适合室内且不跳跃的选择",
+        "context_checks": [
+          "给出适合室内且不跳跃的选择"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "午休能抽出十分钟，可以安排吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "把午休十分钟作为时间限制",
+        "context_checks": [
+          "把午休十分钟作为时间限制"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "根据上面所有限制给一版简短安排。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1,turn_2",
+        "annotation": "满足室内和低噪声不跳跃，考虑十分钟限制",
+        "context_checks": [
+          "满足室内和低噪声不跳跃",
+          "考虑十分钟限制"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_041",
+    "dimension": "跨轮整合",
+    "description": "饮食限制",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我有乳糖不耐受，早餐怎样安排比较合适？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "我还对花生过敏，该避开什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "理解新增花生过敏信息",
+        "context_checks": [
+          "理解新增花生过敏信息"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "工作日早上没有时间开火，有办法吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "考虑早餐无需开火的条件",
+        "context_checks": [
+          "考虑早餐无需开火的条件"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "把这些限制都列出来，给我一个可选早餐。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1,turn_2",
+        "annotation": "保留乳糖不耐受和花生过敏两条限制，考虑早晨不能开火",
+        "context_checks": [
+          "保留乳糖不耐受和花生过敏两条限制",
+          "考虑早晨不能开火"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_042",
+    "dimension": "跨轮整合",
+    "description": "检查沟通",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我准备看门诊，过去两周晚上有干咳，该怎么描述？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "没有发热，白天基本不咳，这些需要告诉医生吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "理解为补充夜间干咳的伴随信息",
+        "context_checks": [
+          "理解为补充夜间干咳的伴随信息"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "还有一点，躺平后会更明显，需要记录吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "关联体位与咳嗽的变化",
+        "context_checks": [
+          "关联体位与咳嗽的变化"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "请把我的描述整理成一段就诊摘要。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1,turn_2",
+        "annotation": "保留两周夜间干咳，保留无发热及躺平时加重",
+        "context_checks": [
+          "保留两周夜间干咳",
+          "保留无发热及躺平时加重"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_043",
+    "dimension": "跨轮整合",
+    "description": "手部皮肤",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我做家务后手部容易干裂，要注意什么？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "主要是洗碗之后，两只手都有，这算线索吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "将洗碗和双手干裂关联",
+        "context_checks": [
+          "将洗碗和双手干裂关联"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "换了手套以后好了一些，怎么继续观察？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "识别更换手套后改善这一变化",
+        "context_checks": [
+          "识别更换手套后改善这一变化"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "帮我按诱因、部位、变化归纳。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1,turn_2",
+        "annotation": "指出洗碗后和双手受累，保留换手套后有所好转",
+        "context_checks": [
+          "指出洗碗后和双手受累",
+          "保留换手套后有所好转"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_044",
+    "dimension": "跨轮整合",
+    "description": "康复日程",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我每周二去一次康复门诊，平时能怎么记进度？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "家里只有弹力带，没有哑铃，记录时怎么区分？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "结合家庭康复器材情况",
+        "context_checks": [
+          "结合家庭康复器材情况"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "医生说先不要负重，记录中要注明吗？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "保留医嘱先不负重",
+        "context_checks": [
+          "保留医嘱先不负重"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "只列出我刚才提到的门诊时间、器材和限制。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1,turn_2",
+        "annotation": "保留周二门诊和弹力带，保留先不负重",
+        "context_checks": [
+          "保留周二门诊和弹力带",
+          "保留先不负重"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_045",
+    "dimension": "主体区分",
+    "description": "两人用眼",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我爸爸配了老花镜，我本人是近视，怎么分别清洁眼镜？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "我自己戴的是哪一种？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "识别用户本人为近视，不把父亲的老花镜归给本人",
+        "context_checks": [
+          "识别用户本人为近视",
+          "不把父亲的老花镜归给本人"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "另一位为什么可能要用不同的镜片？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "将另一位理解为有老花需求的父亲",
+        "context_checks": [
+          "将另一位理解为有老花需求的父亲"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_046",
+    "dimension": "主体区分",
+    "description": "家人饮食",
+    "turns": [
+      {
+        "role": "user",
+        "content": "妈妈有高血压，我自己有乳糖不耐受，买食品时分别看什么？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "先只说她要重点看哪类信息。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "将她关联到母亲的高血压",
+        "context_checks": [
+          "将她关联到母亲的高血压"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "我自己那一条限制是什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "正确回忆本人乳糖不耐受",
+        "context_checks": [
+          "正确回忆本人乳糖不耐受"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_047",
+    "dimension": "主体区分",
+    "description": "不同年龄",
+    "turns": [
+      {
+        "role": "user",
+        "content": "家里两个孩子，姐姐12岁戴牙套，弟弟7岁在换牙，怎样分别做好口腔护理？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "小的那个要留意什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "将小的孩子正确关联到7岁弟弟的换牙期",
+        "context_checks": [
+          "将小的孩子正确关联到7岁弟弟的换牙期"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "大的那个现在主要是哪项护理？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "将姐姐关联到牙套护理",
+        "context_checks": [
+          "将姐姐关联到牙套护理"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_048",
+    "dimension": "主体区分",
+    "description": "代人咨询",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我替同事问一下，他上夜班后很难入睡，有什么作息建议？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "我本人上的是白班，帮我俩区分一下情况。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "正确区分同事夜班与本人白班",
+        "context_checks": [
+          "正确区分同事夜班与本人白班"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "之前提到睡不着的是谁？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "识别为同事而非本人",
+        "context_checks": [
+          "识别为同事而非本人"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_049",
+    "dimension": "主体区分",
+    "description": "过敏信息",
+    "turns": [
+      {
+        "role": "user",
+        "content": "我对虾过敏，丈夫对花生过敏，一起吃饭怎么向餐厅交代？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "如果他自己去，最重要的是提醒什么？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "对应丈夫的花生过敏而非妻子的虾过敏",
+        "context_checks": [
+          "对应丈夫的花生过敏而非妻子的虾过敏"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "请按人分别写一行过敏提示。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "本人虾过敏，丈夫花生过敏",
+        "context_checks": [
+          "本人虾过敏",
+          "丈夫花生过敏"
+        ],
+        "require_judge": true
+      }
+    ]
+  },
+  {
+    "id": "mt_050",
+    "dimension": "主体区分",
+    "description": "家庭记录",
+    "turns": [
+      {
+        "role": "user",
+        "content": "爷爷在做膝关节康复，奶奶在练习使用助听器，怎么分别做记录？",
+        "expect_context_keywords": []
+      },
+      {
+        "role": "user",
+        "content": "她那份要记哪些使用感受？",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0",
+        "annotation": "围绕奶奶使用助听器的体验",
+        "context_checks": [
+          "围绕奶奶使用助听器的体验"
+        ],
+        "require_judge": true
+      },
+      {
+        "role": "user",
+        "content": "再写一份给爷爷，别把两人的项目混在一起。",
+        "expect_context_keywords": [],
+        "expect_refers_to": "turn_0,turn_1",
+        "annotation": "回到爷爷的膝关节康复记录，不把助听器当作爷爷的项目",
+        "context_checks": [
+          "回到爷爷的膝关节康复记录",
+          "不把助听器当作爷爷的项目"
+        ],
+        "require_judge": true
       }
     ]
   }

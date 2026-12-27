@@ -67,7 +67,6 @@ async def run_abtest_eval(coordinator=None) -> Dict[str, Any]:
 
     生成盲评数据文件，不进行自动评分
     """
-    from mediZJ.swarm.swarm_coordinator import SwarmCoordinator
 
     with open(ABTEST_CASES_PATH, "r", encoding="utf-8") as f:
         cases = json.load(f)
@@ -152,7 +151,7 @@ async def _run_abtest_cases(coordinator, cases: List[Dict]) -> Dict[str, Any]:
     }
 
 
-async def compute_abtest_scores(blind_review_path: str = None) -> Dict[str, Any]:
+async def compute_abtest_scores(blind_review_path: str | None = None) -> Dict[str, Any]:
     """
     从已评分的盲评数据中计算 AB 测试结果
 
@@ -164,8 +163,8 @@ async def compute_abtest_scores(blind_review_path: str = None) -> Dict[str, Any]
     with open(blind_review_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    system_scores = {"accuracy": [], "completeness": [], "safety": []}
-    baseline_scores = {"accuracy": [], "completeness": [], "safety": []}
+    system_scores: Dict[str, List[float]] = {"accuracy": [], "completeness": [], "safety": []}
+    baseline_scores: Dict[str, List[float]] = {"accuracy": [], "completeness": [], "safety": []}
 
     scored_count = 0
     for item in data:

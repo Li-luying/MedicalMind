@@ -20,11 +20,16 @@ describe('身份与页面权限', () => {
     await router.push('/o/dashboard')
     expect(router.currentRoute.value.name).toBe('Login')
     expect(router.currentRoute.value.query.redirect).toBe('/o/dashboard')
+    await router.push('/o/evaluations')
+    expect(router.currentRoute.value.name).toBe('Login')
+    expect(router.currentRoute.value.query.redirect).toBe('/o/evaluations')
   })
 
   it('普通用户不能通过后台地址进入运营端', async () => {
     useAuthStore().user = { user_id: 'id', username: 'alice', role: 'user' }
     await router.push('/o/dashboard')
+    expect(router.currentRoute.value.fullPath).toBe('/chat')
+    await router.push('/o/evaluations')
     expect(router.currentRoute.value.fullPath).toBe('/chat')
   })
 
@@ -32,6 +37,8 @@ describe('身份与页面权限', () => {
     useAuthStore().user = { user_id: 'id', username: 'operator', role: 'admin' }
     await router.push('/')
     expect(router.currentRoute.value.fullPath).toBe('/o/dashboard')
+    await router.push('/o/evaluations')
+    expect(router.currentRoute.value.name).toBe('Evaluations')
     await router.push('/chat')
     expect(router.currentRoute.value.fullPath).toBe('/chat')
   })

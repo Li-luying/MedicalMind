@@ -14,13 +14,5 @@
 {% endif %}
 
 ## 输出格式
-请严格按照以下 JSON 格式输出，不要输出其他内容（不要用 Markdown 代码块包裹）：
-{
-  "subtasks": [
-    {
-      "description": "子任务描述",
-      "assigned_agent": "consultation_agent | diagnostic_agent | research_agent"
-    }
-  ],
-  "reason": "任务分解的原因说明"
-}
+输出 JSON 对象，包含 subtasks 数组和简短的分工摘要 reason。subtasks 必须有 1 至 3 个对象。
+每个对象只包含非空的 description 和 assigned_agent。assigned_agent 每次只能选择一个值，取自 consultation_agent、diagnostic_agent、research_agent。不要把多个名字拼接到同一个字段中。

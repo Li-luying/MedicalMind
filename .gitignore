@@ -71,6 +71,10 @@ mediZJ/data/uploads/*
 !mediZJ/data/uploads/.gitkeep
 
 # 测评
+eval_runtime/vendor/
+mediZJ/eval/corpus/
 mediZJ/eval/data/*.json
 mediZJ/eval/reports/*.md
 mediZJ/eval/reports/*.json
+mediZJ/eval/results/*
+!mediZJ/eval/results/.gitkeep

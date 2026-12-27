@@ -9,7 +9,7 @@
   │
   ├─ Path 1: Dense 语义检索  ──┐
   ├─ Path 2: BM25 稀疏检索   ──┤ Milvus RRF 融合 (k=60)
-  └─ Path 3: Entity 实体加权 ──┤ 应用层叠加 (+0.15)
+  └─ Path 3: Entity 实体加权 ──┤ 应用层叠加 (+0.25)
                                 │
                                 ▼
                          按 doc_id 去重 → 最终 Top-K
@@ -90,18 +90,18 @@ return {doc_id: count/max_score for ...}
 Milvus RRF 结果返回后，在应用层叠加 Entity Boost：
 
 ```python
-ENTITY_BONUS_COEFFICIENT = 0.15
+ENTITY_BONUS = 0.25
 
 normalized_rrf = raw_rrf / (2 / (RRF_K + 1))  # 固定因子：两路均排第一时的 RRF 理论上界
-bonus = entity_boost.get(doc_id, 0.0) * 0.15  # 实体加权
+bonus = entity_boost.get(doc_id, 0.0) * ENTITY_BONUS  # 实体加权
 final_score = min(normalized_rrf + bonus, 1.0)  # 上限 1.0，仅用于排序
 ```
 
-**注意**：`final_score` 是排序分，不是相关性度量——RRF 只由排名决定，即使全库都不相关，排第一的仍会拿到高分。相关性由独立的 `relevance`（query 与文档向量的余弦）承担，低于 `KB_MIN_RELEVANCE`（默认 0.65）的召回在 `search()` 返回前被丢弃，避免把最相近的无关文档当作证据引用。
+`final_score` 只用于排序。实体分按各文档命中的不同查询实体数归一化，最高加 0.25。RRF 只观察名次，即使所有候选都不相关，第一名依然可能得到高分。
 
-**设计意图**：Milvus RRF 依赖 embedding / BM25 做语义匹配，对精确术语不敏感（如"心肌梗死"和"心梗"语义近但词面不同）。Entity Boost 作为确定性补充，当 query 中出现与知识库文档精确匹配的医学实体时给予固定加分，保证术语级检索准确率。
+相关性由查询与文本块的向量余弦衡量。默认 `KB_MIN_RELEVANCE=0.65`。当块得分略低于阈值且相差不超过 0.10，检索器还会检查双路排名、实体分和主题词是否支持复核。一次查询最多从原文选择 3 个不超过 192 字符的段落重新编码。只有局部证据更强时才使用段落分。复核不可用时保留原始块分。
 
-最终按 `doc_id` 去重，保留 `final_score` 最高的记录。
+先过滤低于阈值的块，再按融合得分排序并以 `doc_id` 去重，最后取前 K 篇。无法计算向量相关度时沿用降级策略，保留候选并标记相关度缺失。评测使用实际返回的文档排名，另见[同一候选集的检索对照](evaluation-report-2026-12-27.md)。
 
 ## 六、全链路引用标注
 

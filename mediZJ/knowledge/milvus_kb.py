@@ -28,6 +28,7 @@ from pymilvus import (
     Function, FunctionType,
 )
 from mediZJ.knowledge.entity_index import MedicalEntityIndex
+from mediZJ.knowledge.passage_relevance import ENTITY_BONUS, RRF_K, verify_passages
 from mediZJ.memory.embedding import load_embedding_model
 
 COLLECTION_NAME = "medical_knowledge_v2"
@@ -36,7 +37,7 @@ COLLECTION_NAME = "medical_knowledge_v2"
 # 避免库内没有对应文档时把最相近的无关文档当成证据引用。
 # 实测标定（bge-small-zh-v1.5，clinical_guideline）：命中 0.81~0.84，未命中 0.49~0.59。
 # 设为 0 可关闭门控，回退到改动前行为。
-_DEFAULT_MIN_RELEVANCE = float(os.getenv("KB_MIN_RELEVANCE", "0.50"))
+_DEFAULT_MIN_RELEVANCE = float(os.getenv("KB_MIN_RELEVANCE", "0.65"))
 
 
 def _cosine_relevance(query_vector, doc_vector) -> Optional[float]:
@@ -361,7 +362,7 @@ class MedicalKnowledgeBase:
         results = self.milvus_client.hybrid_search(
             collection_name=self.collection_name,
             reqs=[dense_req, sparse_req],
-            ranker=RRFRanker(k=60),
+            ranker=RRFRanker(k=RRF_K),
             limit=top_k * 3,
             output_fields=[
                 "id", "doc_id", "doc_type", "chunk_id",
@@ -379,6 +380,20 @@ class MedicalKnowledgeBase:
                 hit["distance"] = 0.0
         return results[0], query_vector
 
+    def _verify_hits(
+        self, query: str, query_vector: Any, hits: list[dict[str, Any]],
+        entity_boost: dict[str, float], threshold: float,
+    ) -> dict[str, float]:
+        """使用同一余弦门槛复核长块中的匹配段落，不改变 RRF 排名。"""
+        for hit in hits:
+            entity = hit.get("entity", {})
+            hit["_doc_id"] = entity.get("doc_id", "")
+            hit["_text"] = entity.get("text", "")
+            hit["_relevance"] = _cosine_relevance(query_vector, entity.get("dense_vector"))
+        return verify_passages(
+            query, query_vector, hits, entity_boost, threshold, self.entity_index, self.embedding_model
+        )
+
     @_serialized
     def search(
         self,
@@ -394,7 +409,7 @@ class MedicalKnowledgeBase:
             query: 查询文本
             top_k: 返回 Top-K 个去重文档
             filter_type: 可选文档类型过滤
-            min_relevance: 语义相关性下限（余弦），缺省取 KB_MIN_RELEVANCE（0.65）。
+            min_relevance: 块或复核段落的余弦下限，缺省取 KB_MIN_RELEVANCE。
                 低于该值的召回会被丢弃——库内没有对应文档时宁可返回空，
                 也不要把最相近的无关文档当作证据。
 
@@ -433,94 +448,52 @@ class MedicalKnowledgeBase:
                     t.tool_attrs.result_summary = "knowledge_search_failed"
                 raise RuntimeError("知识库检索暂不可用") from e
 
-            # Step 3: RRF 线性动态映射 + Entity Boost 融合
-            ENTITY_BONUS_COEFFICIENT = 0.25
-            RRF_K = 60
-
-            # 归一化因子固定为两路检索均排第一时的 RRF 理论上界。
-            # 不能用「本次结果集内的最高分」——那会让 top1 恒为 1.0，与真实相关度无关。
-            normalization_factor = 2.0 / (RRF_K + 1)
-
+            # 先过滤块，再合并文档并取前 K。低相关块不能挤掉同文档的有效片段。
+            passages = self._verify_hits(query, query_vector, hits, entity_boost, threshold)
+            normalization = 2.0 / (RRF_K + 1)
             scoring_detail = []
+            ranked = []
+            filtered_count = 0
             for hit in hits:
-                doc_id = hit.get("entity", {}).get("doc_id", "")
-                hit["_doc_id"] = doc_id
-                hit["_text"] = hit.get("entity", {}).get("text", "")
-                hit["_relevance"] = _cosine_relevance(
-                    query_vector, hit.get("entity", {}).get("dense_vector")
-                )
-
+                doc_id = hit["_doc_id"] or str(hit.get("id", ""))
                 raw_rrf = hit.get("distance", 0.0)
-                # 进行比例归一化缩放
-                normalized_rrf = raw_rrf / normalization_factor if normalization_factor > 0 else raw_rrf
-                bonus = entity_boost.get(doc_id, 0.0) * ENTITY_BONUS_COEFFICIENT
-
-                # 融合最终得分
-                hit["final_score"] = min(normalized_rrf + bonus, 1.0)
+                normalized_rrf = raw_rrf / normalization
+                bonus = entity_boost.get(doc_id, 0.0) * ENTITY_BONUS
+                score = min(normalized_rrf + bonus, 1.0)
+                chunk = hit["_relevance"]
+                passage = passages.get(str(hit.get("id")))
+                local = passage is not None and chunk is not None and passage > chunk
+                rel = passage if local else chunk
+                rel = round(rel, 4) if rel is not None else None
                 scoring_detail.append({
                     "doc_id": doc_id,
                     "raw_rrf": round(raw_rrf, 6),
                     "normalized_rrf": round(normalized_rrf, 4),
                     "entity_bonus": round(bonus, 4),
-                    "final_score": round(hit["final_score"], 4),
-                    "relevance": (
-                        round(hit["_relevance"], 4)
-                        if hit["_relevance"] is not None else None
-                    ),
+                    "final_score": round(score, 4),
+                    "relevance": rel,
+                    "relevance_scope": "passage" if local else "chunk",
                 })
+                if threshold > 0 and rel is not None and rel < threshold:
+                    filtered_count += 1
+                    continue
+                ranked.append((score, doc_id, hit, rel, local))
 
-            # Step 4: 按 final_score 重排
-            hits.sort(key=lambda h: h["final_score"], reverse=True)
-
-            # Step 5: 按 doc_id 去重，保留最高 final_score
-            seen_docs: Dict[str, Dict[str, Any]] = {}
-            for hit in hits:
-                doc_id = hit["_doc_id"]
-                if not doc_id:
-                    doc_id = str(hit.get("id", ""))
-                score = hit["final_score"]
-                if doc_id not in seen_docs or score > seen_docs[doc_id]["score"]:
-                    seen_docs[doc_id] = {
-                        "id": hit.get("id"),
-                        "content": hit["_text"],
-                        "metadata": {
-                            "doc_id": doc_id,
-                            "type": hit.get("entity", {}).get("doc_type", ""),
-                        },
-                        "score": round(score, 4),
-                        "relevance": (
-                            round(hit["_relevance"], 4)
-                            if hit.get("_relevance") is not None else None
-                        ),
-                    }
-
-            # Step 6: 按分数排序，取 top_k
-            top_docs = sorted(
-                seen_docs.values(), key=lambda d: d["score"], reverse=True,
-            )[:top_k]
-
-            # Step 6.5: 语义相关性门控——宁可返回空，也不要把无关文档当成证据
-            if threshold > 0:
-                kept = []
-                for doc in top_docs:
-                    rel = doc.get("relevance")
-                    if rel is None:
-                        logger.warning(
-                            f"Relevance unavailable for {doc['metadata'].get('doc_id')}, "
-                            "passing through without gating"
-                        )
-                        kept.append(doc)
-                    elif rel >= threshold:
-                        kept.append(doc)
-                    else:
-                        logger.debug(
-                            f"Filtered irrelevant doc {doc['metadata'].get('doc_id')} "
-                            f"(relevance={rel} < {threshold})"
-                        )
-                filtered_count = len(top_docs) - len(kept)
-                top_docs = kept
-            else:
-                filtered_count = 0
+            # 同分保留 Milvus 的原始顺序，比较未舍入的融合分。
+            top_docs: List[Dict[str, Any]] = []
+            seen: set[str] = set()
+            for score, doc_id, hit, rel, local in sorted(ranked, key=lambda row: -row[0]):
+                if len(top_docs) >= top_k:
+                    break
+                if doc_id in seen:
+                    continue
+                seen.add(doc_id)
+                top_docs.append({
+                    "id": hit.get("id"), "content": hit["_text"],
+                    "metadata": {"doc_id": doc_id, "type": hit.get("entity", {}).get("doc_type", "")},
+                    "score": round(score, 4), "relevance": rel,
+                    "relevance_scope": "passage" if local else "chunk",
+                })
 
             # Step 7: 还原完整文档内容（拼接所有 chunk），补充完整 metadata
             for doc in top_docs:
@@ -536,8 +509,9 @@ class MedicalKnowledgeBase:
                 t.tool_attrs.result_summary = json.dumps({
                     "paths": ["dense_vector(IP)", "native_bm25_sparse", "entity_exact_match"],
                     "rrf_k": RRF_K,
-                    "entity_bonus_coefficient": ENTITY_BONUS_COEFFICIENT,
+                    "entity_bonus_coefficient": ENTITY_BONUS,
                     "entity_boost_matches": len(entity_boost),
+                    "passages_checked": len(passages),
                     "raw_candidates": len(hits),
                     "scoring_top5": scoring_detail[:5],
                     "min_relevance": threshold,

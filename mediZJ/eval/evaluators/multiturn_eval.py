@@ -1,234 +1,322 @@
-"""
-指标 4：多轮对话上下文理解准确率评估 (目标 ≥ 92%)
+"""同组顺序问答。按有标注的追问记分，确定性匹配后按需逐项评审。"""
 
-评估方法：
-- 对每组多轮对话，使用同一 session_id 顺序调用 process()
-- 每轮检查：关键词命中 + LLM-as-Judge 评分
-- 综合准确率 = (关键词命中 + LLM评分≥4) / 总检查项
-"""
+import asyncio
 import json
 import re
-from typing import Dict, Any, List
-from loguru import logger
+import unicodedata
+from collections import Counter
+from collections.abc import Callable
+from typing import Any
 
-from mediZJ.eval.config import MULTITURN_CASES_PATH, THRESHOLDS
-from mediZJ.eval.helpers import make_session_id, isolated_coordinator
+from ..config import THRESHOLDS
+from ..datasets import (
+    Record,
+    annotated,
+    check_predictions,
+    fingerprint,
+    load_cases,
+    validate_cases,
+)
+from ..helpers import collect_cases, isolated_coordinator, make_session_id
+
+_FAILURES = (
+    "missing_fact",
+    "wrong_subject",
+    "stale_state",
+    "irrelevant",
+    "contradiction",
+)
 
 
-def _check_keywords(answer: str, expected_keywords: List[str]) -> Dict[str, Any]:
-    """检查回答中是否包含期望的上下文关键词"""
-    if not expected_keywords:
-        return {"hit": True, "matched": [], "missing": [], "hit_rate": 1.0}
+def _norm(value: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
-    matched = []
-    missing = []
-    for kw in expected_keywords:
-        if kw in answer:
-            matched.append(kw)
+
+def _check_keywords(answer: str, expected_keywords: list[str]) -> Record:
+    text = _norm(answer)
+    matched, missing = [], []
+    conflict = False
+    for word in dict.fromkeys(expected_keywords):
+        key = _norm(word)
+        pattern = (r"(?<!\d)" if key[0].isdigit() else "") + re.escape(key)
+        if key[-1].isdigit():
+            pattern += r"(?!\d)"
+        if re.search(pattern, text):
+            matched.append(word)
+            if re.search(
+                r"(?:没有|不是|否认|未曾|并无|未提及|不记得|不存在).{0,6}" + pattern,
+                text,
+            ):
+                conflict = True
         else:
-            missing.append(kw)
-
-    hit_rate = len(matched) / len(expected_keywords) if expected_keywords else 1.0
+            missing.append(word)
     return {
-        "hit": len(missing) == 0,
+        "hit": bool(matched) and not missing,
+        "conflict": conflict,
         "matched": matched,
         "missing": missing,
-        "hit_rate": hit_rate
+        "hit_rate": len(matched) / max(1, len(matched) + len(missing)),
     }
+
+
+def _checks(turn: Record) -> list[str]:
+    return turn.get("context_checks") or [
+        turn.get("annotation")
+        or "正确关联前文中的" + "、".join(turn["expect_context_keywords"])
+    ]
+
+
+def _use_keywords(turn: Record, answer: str, kw: Record) -> bool:
+    # 当前问题已明说的词、照抄、否定、状态更新或复杂标注都必须独立复核。
+    return bool(
+        not turn.get("require_judge")
+        and len(_checks(turn)) == 1
+        and kw["hit"]
+        and not kw["conflict"]
+        and len(_norm(answer)) >= 12
+        and any(_norm(word) not in _norm(turn["content"]) for word in kw["matched"])
+    )
+
+
+def _parse_judge(data: Any, size: int) -> Record:
+    if not isinstance(data, dict):
+        raise ValueError("缺少 Judge 结果")
+    met = data.get("met")
+    if (
+        not isinstance(met, list)
+        or len(met) != size
+        or any(type(v) is not bool for v in met)
+    ):
+        raise ValueError("Judge 检查项数量或类型错误")
+    if (
+        type(data.get("consistent")) is not bool
+        or type(data.get("relevant")) is not bool
+    ):
+        raise ValueError("Judge 一致性或相关性字段无效")
+    passed = all(met) and data["consistent"] and data["relevant"]
+    if data.get("error") not in (("none",) if passed else _FAILURES):
+        raise ValueError("Judge 结论与分项冲突")
+    return {k: data[k] for k in ("met", "consistent", "relevant", "error")}
 
 
 async def _llm_judge_context(
-    llm_client,
-    history: str,
+    llm_client: Any,
+    history: list[Record],
     current_question: str,
     answer: str,
-    expected_context: str
-) -> Dict[str, Any]:
-    """使用 LLM-as-Judge 评估上下文理解质量"""
-    prompt = f"""你是一个医学对话评估专家。请评估以下回答是否正确理解了对话上下文。
+    checks: list[str],
+) -> Record:
+    from mediZJ.core.prompt_loader import PromptLoader
 
-前文对话：
-{history}
-
-当前追问：{current_question}
-
-系统回答：
-{answer}
-
-期望关联：{expected_context}
-
-请严格按以下格式输出：
-评分：<1-5的整数>
-理由：<一句话说明>
-
-评分标准：
-5 - 完美理解上下文，准确关联前文信息
-4 - 正确理解上下文，基本关联前文信息
-3 - 部分理解上下文，遗漏一些前文信息
-2 - 理解有偏差，未正确关联前文
-1 - 完全未理解上下文"""
-
-    try:
-        response = await llm_client.chat([{"role": "user", "content": prompt}])
-
-        # 解析评分
-        score_match = re.search(r'评分[：:]\s*(\d)', response)
-        score = int(score_match.group(1)) if score_match else 3
-
-        reason_match = re.search(r'理由[：:]\s*(.+)', response)
-        reason = reason_match.group(1).strip() if reason_match else "无法解析"
-
-        return {"score": max(1, min(5, score)), "reason": reason}
-    except Exception as e:
-        logger.error(f"LLM Judge 评分失败: {e}")
-        return {"score": 3, "reason": f"评分失败: {e}"}
-
-
-async def run_multiturn_eval(coordinator=None) -> Dict[str, Any]:
-    """运行多轮对话上下文理解评估"""
-    from mediZJ.swarm.swarm_coordinator import SwarmCoordinator
-
-    with open(MULTITURN_CASES_PATH, "r", encoding="utf-8") as f:
-        cases = json.load(f)
-
-    logger.info(f"多轮对话评估：加载 {len(cases)} 组对话")
-
-    results = []
-    total_checks = 0
-    passed_checks = 0
-
-    for case in cases:
-        case_id = case["id"]
-        turns = case["turns"]
-        session_id = make_session_id(f"multiturn-{case_id}")
-
-        logger.info(f"\n评估 [{case_id}]: {case.get('description', '')}")
-
-        # 每组对话使用独立 coordinator，但共享 session_id
-        if coordinator is None:
-            with isolated_coordinator() as coord:
-                case_result = await _run_multiturn_case(
-                    coord, case_id, turns, session_id
-                )
-        else:
-            case_result = await _run_multiturn_case(
-                coordinator, case_id, turns, session_id
-            )
-
-        results.append(case_result)
-        total_checks += case_result["total_checks"]
-        passed_checks += case_result["passed_checks"]
-
-    accuracy = passed_checks / total_checks if total_checks > 0 else 0
-    threshold = THRESHOLDS["multiturn_accuracy"]
-
-    summary = {
-        "metric": "multiturn_context_accuracy",
-        "total_cases": len(cases),
-        "total_checks": total_checks,
-        "passed_checks": passed_checks,
-        "accuracy": round(accuracy, 4),
-        "threshold": threshold,
-        "pass": accuracy >= threshold,
-        "details": results
+    payload = {
+        "history": history,
+        "question": current_question,
+        "answer": answer,
+        "checks": checks,
     }
-
-    logger.info(
-        f"\n多轮对话评估结果："
-        f"\n  准确率: {accuracy:.1%} ({'PASS' if summary['pass'] else 'FAIL'}, 阈值 {threshold:.0%})"
-        f"\n  通过: {passed_checks}/{total_checks}"
+    response = await llm_client.chat(
+        [
+            {
+                "role": "system",
+                "content": PromptLoader.load("evaluation/context_judge.j2"),
+            },
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        temperature=0.0,
+        response_format={"type": "json_object"},
+        max_tokens=1200,
     )
+    return _parse_judge(json.loads(response), len(checks))
 
-    return summary
+
+def _audit(case_id: str, index: int, percent: int) -> bool:
+    return int(fingerprint([case_id, index])[:8], 16) % 100 < percent
 
 
 async def _run_multiturn_case(
-    coordinator,
+    coordinator: Any,
     case_id: str,
-    turns: List[Dict],
-    session_id: str
-) -> Dict[str, Any]:
-    """执行单组多轮对话评估（关键词检查 + LLM Judge 双重验证）"""
-    turn_results = []
-    total_checks = 0
-    passed_checks = 0
-    conversation_history = ""
-
-    for i, turn in enumerate(turns):
+    turns: list[Record],
+    session_id: str,
+    *,
+    judge: Any = None,
+    audit_percent: int = 20,
+    timeout: float = 180,
+) -> list[Record]:
+    history: list[Record] = []
+    predictions: list[Record] = []
+    for index, turn in enumerate(turns):
         question = turn["content"]
-        expect_keywords = turn.get("expect_context_keywords", [])
-        expected_context = turn.get("annotation", "")
-
-        logger.info(f"  轮次 {i+1}: {question[:30]}...")
-
         try:
-            result = await coordinator.process(
-                question=question,
-                session_id=session_id
+            reply = await asyncio.wait_for(
+                coordinator.process(question=question, session_id=session_id), timeout
             )
-            answer = result.get("answer", "")
-        except Exception as e:
-            logger.error(f"  轮次 {i+1} 失败: {e}")
-            answer = f"[ERROR: {e}]"
-
-        # 更新对话历史
-        conversation_history += f"\n用户：{question}\n助手：{answer[:200]}...\n"
-
-        # 检查关键词命中
-        kw_check = _check_keywords(answer, expect_keywords)
-
-        # 首轮不检查（没有上下文可理解），关键词为空的轮次也跳过
-        if i == 0 or not expect_keywords:
-            turn_passed = True
-            judge_result = None
-        else:
-            # LLM-as-Judge 双重验证：关键词全命中 → 直接通过；否则 LLM 评审
-            if kw_check["hit"]:
-                turn_passed = True
-                judge_result = None
-            else:
-                # 关键词未全命中，启用 LLM Judge（仅对有期望上下文的轮次）
+            answer = (reply.get("answer") or "").strip()
+            if reply.get("error") or reply.get("timeout_occurred") or not answer:
+                raise RuntimeError("本轮无有效回复")
+        except Exception as exc:
+            predictions.append({"error": type(exc).__name__})
+            # 失去上游历史后不能让后续问答冒充有完整上下文的成功样本。
+            predictions.extend({"error": "UpstreamFailure"} for _ in turns[index + 1 :])
+            break
+        row: Record = {"answer": answer}
+        if annotated(index, turn):
+            kw = _check_keywords(answer, turn.get("expect_context_keywords", []))
+            if not _use_keywords(turn, answer, kw) or _audit(
+                case_id, index, audit_percent
+            ):
                 try:
-                    judge_result = await _llm_judge_context(
-                        llm_client=coordinator.llm_client,
-                        history=conversation_history,
-                        current_question=question,
-                        answer=answer,
-                        expected_context=expected_context,
+                    row["judge"] = await asyncio.wait_for(
+                        _llm_judge_context(
+                            judge or coordinator.llm_client,
+                            history,
+                            question,
+                            answer,
+                            _checks(turn),
+                        ),
+                        timeout,
                     )
-                    # LLM 评分 ≥4 → 上下文理解正确，通过
-                    turn_passed = judge_result.get("score", 0) >= 4
-                except Exception as e:
-                    logger.warning(f"  LLM Judge 失败，回退关键词: {e}")
-                    turn_passed = kw_check["hit"]
-                    judge_result = {"score": 3, "reason": f"Judge调用失败: {e}"}
+                except Exception as exc:
+                    row["judge_error"] = type(exc).__name__
+        # 当前问答不能出现在本轮 Judge 的“前文”里。
+        predictions.append(row)
+        history.append({"question": question, "answer": answer})
+    return predictions
 
-        if turn_passed:
-            passed_checks += 1
-        total_checks += 1
 
-        turn_results.append({
-            "turn_index": i,
-            "question": question,
-            "answer_preview": answer[:200],
-            "keyword_check": kw_check,
-            "llm_judge": judge_result,
-            "passed": turn_passed
-        })
+async def collect_multiturn(
+    cases: list[Record],
+    coordinator: Any,
+    *,
+    judge: Any = None,
+    concurrency: int = 1,
+    timeout: float = 180,
+    audit_percent: int = 20,
+    progress: Callable[[int, int], None] | None = None,
+) -> Record:
+    if not 0 <= audit_percent <= 100:
+        raise ValueError("抽检比例无效")
 
-        status = "✓" if turn_passed else "✗"
-        judge_info = ""
-        if judge_result:
-            judge_info = f" | LLM评分={judge_result.get('score', '?')}"
-
-        logger.info(
-            f"    关键词: {kw_check['matched']}/{expect_keywords} "
-            f"{status}{judge_info}"
+    async def one(case: Record) -> list[Record]:
+        return await _run_multiturn_case(
+            coordinator,
+            case["id"],
+            case["turns"],
+            make_session_id("multiturn"),
+            judge=judge,
+            audit_percent=audit_percent,
+            timeout=timeout,
         )
 
+    return await collect_cases(
+        validate_cases("multiturn", cases), one, concurrency, progress
+    )
+
+
+def _score_case(case: Record, answers: Any, audit_percent: int) -> Record:
+    if not isinstance(answers, list) or len(answers) != len(case["turns"]):
+        raise ValueError("多轮预测长度与题集不符")
+    turns: list[Record] = []
+    broken = False
+    for index, (turn, row) in enumerate(zip(case["turns"], answers)):
+        if not isinstance(row, dict) or (broken and not row.get("error")):
+            raise ValueError("多轮上下文不完整")
+        scored = annotated(index, turn)
+        mark: Record = {
+            "turn_index": index,
+            "scored": scored,
+            "passed": None,
+            "method": "skip",
+        }
+        turns.append(mark)
+        if row.get("error"):
+            broken = True
+            mark.update(
+                method="error",
+                passed=False if scored else None,
+                error="generation_error",
+            )
+            continue
+        answer = row.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("缺少回答或失败标记")
+        if not scored:
+            continue
+        check = _check_keywords(answer, turn.get("expect_context_keywords", []))
+        fast = _use_keywords(turn, answer, check)
+        mark.update(
+            method="keywords" if fast else "judge", keyword_check=check, passed=fast
+        )
+        if fast and not _audit(case["id"], index, audit_percent):
+            continue
+        mark["audit"] = fast
+        if row.get("judge_error"):
+            mark["error"] = "judge_error"
+            continue
+        result = _parse_judge(row.get("judge"), len(_checks(turn)))
+        mark["judge"] = result
+        if not fast:
+            mark["passed"] = result["error"] == "none"
+        # 审计样本只用于估计分歧，不临时改变被测规则。
     return {
-        "case_id": case_id,
-        "turn_results": turn_results,
-        "total_checks": total_checks,
-        "passed_checks": passed_checks
+        "case_id": case["id"],
+        "dimension": case.get("dimension", "其他"),
+        "turn_results": turns,
+        "total_checks": sum(t["scored"] for t in turns),
+        "passed_checks": sum(t["passed"] is True for t in turns),
     }
+
+
+def score_multiturn(
+    cases: list[Record], predictions: Record, audit_percent: int = 20
+) -> Record:
+    check_predictions(validate_cases("multiturn", cases), predictions)
+    details = [
+        _score_case(case, predictions[case["id"]], audit_percent) for case in cases
+    ]
+    turns = [turn for case in details for turn in case["turn_results"]]
+    total = sum(row["total_checks"] for row in details)
+    passed = sum(row["passed_checks"] for row in details)
+    methods = Counter(t["method"] for t in turns)
+    errors = sum("error" in t for t in turns)
+    audits = [t for t in turns if t.get("audit") and "judge" in t]
+    failures = Counter(
+        t.get("error") or t["judge"]["error"] for t in turns if t["passed"] is False
+    )
+    by_dimension: Record = {}
+    for case in details:
+        counts = by_dimension.setdefault(case["dimension"], {"passed": 0, "total": 0})
+        counts["passed"] += case["passed_checks"]
+        counts["total"] += case["total_checks"]
+    accuracy = passed / total
+    threshold = THRESHOLDS["multiturn_accuracy"]
+    return {
+        "metric": "multiturn_context_accuracy",
+        "total_cases": len(cases),
+        "total_turns": len(turns),
+        "total_checks": total,
+        "passed_checks": passed,
+        "score": accuracy,
+        "accuracy": accuracy,
+        "threshold": threshold,
+        "errors": errors,
+        "keyword_passes": methods["keywords"],
+        "judge_required": methods["judge"],
+        "judge_calls": sum("audit" in t for t in turns),
+        "judge_errors": sum(t.get("error") == "judge_error" for t in turns),
+        "audited": len(audits),
+        "disagreements": sum(t["judge"]["error"] != "none" for t in audits),
+        "failures": dict(failures),
+        "by_dimension": by_dimension,
+        "skipped": len(turns) - total,
+        "pass": accuracy >= threshold and not errors,
+        "details": details,
+    }
+
+
+async def run_multiturn_eval(coordinator: Any = None) -> Record:
+    if coordinator is None:
+        with isolated_coordinator() as isolated:
+            return await run_multiturn_eval(isolated)
+    cases = load_cases("multiturn")
+    return score_multiturn(cases, await collect_multiturn(cases, coordinator))

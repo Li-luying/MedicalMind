@@ -7,6 +7,8 @@ LeadAgent：任务分解和结果汇总
 - 不直接调用 Worker
 - Worker 自主认领任务并执行
 """
+import json
+import re
 import uuid
 import time
 from typing import Dict, Any, List, Optional, Callable
@@ -46,6 +48,48 @@ _QUESTION_TOOL_SCHEMA = {
         },
     },
 }
+
+
+ROUTING_TEMPERATURE = 0.2
+_WORKERS = {"consultation_agent", "research_agent", "diagnostic_agent"}
+
+
+def _parse_assessment(content: str) -> Dict[str, Any]:
+    """只接受完整 JSON 或单个 JSON 围栏。回退时保留失败标记供评测区分。"""
+    body = (content or "").strip()
+    wrapped = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", body, re.I | re.S)
+    try:
+        data = json.loads(wrapped.group(1) if wrapped else body)
+    except json.JSONDecodeError:
+        marker = "_parse_error"
+    else:
+        tasks = data.get("subtasks") if isinstance(data, dict) else None
+        if (
+            isinstance(tasks, list) and 1 <= len(tasks) <= len(_WORKERS)
+            and all(
+                isinstance(task, dict) and isinstance(task.get("assigned_agent"), str)
+                and task["assigned_agent"] in _WORKERS
+                and isinstance(task.get("description"), str) and task["description"].strip()
+                for task in tasks
+            )
+            and len({task["assigned_agent"] for task in tasks}) == len(tasks)
+        ):
+            return {
+                "subtasks": [
+                    {"assigned_agent": task["assigned_agent"], "description": task["description"].strip(),
+                     "type": "knowledge_search"} for task in tasks
+                ],
+                "reason": data["reason"] if isinstance(data.get("reason"), str) else "",
+            }
+        marker = "_schema_violation"
+
+    logger.warning("LeadAgent 路由结构异常 ({})", marker)
+    return {
+        "subtasks": [{"type": "knowledge_search", "description": "回答用户问题并留意紧急风险",
+                      "assigned_agent": "consultation_agent"}],
+        "reason": "任务分解格式异常，使用默认咨询路径",
+        marker: True,
+    }
 
 
 class LeadAgent:
@@ -218,6 +262,7 @@ class LeadAgent:
                 response = await self.llm_client.chat_with_tools_stream(
                     messages=messages,
                     tools=None,
+                    temperature=ROUTING_TEMPERATURE,
                     response_format={"type": "json_object"},
                     on_reasoning_token=lambda token: self.on_thinking(
                         content=token,
@@ -228,58 +273,11 @@ class LeadAgent:
             else:
                 content = await self.llm_client.chat(
                     messages,
+                    temperature=ROUTING_TEMPERATURE,
                     response_format={"type": "json_object"},
                 )
 
-            logger.debug(f"LeadAgent assessment: {content[:200]}...")
-
-            import json
-
-            try:
-                result = json.loads(content)
-            except json.JSONDecodeError as e:
-                logger.warning(f"LeadAgent JSON 解析失败: {e}, content={content[:200]}")
-                result = {
-                    "subtasks": [{
-                        "type": "knowledge_search",
-                        "description": "回答用户问题",
-                        "assigned_agent": "consultation_agent"
-                    }],
-                    "reason": "无法解析 LLM 响应，默认使用 ConsultationAgent",
-                    "_parse_error": str(e),
-                }
-
-            # JSON Schema 校验
-            if not isinstance(result, dict) or "subtasks" not in result:
-                logger.warning(f"LeadAgent 输出不符合 Schema，回退: {str(result)[:200]}")
-                result = {
-                    "subtasks": [{
-                        "type": "knowledge_search",
-                        "description": "回答用户问题",
-                        "assigned_agent": "consultation_agent"
-                    }],
-                    "reason": "LLM 输出不符合预期格式，默认使用 ConsultationAgent",
-                    "_schema_violation": True,
-                }
-
-            # 校验每个 subtask 的必需字段
-            for i, st in enumerate(result.get("subtasks", [])):
-                if not isinstance(st, dict):
-                    logger.warning(f"LeadAgent subtask[{i}] 非 dict，回退")
-                    result = {
-                        "subtasks": [{
-                            "type": "knowledge_search",
-                            "description": "回答用户问题",
-                            "assigned_agent": "consultation_agent"
-                        }],
-                        "reason": "subtask 格式异常，默认使用 ConsultationAgent",
-                        "_schema_violation": True,
-                    }
-                    break
-                # 确保必需字段存在
-                st.setdefault("type", "knowledge_search")
-                st.setdefault("description", "回答用户问题")
-                st.setdefault("assigned_agent", "consultation_agent")
+            result = _parse_assessment(content)
 
             # 发射 thinking 内容：以可读文本描述分解结果
             if self.on_thinking:
@@ -307,13 +305,13 @@ class LeadAgent:
             return result
 
         except Exception as e:
-            logger.error(f"LeadAgent assessment error: {e}")
+            logger.error("LeadAgent assessment error ({})", type(e).__name__)
             if self.on_thinking_done:
                 elapsed = round(time.monotonic() - think_start, 1)
                 self.on_thinking_done(iteration=iteration, elapsed_seconds=elapsed)
             return {
                 "subtasks": [],
-                "reason": f"评估失败：{e}"
+                "reason": "任务分解服务暂不可用"
             }
 
     def create_subtasks(

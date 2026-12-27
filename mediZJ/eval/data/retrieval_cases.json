@@ -208,5 +208,921 @@
     "expected_doc_ids": ["lifestyle_05_symptoms_emergency"],
     "expected_doc_types": ["lifestyle"],
     "relevant_keywords": ["急救", "处理", "紧急"]
+  },
+  {
+    "id": "retr_031",
+    "query": "病案编码中，支气管哮喘和肺炎各用哪个 ICD-10 码？",
+    "expected_doc_ids": [
+      "disease_classification_13_icd10_呼吸系统疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "支气管哮喘"
+    ]
+  },
+  {
+    "id": "retr_032",
+    "query": "胃食管反流病属于消化系统的哪个疾病编码？",
+    "expected_doc_ids": [
+      "disease_classification_14_icd10_消化系统疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "胃食管反流病"
+    ]
+  },
+  {
+    "id": "retr_033",
+    "query": "神经系统 ICD-10 表里怎么查偏头痛的编码？",
+    "expected_doc_ids": [
+      "disease_classification_15_icd10_神经系统疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "偏头痛"
+    ]
+  },
+  {
+    "id": "retr_034",
+    "query": "想核对痛风和类风湿关节炎的分类代码",
+    "expected_doc_ids": [
+      "disease_classification_16_icd10_肌肉骨骼系统疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "类风湿关节炎"
+    ]
+  },
+  {
+    "id": "retr_035",
+    "query": "尿路感染的 ICD-10 编码在泌尿系统哪一项？",
+    "expected_doc_ids": [
+      "disease_classification_17_icd10_泌尿生殖系统疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "尿路感染"
+    ]
+  },
+  {
+    "id": "retr_036",
+    "query": "精神和行为障碍中的失眠症和抑郁症分别如何编码",
+    "expected_doc_ids": [
+      "disease_classification_18_icd10_精神和行为障碍"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "失眠症"
+    ]
+  },
+  {
+    "id": "retr_037",
+    "query": "皮肤病分类里，荨麻疹的 ICD 编号是什么？",
+    "expected_doc_ids": [
+      "disease_classification_19_icd10_皮肤和皮下组织疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "荨麻疹"
+    ]
+  },
+  {
+    "id": "retr_038",
+    "query": "眼科病历上白内障与青光眼的疾病编码",
+    "expected_doc_ids": [
+      "disease_classification_20_icd10_眼和附器疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "白内障"
+    ]
+  },
+  {
+    "id": "retr_039",
+    "query": "中耳炎和耳鸣 ICD-10 代码查询",
+    "expected_doc_ids": [
+      "disease_classification_21_icd10_耳和乳突疾病"
+    ],
+    "expected_doc_types": [
+      "disease_classification"
+    ],
+    "relevant_keywords": [
+      "中耳炎"
+    ]
+  },
+  {
+    "id": "retr_040",
+    "query": "高脂血症患者日常饮食要怎样限制饱和脂肪？",
+    "expected_doc_ids": [
+      "lifestyle_06_lifestyle_高脂血症"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "饱和脂肪"
+    ]
+  },
+  {
+    "id": "retr_041",
+    "query": "得了痛风，日常哪些高嘌呤食物要少碰？",
+    "expected_doc_ids": [
+      "lifestyle_07_lifestyle_痛风"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "嘌呤"
+    ]
+  },
+  {
+    "id": "retr_042",
+    "query": "哮喘患者平时如何避开花粉和烟雾？",
+    "expected_doc_ids": [
+      "lifestyle_08_lifestyle_哮喘"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "花粉"
+    ]
+  },
+  {
+    "id": "retr_043",
+    "query": "胃炎容易犯，平时如何安排进餐次数和易消化食物？",
+    "expected_doc_ids": [
+      "lifestyle_09_lifestyle_胃炎"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "少食多餐"
+    ]
+  },
+  {
+    "id": "retr_044",
+    "query": "肝炎患者在饮食和睡眠上有哪些生活注意事项？",
+    "expected_doc_ids": [
+      "lifestyle_10_lifestyle_肝炎"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "休息"
+    ]
+  },
+  {
+    "id": "retr_045",
+    "query": "肾炎伴水肿的人，饮食里的盐和蛋白要注意什么？",
+    "expected_doc_ids": [
+      "lifestyle_11_lifestyle_肾炎"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "优质低蛋白"
+    ]
+  },
+  {
+    "id": "retr_046",
+    "query": "贫血的人怎么搭配含铁食物和维生素C，吃饭时能喝茶吗？",
+    "expected_doc_ids": [
+      "lifestyle_12_lifestyle_贫血"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "维生素C"
+    ]
+  },
+  {
+    "id": "retr_047",
+    "query": "骨质疏松人群日常吃什么能补钙和维生素D？",
+    "expected_doc_ids": [
+      "lifestyle_13_lifestyle_骨质疏松"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "高钙"
+    ]
+  },
+  {
+    "id": "retr_048",
+    "query": "膝关节有骨关节炎，平时哪些站姿、蹲姿要少做？",
+    "expected_doc_ids": [
+      "lifestyle_14_lifestyle_骨关节炎"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "蹲姿"
+    ]
+  },
+  {
+    "id": "retr_049",
+    "query": "甲状腺疾病患者要注意哪些海产品，吃药和喝奶怎样安排？",
+    "expected_doc_ids": [
+      "lifestyle_15_lifestyle_甲状腺疾病"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "牛奶"
+    ]
+  },
+  {
+    "id": "retr_050",
+    "query": "慢阻肺日常怎样选择容易消化、能量足的饭菜？",
+    "expected_doc_ids": [
+      "lifestyle_16_lifestyle_慢性阻塞性肺疾病"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "能量"
+    ]
+  },
+  {
+    "id": "retr_051",
+    "query": "失眠的人晚饭吃多少合适，睡前饮食要注意什么？",
+    "expected_doc_ids": [
+      "lifestyle_17_lifestyle_失眠"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "晚餐"
+    ]
+  },
+  {
+    "id": "retr_052",
+    "query": "焦虑症日常调节可以怎样做正念和放松练习？",
+    "expected_doc_ids": [
+      "lifestyle_18_lifestyle_焦虑症"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "正念"
+    ]
+  },
+  {
+    "id": "retr_053",
+    "query": "抑郁症的生活调理里，饮食和记录好事是怎么安排的？",
+    "expected_doc_ids": [
+      "lifestyle_19_lifestyle_抑郁症"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "好事"
+    ]
+  },
+  {
+    "id": "retr_054",
+    "query": "经常便秘，怎么增加膳食纤维和改善如厕习惯？",
+    "expected_doc_ids": [
+      "lifestyle_20_lifestyle_便秘"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "膳食纤维"
+    ]
+  },
+  {
+    "id": "retr_055",
+    "query": "腹泻恢复期的食物选择和厨房卫生要点",
+    "expected_doc_ids": [
+      "lifestyle_21_lifestyle_腹泻"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "恢复期"
+    ]
+  },
+  {
+    "id": "retr_056",
+    "query": "痔疮患者平时久坐、骑车和用力搬东西要注意什么？",
+    "expected_doc_ids": [
+      "lifestyle_22_lifestyle_痔疮"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "骑行"
+    ]
+  },
+  {
+    "id": "retr_057",
+    "query": "白内障患者日常饮食中可以从哪里获得抗氧化营养素？",
+    "expected_doc_ids": [
+      "lifestyle_23_lifestyle_白内障"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "抗氧化"
+    ]
+  },
+  {
+    "id": "retr_058",
+    "query": "青光眼患者喝水有什么讲究，哪些活动可能影响眼压？",
+    "expected_doc_ids": [
+      "lifestyle_24_lifestyle_青光眼"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "多次饮水"
+    ]
+  },
+  {
+    "id": "retr_059",
+    "query": "过敏性鼻炎日常护理怎么做鼻腔冲洗？",
+    "expected_doc_ids": [
+      "lifestyle_25_lifestyle_鼻炎"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "冲洗"
+    ]
+  },
+  {
+    "id": "retr_060",
+    "query": "鼻窦炎患者睡觉时的姿势和喝水有什么注意事项？",
+    "expected_doc_ids": [
+      "lifestyle_26_lifestyle_鼻窦炎"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "抬高头部"
+    ]
+  },
+  {
+    "id": "retr_061",
+    "query": "支气管炎在家怎么帮助排痰和有效咳嗽？",
+    "expected_doc_ids": [
+      "lifestyle_28_lifestyle_支气管炎"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "有效咳嗽"
+    ]
+  },
+  {
+    "id": "retr_062",
+    "query": "肠易激综合征 IBS 在饮食管理上有什么办法？",
+    "expected_doc_ids": [
+      "lifestyle_31_lifestyle_肠易激综合征"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "肠易激"
+    ]
+  },
+  {
+    "id": "retr_063",
+    "query": "脂肪肝的日常有氧运动应该怎么规划？",
+    "expected_doc_ids": [
+      "lifestyle_32_lifestyle_脂肪肝"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "有氧运动"
+    ]
+  },
+  {
+    "id": "retr_064",
+    "query": "怎样通过排尿和清洁习惯预防尿路感染反复？",
+    "expected_doc_ids": [
+      "lifestyle_35_lifestyle_尿路感染"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "憋尿"
+    ]
+  },
+  {
+    "id": "retr_065",
+    "query": "血脂管理指南怎样区分他汀的治疗强度？",
+    "expected_doc_ids": [
+      "clinical_guideline_22_guideline_高脂血症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "高强度"
+    ]
+  },
+  {
+    "id": "retr_066",
+    "query": "支气管哮喘防治指南中第三级治疗有哪些药物组合？",
+    "expected_doc_ids": [
+      "clinical_guideline_23_guideline_支气管哮喘"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "第3级"
+    ]
+  },
+  {
+    "id": "retr_067",
+    "query": "慢阻肺诊疗指南如何根据急性加重史划分高风险组？",
+    "expected_doc_ids": [
+      "clinical_guideline_24_guideline_慢性阻塞性肺疾病"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "高风险"
+    ]
+  },
+  {
+    "id": "retr_068",
+    "query": "急性缺血性脑卒中指南对于血管内取栓的时间窗怎么写的？",
+    "expected_doc_ids": [
+      "clinical_guideline_25_guideline_脑卒中"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "取栓"
+    ]
+  },
+  {
+    "id": "retr_069",
+    "query": "稳定性冠心病的二级预防方案在指南中怎么描述？",
+    "expected_doc_ids": [
+      "clinical_guideline_26_guideline_冠心病"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "二级预防"
+    ]
+  },
+  {
+    "id": "retr_070",
+    "query": "按慢性乙型肝炎防治指南，已经有肝硬化时如何判断治疗适应证？",
+    "expected_doc_ids": [
+      "clinical_guideline_27_guideline_乙型病毒性肝炎"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "肝硬化"
+    ]
+  },
+  {
+    "id": "retr_071",
+    "query": "骨质疏松诊疗标准中骨密度T值和脆性骨折分别起什么作用？",
+    "expected_doc_ids": [
+      "clinical_guideline_28_guideline_骨质疏松症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "脆性骨折"
+    ]
+  },
+  {
+    "id": "retr_072",
+    "query": "痛风与高尿酸血症诊断指南里，关节穿刺查什么？",
+    "expected_doc_ids": [
+      "clinical_guideline_29_guideline_痛风与高尿酸血症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "穿刺"
+    ]
+  },
+  {
+    "id": "retr_073",
+    "query": "亚临床甲状腺功能减退的实验室诊断标准，TSH 和 FT4 怎么看？",
+    "expected_doc_ids": [
+      "clinical_guideline_30_guideline_甲状腺功能减退症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "亚临床甲减"
+    ]
+  },
+  {
+    "id": "retr_074",
+    "query": "慢性肾脏病诊疗规范如何依据 eGFR 细分第三期？",
+    "expected_doc_ids": [
+      "clinical_guideline_31_guideline_慢性肾脏病"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "3a期"
+    ]
+  },
+  {
+    "id": "retr_075",
+    "query": "功能性消化不良的罗马诊断标准和分型治疗",
+    "expected_doc_ids": [
+      "clinical_guideline_32_guideline_功能性消化不良"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "罗马"
+    ]
+  },
+  {
+    "id": "retr_076",
+    "query": "慢性便秘诊疗指南是怎样安排阶梯治疗的？",
+    "expected_doc_ids": [
+      "clinical_guideline_33_guideline_慢性便秘"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "阶梯"
+    ]
+  },
+  {
+    "id": "retr_077",
+    "query": "焦虑障碍防治指南对担忧的持续时间有什么要求？",
+    "expected_doc_ids": [
+      "clinical_guideline_34_guideline_焦虑障碍"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "担忧"
+    ]
+  },
+  {
+    "id": "retr_078",
+    "query": "抑郁症指南中轻度和中度患者的治疗方式有何区别？",
+    "expected_doc_ids": [
+      "clinical_guideline_35_guideline_抑郁症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "轻度"
+    ]
+  },
+  {
+    "id": "retr_079",
+    "query": "失眠障碍指南里认知行为治疗包含哪些内容？",
+    "expected_doc_ids": [
+      "clinical_guideline_36_guideline_失眠障碍"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "认知"
+    ]
+  },
+  {
+    "id": "retr_080",
+    "query": "缺铁性贫血的诊疗指南要求育龄女性重点排查什么病因？",
+    "expected_doc_ids": [
+      "clinical_guideline_37_guideline_缺铁性贫血"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "育龄"
+    ]
+  },
+  {
+    "id": "retr_081",
+    "query": "类风湿关节炎的指南如何定义达标治疗和评估频率？",
+    "expected_doc_ids": [
+      "clinical_guideline_38_guideline_类风湿关节炎"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "达标"
+    ]
+  },
+  {
+    "id": "retr_082",
+    "query": "良性前列腺增生指南推荐哪些类别的药物快速改善症状？",
+    "expected_doc_ids": [
+      "clinical_guideline_40_guideline_良性前列腺增生"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "快速改善"
+    ]
+  },
+  {
+    "id": "retr_083",
+    "query": "特应性皮炎的诊疗规范对洗澡水温和时长有什么建议？",
+    "expected_doc_ids": [
+      "clinical_guideline_42_guideline_特应性皮炎"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "洗澡"
+    ]
+  },
+  {
+    "id": "retr_084",
+    "query": "2型糖尿病患者什么时候需要按眼科指南筛查糖尿病视网膜病变？",
+    "expected_doc_ids": [
+      "clinical_guideline_45_guideline_糖尿病视网膜病变"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "筛查"
+    ]
+  },
+  {
+    "id": "retr_085",
+    "query": "慢性心力衰竭的治疗指南里有哪些常用药物类别？",
+    "expected_doc_ids": [
+      "clinical_guideline_48_guideline_慢性心力衰竭"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "阻滞剂"
+    ]
+  },
+  {
+    "id": "retr_086",
+    "query": "甲状腺功能亢进症诊疗指南中的药物治疗选择",
+    "expected_doc_ids": [
+      "clinical_guideline_49_guideline_甲状腺功能亢进症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "甲巯咪唑"
+    ]
+  },
+  {
+    "id": "retr_087",
+    "query": "帕金森病指南中的药物治疗和非运动症状管理",
+    "expected_doc_ids": [
+      "clinical_guideline_50_guideline_帕金森病"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline"
+    ],
+    "relevant_keywords": [
+      "帕金森"
+    ]
+  },
+  {
+    "id": "retr_088",
+    "query": "突然眩晕时，哪些伴随表现意味着需要紧急就医？",
+    "expected_doc_ids": [
+      "lifestyle_36_symptoms_眩晕"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "眩晕"
+    ]
+  },
+  {
+    "id": "retr_089",
+    "query": "咳嗽带血有哪些危险征象，什么情况下要及时去医院？",
+    "expected_doc_ids": [
+      "lifestyle_37_symptoms_咳嗽"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "咳血"
+    ]
+  },
+  {
+    "id": "retr_090",
+    "query": "恶心呕吐时需要留意哪些危险信号和常见原因？",
+    "expected_doc_ids": [
+      "lifestyle_38_symptoms_恶心呕吐"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "呕血"
+    ]
+  },
+  {
+    "id": "retr_091",
+    "query": "腰背痛的红旗征象有哪些？",
+    "expected_doc_ids": [
+      "lifestyle_39_symptoms_腰背痛"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "红旗"
+    ]
+  },
+  {
+    "id": "retr_092",
+    "query": "关节痛又红肿发热时要警惕哪些情况？",
+    "expected_doc_ids": [
+      "lifestyle_40_symptoms_关节痛"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "发热"
+    ]
+  },
+  {
+    "id": "retr_093",
+    "query": "出了皮疹还喘不上气，症状识别里怎么判断危险程度？",
+    "expected_doc_ids": [
+      "lifestyle_41_symptoms_皮疹"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "呼吸困难"
+    ]
+  },
+  {
+    "id": "retr_094",
+    "query": "突然单侧腿肿痛，水肿的危险信号和相关检查有哪些？",
+    "expected_doc_ids": [
+      "lifestyle_42_symptoms_水肿"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "单侧"
+    ]
+  },
+  {
+    "id": "retr_095",
+    "query": "心悸伴胸痛或晕厥，需要注意哪些急症征象？",
+    "expected_doc_ids": [
+      "lifestyle_43_symptoms_心悸"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "晕厥"
+    ]
+  },
+  {
+    "id": "retr_096",
+    "query": "一直疲劳乏力，需要排查哪些原因、做哪些基础化验？",
+    "expected_doc_ids": [
+      "lifestyle_44_symptoms_疲劳乏力"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "基础检查"
+    ]
+  },
+  {
+    "id": "retr_097",
+    "query": "听力突然下降和逐渐听不清，处理上有什么区别？",
+    "expected_doc_ids": [
+      "lifestyle_47_symptoms_听力下降"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "突发"
+    ]
+  },
+  {
+    "id": "retr_098",
+    "query": "吞咽困难越来越明显，常见病因和检查方法有哪些？",
+    "expected_doc_ids": [
+      "lifestyle_49_symptoms_吞咽困难"
+    ],
+    "expected_doc_types": [
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "胃镜"
+    ]
+  },
+  {
+    "id": "retr_099",
+    "query": "痛风的诊断依据和日常低嘌呤饮食分别有哪些？",
+    "expected_doc_ids": [
+      "lifestyle_07_lifestyle_痛风",
+      "clinical_guideline_29_guideline_痛风与高尿酸血症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline",
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "嘌呤",
+      "穿刺"
+    ]
+  },
+  {
+    "id": "retr_100",
+    "query": "骨质疏松的骨密度诊断标准和日常补钙食物",
+    "expected_doc_ids": [
+      "lifestyle_13_lifestyle_骨质疏松",
+      "clinical_guideline_28_guideline_骨质疏松症"
+    ],
+    "expected_doc_types": [
+      "clinical_guideline",
+      "lifestyle"
+    ],
+    "relevant_keywords": [
+      "高钙",
+      "骨密度"
+    ]
   }
 ]

@@ -72,6 +72,11 @@ const router = createRouter({
           name: 'Evolution',
           component: () => import('../views/EvolutionView.vue'),
         },
+        {
+          path: 'evaluations',
+          name: 'Evaluations',
+          component: () => import('../views/EvaluationView.vue'),
+        },
         { path: 'qq-bot', name: 'QQBot', component: () => import('../views/QQBotView.vue') },
         { path: 'chat', name: 'OChat', component: () => import('../views/ChatView.vue') },
       ],

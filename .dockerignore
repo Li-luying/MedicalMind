@@ -18,3 +18,15 @@ mediZJ/data/uploads/*
 !mediZJ/data/uploads/.gitkeep
 .claude/settings.local.json
 .DS_Store
+
+# QQ 配置和本机密钥仅保留在持久化私有目录
+mediZJ/memory/data/qq-bot/
+mediZJ/memory/data/*
+mediZJ/memory/profile/*
+mediZJ/memory/swarm/session_summaries/*
+mediZJ/eval/results/
+mediZJ/eval/reports/
+mediZJ/eval/corpus/
+eval_runtime/.venv/
+eval_runtime/vendor/
+**/*.eval

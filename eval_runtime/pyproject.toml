@@ -1,0 +1,16 @@
+[project]
+name = "medicalmind-eval-runtime"
+version = "0.1.0"
+description = "Isolated scoring environment for MedicalMind prediction snapshots"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "inspect-ai==0.3.298",
+    "ir-measures==0.4.3",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true

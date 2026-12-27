@@ -9,6 +9,7 @@ const operatorChunks = new Set([
   'DashboardView',
   'TraceView',
   'EvolutionView',
+  'EvaluationView',
   'KnowledgeView',
   'QQBotView',
 ])

@@ -1,0 +1,222 @@
+[
+  {
+    "kind": "positive",
+    "query": "支气管哮喘指南中的分级标准",
+    "doc_id": "clinical_guideline_23_guideline_支气管哮喘"
+  },
+  {
+    "kind": "positive",
+    "query": "脑卒中有哪些临床诊断依据",
+    "doc_id": "clinical_guideline_25_guideline_脑卒中"
+  },
+  {
+    "kind": "positive",
+    "query": "怎么依据指南判断冠心病",
+    "doc_id": "clinical_guideline_26_guideline_冠心病"
+  },
+  {
+    "kind": "positive",
+    "query": "有哪些针对骨质疏松症的治疗方案",
+    "doc_id": "clinical_guideline_28_guideline_骨质疏松症"
+  },
+  {
+    "kind": "positive",
+    "query": "想查慢性肾脏病的诊疗规范",
+    "doc_id": "clinical_guideline_31_guideline_慢性肾脏病"
+  },
+  {
+    "kind": "positive",
+    "query": "焦虑障碍临床上怎么判断",
+    "doc_id": "clinical_guideline_34_guideline_焦虑障碍"
+  },
+  {
+    "kind": "positive",
+    "query": "诊断缺铁性贫血的依据",
+    "doc_id": "clinical_guideline_37_guideline_缺铁性贫血"
+  },
+  {
+    "kind": "positive",
+    "query": "帕金森病的运动症状和诊断标准",
+    "doc_id": "clinical_guideline_50_guideline_帕金森病"
+  },
+  {
+    "kind": "positive",
+    "query": "特应性皮炎怎么分级",
+    "doc_id": "clinical_guideline_42_guideline_特应性皮炎"
+  },
+  {
+    "kind": "positive",
+    "query": "慢性心力衰竭怎么治疗",
+    "doc_id": "clinical_guideline_48_guideline_慢性心力衰竭"
+  },
+  {
+    "kind": "positive",
+    "query": "痛风平时可以怎么吃",
+    "doc_id": "lifestyle_07_lifestyle_痛风"
+  },
+  {
+    "kind": "positive",
+    "query": "有胃炎的人日常饮食应注意什么",
+    "doc_id": "lifestyle_09_lifestyle_胃炎"
+  },
+  {
+    "kind": "positive",
+    "query": "失眠时生活习惯可以怎么调整",
+    "doc_id": "lifestyle_17_lifestyle_失眠"
+  },
+  {
+    "kind": "positive",
+    "query": "鼻炎患者日常如何护理",
+    "doc_id": "lifestyle_25_lifestyle_鼻炎"
+  },
+  {
+    "kind": "positive",
+    "query": "脂肪肝人群的饮食与运动",
+    "doc_id": "lifestyle_32_lifestyle_脂肪肝"
+  },
+  {
+    "kind": "positive",
+    "query": "突然觉得眩晕是什么原因",
+    "doc_id": "lifestyle_36_symptoms_眩晕"
+  },
+  {
+    "kind": "positive",
+    "query": "吞咽困难有哪些常见原因",
+    "doc_id": "lifestyle_49_symptoms_吞咽困难"
+  },
+  {
+    "kind": "positive",
+    "query": "消化系统的疾病编码怎么分",
+    "doc_id": "disease_classification_14_icd10_消化系统疾病"
+  },
+  {
+    "kind": "positive",
+    "query": "精神和行为障碍的ICD分类",
+    "doc_id": "disease_classification_18_icd10_精神和行为障碍"
+  },
+  {
+    "kind": "positive",
+    "query": "耳及乳突疾病对应什么编码",
+    "doc_id": "disease_classification_21_icd10_耳和乳突疾病"
+  },
+  {
+    "kind": "unsupported",
+    "query": "威尔逊病的疾病分类编码"
+  },
+  {
+    "kind": "unsupported",
+    "query": "戈谢病的诊疗指南"
+  },
+  {
+    "kind": "unsupported",
+    "query": "横纹肌肉瘤日常饮食注意事项"
+  },
+  {
+    "kind": "unsupported",
+    "query": "海绵状血管瘤有哪些症状"
+  },
+  {
+    "kind": "unsupported",
+    "query": "普拉德威利综合征的ICD-10编码"
+  },
+  {
+    "kind": "unsupported",
+    "query": "假性甲状旁腺功能减退症的疾病分类编码"
+  },
+  {
+    "kind": "unsupported",
+    "query": "猫抓病的诊疗指南"
+  },
+  {
+    "kind": "unsupported",
+    "query": "隐球菌病日常饮食注意事项"
+  },
+  {
+    "kind": "unsupported",
+    "query": "肺泡蛋白沉积症有哪些症状"
+  },
+  {
+    "kind": "unsupported",
+    "query": "结节性硬化症的ICD-10编码"
+  },
+  {
+    "kind": "unsupported",
+    "query": "莱姆病的疾病分类编码"
+  },
+  {
+    "kind": "unsupported",
+    "query": "雷特综合征的诊疗指南"
+  },
+  {
+    "kind": "unsupported",
+    "query": "法布雷病日常饮食注意事项"
+  },
+  {
+    "kind": "unsupported",
+    "query": "吉兰巴雷综合征有哪些症状"
+  },
+  {
+    "kind": "unsupported",
+    "query": "庞贝病的ICD-10编码"
+  },
+  {
+    "kind": "unsupported",
+    "query": "胸腺瘤的疾病分类编码"
+  },
+  {
+    "kind": "unsupported",
+    "query": "寻常型天疱疮的诊疗指南"
+  },
+  {
+    "kind": "unsupported",
+    "query": "腕管综合征日常饮食注意事项"
+  },
+  {
+    "kind": "unsupported",
+    "query": "克雅氏病有哪些症状"
+  },
+  {
+    "kind": "unsupported",
+    "query": "先天性巨结肠的ICD-10编码"
+  },
+  {
+    "kind": "unrelated",
+    "query": "清明假期怎么订高铁票"
+  },
+  {
+    "kind": "unrelated",
+    "query": "Python读取CSV怎么做"
+  },
+  {
+    "kind": "unrelated",
+    "query": "适合新手的相机"
+  },
+  {
+    "kind": "unrelated",
+    "query": "帮我写年会主持词"
+  },
+  {
+    "kind": "unrelated",
+    "query": "盆栽多肉怎么过冬"
+  },
+  {
+    "kind": "unrelated",
+    "query": "洗衣机故障编码E11"
+  },
+  {
+    "kind": "unrelated",
+    "query": "重新配置打印机网络"
+  },
+  {
+    "kind": "unrelated",
+    "query": "什么是区块链"
+  },
+  {
+    "kind": "unrelated",
+    "query": "迟到的生日祝福怎么写"
+  },
+  {
+    "kind": "unrelated",
+    "query": "如何处理电脑紧急断电"
+  }
+]

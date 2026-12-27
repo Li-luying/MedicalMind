@@ -25,6 +25,11 @@ const navItems = [
     icon: 'M13 10V3L4 14h7v7l9-11h-7z',
   },
   {
+    path: '/o/evaluations',
+    label: '离线评测',
+    icon: 'M9 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-3M9 3h6v4H9zM8 14l3 3 5-6',
+  },
+  {
     path: '/o/evolution',
     label: '自进化',
     icon: 'M4 4v6h6M20 20v-6h-6M5 19a9 9 0 0014-7M19 5A9 9 0 005 12',

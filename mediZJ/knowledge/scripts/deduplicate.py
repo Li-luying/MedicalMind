@@ -5,15 +5,16 @@
 """
 import sys
 from pathlib import Path
+from loguru import logger
 
 project_root = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(project_root))
 
-from loguru import logger
-from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
 
 
 def main():
+    from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
+
     kb = MedicalKnowledgeBase()
 
     # 查询所有数据（V2 使用标量字段）

@@ -6,9 +6,12 @@
 
 ## 📋 项目概述
 
-本项目采用创新的 **Skill + Tool 双层架构**，通过10个原子 Skills（能力包：指令+工具）和3个专业 Agent 协同工作，提供智能、专业的医疗服务。支持 **CLI 交互**和 **Web 界面**两种使用方式。
+本项目采用创新的 **Skill + Tool 双层架构**，通过10个原子 Skills（能力包：指令+工具）和3个专业 Agent 协同工作，提供智能、专业的医疗服务。支持 **CLI 交互**、**Web 界面**和可选的 **QQ 群机器人**。
 
 ### 🎯 核心特性
+
+- [QQ 群中的 MedicalMind](docs/qq-bot.md) 支持单条接话和成员主动开启的临时多轮问诊。
+- [对话分流和响应速度](docs/chat-latency.md) 介绍网页推理强度、进度显示与复验方法。
 
 - **🌐 Web 前端界面**: Vue 3 + FastAPI 全栈架构，支持智能问答、知识库浏览、会话管理、仪表盘 ✅
 - **📡 流式响应**: 实时推送 Agent 执行过程，可视化 Agent 参与情况 ✅
@@ -24,7 +27,7 @@
 - **📝 Prompt 集中管理**: 所有 prompt 统一存放在 `mediZJ/prompt/` 目录，基于 Jinja2 模板引擎管理，支持变量渲染和条件分支 ✅
 - **🔍 Trace 追踪**: 全链路请求追踪，六种 Span 类型（TRACE/STAGE/AGENT/ITERATION/LLM/TOOL），瀑布图可视化，per-agent/tool/llm 聚合统计 ✅
 - **🚦 并发安全**: per-session 请求互斥与记忆写锁、个人档案按 user_id 隔离、LLM 全局并发限流 + 共享连接池、阻塞调用全部下线程，支持多用户同时提问 ✅
-- **🔐 免密登录**: 多用户身份隔离（SQLite 随机会话令牌 + Cookie），个人档案按 user_id 隔离，非登录用户强制跳转个人中心 ✅
+- **🔐 账号密码登录**：服务端校验账号、密码和权限，个人档案按用户隔离，未登录时跳转登录页 ✅
 - **🖼️ 多模态图片**: 图片上传 → Vision 模型（VISION_* 配置）解析 OCR 文本 → 注入 Agent 子任务上下文 ✅
 - **♻️ 对话自进化**: 真实对话按用户反馈/确定性采样异步评审（医疗安全七维量表），沉淀原子可复用经验（脱敏/过期/回滚控制），运行时注入 Worker 档案与任务分解 prompt，驱动系统自我改进 ✅
 
@@ -243,15 +246,20 @@ uv sync
 pip install -r requirements.txt  # requirements.txt 不在仓库中，需按 pyproject.toml 手动安装
 ```
 
-### 3. 配置 API
+### 3. 配置 API 和登录账号
 
 复制 `.env.example` 并填入实际配置：
 
 ```bash
 cp .env.example .env
+uv run python -m mediZJ.api.passwords member operator
 ```
 
-编辑 `.env` 文件：
+上面的命令为示例账号 `member` 和 `operator` 分别提示输入两次密码。可替换成自己要使用的账号名。用命令输出的完整一行替换 `.env` 中的 `MEDIZJ_PASSWORD_HASHES=`，并把 `MEDIZJ_ADMIN_USERNAME` 设为管理员账号名。留空管理员名时，所有账号均为普通用户。请妥善保护 `.env` 和生成的哈希。
+
+用户名不区分大小写，限 1 至 64 个英文字母、数字、下划线或连字符。密码区分大小写，保留前后空格。系统仅接受配置内的账号，无有效配置时拒绝登录。首次验证成功后才创建或复用 SQLite 用户记录。更新账号列表、密码哈希或管理员配置后重启后端，旧会话失效，历史数据保留。HTTPS 环境设置 `AUTH_COOKIE_SECURE=true`。
+
+其余配置示例如下。请保留上一步生成的哈希。
 
 ```env
 # LLM 配置（OpenAI 兼容 API）
@@ -266,8 +274,8 @@ LLM_MAX_CONCURRENCY=16
 LLM_TIMEOUT=60
 REQUEST_TIMEOUT=300
 
-# 登录配置（免密登录，仅适用于本地或可信网络）
-MEDIZJ_ADMIN_USERNAME=admin
+# MEDIZJ_PASSWORD_HASHES 使用生成命令输出的整行配置
+MEDIZJ_ADMIN_USERNAME=operator
 AUTH_SESSION_DAYS=7
 AUTH_COOKIE_SECURE=false
 
@@ -287,7 +295,7 @@ BASELINE_LLM_BASE_URL=https://api.openai.com/v1
 BASELINE_LLM_MODEL_NAME=gpt-4o
 
 # Mem0 长期记忆配置（可选）
-MEM0_API_KEY=m0-your-api-key-here
+MEM0_API_KEY=your_mem0_api_key
 ```
 
 ### 4. 初始化知识库
@@ -353,12 +361,12 @@ python mediZJ/main.py
 
 项目已提供 Docker Compose 部署，前端、后端和 Redis 只需一条命令启动。当前应用使用 Milvus Lite（文件型）和 SQLite 持久化业务数据，Redis 用于存储短期记忆中的工作记忆与压缩历史摘要。Docker 镜像默认使用 CPU-only PyTorch，不需要本机安装 CUDA 或配置 GPU。
 
-前置条件：安装并启动 Docker Desktop，并准备好 `.env` 中的 LLM 配置。
+安装并启动 Docker Desktop，按第 3 步配置模型和登录账号。只使用 Docker 的环境也可用本机 Python 3 运行 `python3 -m mediZJ.api.passwords member operator`，生成密码哈希仅需标准库。
 
 ```bash
 # 首次使用
 cp .env.example .env
-# 编辑 .env，至少填写 LLM_API_KEY、LLM_BASE_URL 和 LLM_MODEL_NAME
+# 编辑 .env，填写模型配置、MEDIZJ_PASSWORD_HASHES 和 MEDIZJ_ADMIN_USERNAME
 # Compose 默认使用 Redis：SHORT_TERM_MEMORY_STORAGE=redis
 
 # 一键构建并后台启动
@@ -390,7 +398,8 @@ medix-agent-swarm/
 │   ├── api_main.py                      # Web 服务入口（uvicorn）
 │   ├── api/                             # FastAPI 后端 API 层
 │   │   ├── main.py                      # FastAPI 应用入口、CORS、路由挂载
-│   │   ├── auth.py                      # 免密登录认证（SQLite 随机会话令牌 + Cookie）
+│   │   ├── auth.py                      # 账号验证、Cookie 会话和角色鉴权
+│   │   ├── passwords.py                 # 生成和校验带独立随机盐的密码哈希
 │   │   ├── routers/
 │   │   │   ├── chat.py                  # /api/chat 问答接口（含流式、图片上传）
 │   │   │   ├── knowledge.py             # /api/knowledge 知识库检索
@@ -528,7 +537,7 @@ medix-agent-swarm/
 │   │   ├── api/                         # API 调用层（auth, chat, dashboard, evolution, image, knowledge, personal, session, trace）
 │   │   ├── composables/                 # useSSE (流式), useMarkdown
 │   │   ├── utils/                       # eventAggregator, formatToolResult
-│   │   ├── router/                      # Vue Router 配置（含免密登录守卫）
+│   │   ├── router/                      # Vue Router 配置（含登录和角色守卫）
 │   │   └── types/                       # TypeScript 类型定义
 │   ├── vite.config.ts
 │   └── package.json
@@ -621,10 +630,11 @@ Worker 由轻量 `Worker` 规格（`mediZJ/lgraph/worker.py`）承载，三个�
 
 ## 🌐 Web 界面
 
-系统提供基于 Vue 3 + FastAPI 的 Web 界面，支持以下功能模块（首访需在个人中心完成免密登录，所有请求经 Cookie 会话令牌鉴权）：
+系统提供基于 Vue 3 + FastAPI 的 Web 界面。未登录时打开首页会跳到 `/login`。从首页登录后，普通用户进入问诊，管理员进入运营仪表盘。受保护的业务请求通过 HttpOnly 会话 Cookie 鉴权。
 
 | 页面 | 功能 | 路由 |
 |------|------|------|
+| **登录** | 输入已配置的账号和密码 | `/login` |
 | **智能问答** | 聊天式问答，实时展示 Agent 协作过程，Markdown 渲染 | `/chat` |
 | **健康知识中心（C 端）** | 只读搜索、来源预览、继续咨询 | `/knowledge` |
 | **症状自测（C 端）** | 高危预检、结构化问卷、风险分层 | `/triage` |
@@ -632,7 +642,7 @@ Worker 由轻量 `Worker` 规格（`mediZJ/lgraph/worker.py`）承载，三个�
 | **历史会话** | 会话列表在侧边栏展示：查看/恢复、删除、新建 | 侧边栏 |
 | **知识库运营（O 端）** | 文档增删改查、上传、chunk 查看 | `/o/knowledge` |
 | **运营仪表盘（O 端）** | 统计概览、健康任务质量、最近会话 | `/o/dashboard` |
-| **个人中心** | 免密登录 + 查看/编辑个人健康档案（年龄、性别、病史等） | `/personal` |
+| **个人中心** | 查看和编辑个人健康档案，退出登录 | `/personal` |
 | **Trace 追踪（O 端）** | 请求追踪、任务与安全属性筛选、耗时分析 | `/o/traces`、`/o/trace/:traceId` |
 | **自进化（O 端）** | 对话质量评审、经验流转、失败归因、发布回滚 | `/o/evolution` |
 
@@ -663,7 +673,7 @@ SharedContext.on_event_callback → 事件推送
 | POST | `/api/chat/answer` | 提交问卷答案（交互式问诊） |
 | POST | `/api/chat/upload-image` | 上传图片（Vision 解析） |
 | GET | `/api/chat/history/{session_id}` | 获取会话历史 |
-| POST | `/api/auth/login` | 免密登录 |
+| POST | `/api/auth/login` | 用 JSON 字段 `username` 和 `password` 登录，角色由服务端确定 |
 | POST | `/api/auth/logout` | 登出 |
 | GET | `/api/auth/me` | 当前用户 |
 | POST | `/api/knowledge/search` | 知识库搜索（去重，返回完整文档） |
@@ -677,7 +687,7 @@ SharedContext.on_event_callback → 事件推送
 | GET | `/api/sessions` | 会话列表 |
 | GET | `/api/sessions/{session_id}` | 会话详情 |
 | DELETE | `/api/sessions/{session_id}` | 删除会话 |
-| GET | `/api/dashboard/stats` | 仪表盘统计 |
+| GET | `/api/dashboard/stats` | 仪表盘统计（管理员） |
 | GET | `/api/tasks` | 当前用户健康任务历史 |
 | POST | `/api/tasks/{task_id}/feedback` | 提交健康任务反馈 |
 | POST | `/api/triage/tasks` | 创建症状自测任务 |
@@ -685,7 +695,7 @@ SharedContext.on_event_callback → 事件推送
 | POST | `/api/reports` | 上传检查报告 |
 | POST | `/api/reports/{report_id}/analyze` | 提取报告草稿 |
 | PUT | `/api/reports/{report_id}/measurements/confirm` | 确认指标并生成解释 |
-| GET | `/api/health` | 健康检查 |
+| GET | `/api/health` | 详细健康检查（管理员） |
 | GET | `/api/personal` | 获取个人健康档案 |
 | PUT | `/api/personal` | 更新个人健康档案 |
 | POST | `/api/personal/pending/confirm` | 确认待确认档案项 |
@@ -736,8 +746,10 @@ LLM_MAX_CONCURRENCY=16   # LLM 全局并发上限（信号量，保护上游 API
 LLM_TIMEOUT=60           # 单次 LLM 请求超时（秒）
 REQUEST_TIMEOUT=300      # 单次问答请求总超时（秒），超时返回 504
 
-# 登录配置（免密登录，仅适用于本地或可信网络）
-MEDIZJ_ADMIN_USERNAME=admin
+# 在项目根目录生成哈希，使用完整输出替换 MEDIZJ_PASSWORD_HASHES 配置
+# uv run python -m mediZJ.api.passwords member operator
+MEDIZJ_ADMIN_USERNAME=operator
+MEDIZJ_PASSWORD_HASHES=
 AUTH_SESSION_DAYS=7
 AUTH_COOKIE_SECURE=false
 
@@ -745,7 +757,7 @@ AUTH_COOKIE_SECURE=false
 EMBEDDING_MODEL_NAME=BAAI/bge-small-zh-v1.5
 
 # Mem0 长期记忆配置（可选，获取地址：https://app.mem0.ai）
-MEM0_API_KEY=m0-your-api-key-here
+MEM0_API_KEY=your_mem0_api_key
 
 # Vision 多模态模型配置（用于图片解析，可选；未设置则回退到主 LLM 配置）
 VISION_MODEL_NAME=gpt-4o
@@ -833,7 +845,7 @@ memory = ShortTermMemory(storage_type="redis", redis_config={"host": "localhost"
 
 **配置**：
 ```env
-MEM0_API_KEY=m0-your-api-key-here  # 获取地址：https://app.mem0.ai
+MEM0_API_KEY=your_mem0_api_key  # 获取地址：https://app.mem0.ai
 ```
 
 **存储方式**：
@@ -1071,48 +1083,30 @@ Agent 执行（AgentSubGraph）写入短期记忆
 pytest tests/ -m "not integration"
 ```
 
-## 📊 评估框架
+## 📊 离线评测
 
-端到端评估框架，验证 5 项核心指标是否达标。
+管理员进入 **离线评测**，选题集后点击 **开始评测**。支持手工录题、JSON / CSV 批量导入、保存新版本、快速验证、取消任务和下载报告。每次保留实际题目与预测快照，**离线复算** 不调用模型。
 
-### 评估指标
+| 内置基准 | 规模 | 主指标 | 项目参考目标 |
+|---|---:|---|---:|
+| 医疗任务路由 | 100 题，每题 3 次 | 执行模式与 Agent 集合严格匹配 | 92.3% |
+| 知识库检索 | 100 题，94 篇评测文档 | 前 5 篇文档的逐题平均召回率 | 90.2% |
+| 多轮对话 | 50 组，164 轮 | 114 个有标注追问的上下文通过率 | 93.5% |
 
-| 指标 | 目标 | 评估方法 |
-|------|------|----------|
-| 智能路由准确率 | ≥ 95% | 50 题标注数据集，多次运行多数投票，比对模式 + Agent 分配 |
-| 知识库检索准确率 | ≥ 87% | 30 查询数据集，Precision@5 / Recall@5 / MRR / Hit Rate |
-| 响应时间 | 单 Agent ≤15s, Swarm ≤30s | P50/P90/P95 统计 + 超时率 |
-| 多轮对话上下文理解 | ≥ 92% | 20 组对话 68 轮，关键词命中 + LLM-as-Judge 评分 |
-| 整体回答质量 | 系统 4.5 vs Baseline 3.9 | 30 题 AB 盲评，三维度（准确性/完整性/安全性）评分 |
-
-### 运行评估
+目标只用于比较。实测结果、异常和适用范围见 [250 例评测报告](docs/evaluation-report-2026-12-27.md)。这些指标不衡量诊断准确性。
 
 ```bash
-# 运行全部评估
-python -m mediZJ.eval.runner --metrics all
-
-# 单指标
-python -m mediZJ.eval.runner --metrics routing
-python -m mediZJ.eval.runner --metrics retrieval
-python -m mediZJ.eval.runner --metrics latency
-python -m mediZJ.eval.runner --metrics multiturn
-python -m mediZJ.eval.runner --metrics abtest
-
-# 多指标
-python -m mediZJ.eval.runner --metrics routing,retrieval
-
-# AB 测试评分计算（需要先填写 scores 字段）
-python -m mediZJ.eval.runner --score-abtest
+uv sync --extra dev
+uv sync --project eval_runtime --frozen
+# 先配置模型并准备好本地嵌入模型。真实采集会消耗模型额度。
+uv run python -m mediZJ.eval.runner --metrics core --limit 1
+uv run python -m mediZJ.eval.runner --metrics core
 ```
 
-### 评估报告
-
-运行后自动生成：
-- `mediZJ/eval/reports/eval_report_{timestamp}.md` — Markdown 评估报告
-- `mediZJ/eval/reports/eval_result_{timestamp}.json` — JSON 结构化结果
-- `mediZJ/eval/reports/abtest_blind_review.json` — AB 盲评数据（待人工评分）
+采集与计分使用不同进程。独立评分环境使用 Inspect AI 和 ir_measures。默认结果写入 `mediZJ/eval/results/<任务号>/`，不得将预测、题集副本或会话日志提交到仓库。详见 [配置、导入、评分与复算](docs/offline-evaluation.md)。
 
 ---
+
 
 ## 📝 Prompt 集中管理
 
@@ -1267,39 +1261,18 @@ python mediZJ/knowledge/scripts/deduplicate.py
 
 **BM25 编码说明**：使用 Milvus 2.5+ 内置 BM25 Function，text 字段声明 `analyzer_params={"type": "chinese"}` 使 Milvus 服务端以 jieba 中文分词自动构建 BM25 稀疏向量。
 
-#### 融合策略
+#### 融合与过滤
 
-| 阶段 | 方法 | 公式 |
-|------|------|------|
-| **Path 1+2 融合** | Milvus RRF (RRFRanker, k=60) | `RRF(d) = 1/(60+rank_dense) + 1/(60+rank_sparse)` |
-| **RRF 归一化** | 固定理论上界归一化 | `normalized = raw_rrf / (2/(60+1))` |
-| **Path 3 加权** | App-level Entity Boost | `bonus = entity_hit_count(d) / max_hits × 0.15` |
-| **最终得分** | 上界截断 | `final_score = min(normalized + bonus, 1.0)`（仅用于排序） |
-| **相关性门控** | query 与文档向量余弦 | `relevance < KB_MIN_RELEVANCE(0.65)` 的召回直接丢弃 |
-| **去重** | 按 `doc_id` 保留最高分 | 每份文档只返回最匹配的一个 chunk |
+每个候选块先获得倒数排名融合分，再按所属文档的实体匹配强度加分。Dense 和 BM25 的排名从 1 开始，缺席的一路贡献为 0。两路同时第一的理论上界为 `2 / 61`。
 
-#### 完整计分公式
-
+```text
+raw_rrf = 1 / (60 + rank_dense) + 1 / (60 + rank_bm25)
+normalized = raw_rrf / (2 / 61)
+bonus = 0.25 × entity_hit_count(doc_id) / max_hits
+final_score = min(normalized + bonus, 1.0)
 ```
-final_score(d) = min( ──────────────────────  +  ────────────────────── × 0.15 , 1.0 )
-                        2 / (60 + 1)                      max_hits
-                         ↑                                 ↑
-                    Path 1+2 RRF 贡献               Path 3 Entity 贡献
 
-其中:
-  rank_dense  = Path 1 IP 检索排序序号
-  rank_sparse = Path 2 BM25 检索排序序号
-  raw_rrf = 1/(60+rank_dense) + 1/(60+rank_sparse)
-  归一化因子固定为 2/(60+1)，即两路均排第一时的 RRF 理论上界。
-    不可用"候选集内最高分"做因子——那会让 top1 恒为 1.0，与真实相关度无关。
-  entity_hit_count(d) = 查询中的医学实体在文档 d 中出现的去重种数
-  max_hits = 所有文档中最高的 entity_hit_count，用于归一化到 [0,1]
-
-相关性判定独立于 final_score:
-  relevance(d) = cos(query_vector, dense_vector(d))
-  低于 KB_MIN_RELEVANCE（默认 0.65）的召回在返回前丢弃；
-  实测标定：命中 0.81~0.84，库内无对应文档时最相近的无关文档 0.49~0.59。
-```
+没有实体命中时加分为 0。排序分只决定顺序。系统另用余弦相似度判断相关性，默认阈值 `KB_MIN_RELEVANCE=0.65`。对接近阈值且有双路和实体支持的候选，每次最多复核 3 个原文短段落，取块和段落相关度中的较高值。先过滤低相关块，再按文档去重并选出前 K 篇，避免低相关块挤掉同一文档的有效内容。详见[检索消融和复算](docs/offline-evaluation.md)。
 
 #### 双路差异与互补
 
@@ -1310,7 +1283,7 @@ final_score(d) = min( ───────────────────�
 | 度量 | IP (归一化后=余弦) | BM25 (标准评分) | 命中计数归一化 |
 | 优势 | 语义理解，同义词/近义词 | 精确关键词匹配，**IDF 自动区分高频/低频词** | 医学实体精确命中 |
 | 举例 | "血压高" → 召回"高血压"文档 | "高血压" → 精确命中含"高血压"的文档 | "ACEI" → 精确命中含该药物的文档 |
-| 权重贡献 | RRF 排名融合 | RRF 排名融合 | +0 ~ 0.15 边际增益 |
+| 权重贡献 | RRF 排名融合 | RRF 排名融合 | +0 ~ 0.25 边际增益 |
 
 #### 实体倒排索引（Path 3）
 

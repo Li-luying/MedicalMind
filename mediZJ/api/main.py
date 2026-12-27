@@ -15,6 +15,7 @@ from mediZJ.api.routers import (
     auth,
     chat,
     dashboard,
+    evaluations,
     evolution,
     knowledge,
     personal,
@@ -77,6 +78,7 @@ async def lifespan(_app: FastAPI):
         cleanup.push_async_callback(stop_memory_compression)
         cleanup.push_async_callback(shutdown_memory_saves)
         cleanup.push_async_callback(qq_bot.bot.stop)
+        cleanup.push_async_callback(evaluations.jobs.stop)
         if os.getenv("BGE_ONNX_DIR") and os.getenv("EMBEDDING_MODEL_NAME", "") in (
             "", "BAAI/bge-small-zh-v1.5",
         ):
@@ -145,6 +147,7 @@ app.include_router(chat.router)
 app.include_router(knowledge.router)
 app.include_router(sessions.router)
 app.include_router(dashboard.router)
+app.include_router(evaluations.router)
 app.include_router(personal.router)
 app.include_router(tasks.router)
 app.include_router(triage.router)

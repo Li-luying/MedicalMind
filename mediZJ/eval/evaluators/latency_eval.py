@@ -6,14 +6,12 @@
 - 按实际路由模式分组统计 P50/P90/P95
 - 计算超时率
 """
-import json
 import time
-import asyncio
 from typing import Dict, Any, List
 import statistics
 from loguru import logger
 
-from mediZJ.eval.config import ROUTING_CASES_PATH, LATENCY_RUNS, THRESHOLDS
+from mediZJ.eval.config import LATENCY_RUNS, THRESHOLDS
 from mediZJ.eval.helpers import make_session_id, isolated_coordinator
 
 

@@ -14,18 +14,15 @@
 import hashlib
 import sys
 from pathlib import Path
-import re
-
-project_root = Path(__file__).parent.parent.parent.parent
-sys.path.insert(0, str(project_root))
-
 from loguru import logger
-from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 
 def load_documents_from_directory(doc_dir: Path) -> list:
     """从 documents 目录加载所有 txt 文件"""
-    documents = []
+    documents: list[dict] = []
     txt_files = sorted(doc_dir.glob("*.txt"))
 
     if not txt_files:
@@ -47,7 +44,6 @@ def load_documents_from_directory(doc_dir: Path) -> list:
                 continue
 
             file_num = parts[0]
-            doc_type_prefix = parts[1] if len(parts) > 1 else ""
             disease_name = parts[2] if len(parts) > 2 else ""
 
             # 确定文档类型和元数据
@@ -150,6 +146,8 @@ def main():
     logger.info(f"   - 其他: {len(general_docs)}")
 
     # 创建知识库实例
+    from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
+
     kb = MedicalKnowledgeBase()
 
     # 清空旧数据

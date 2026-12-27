@@ -1,253 +1,319 @@
-"""
-MediZJ Agent Swarm 评估框架 - 统一入口
+"""python -m mediZJ.eval.runner --metrics core  或  --predictions <predictions.json>。"""
 
-用法：
-    uv run python -m eval.runner --metrics all           # 运行全部评估
-    uv run python -m eval.runner --metrics routing        # 仅运行路由评估
-    uv run python -m eval.runner --metrics routing,retrieval  # 运行指定指标
-    uv run python -m eval.runner --score-abtest           # 计算已有 AB 测试评分结果
-"""
-import asyncio
 import argparse
+import asyncio
 import json
 import os
+import subprocess
 import sys
-from datetime import datetime
-from typing import Dict, Any, List
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-# 确保项目根目录在 path 中
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+from .archive import load_snapshot, new_id, read_json, results_root, write_private
+from .collector import MODEL_VARS
+from .config import (
+    CORE_METRICS,
+    DATA_DIR,
+    FUSION_WEIGHTS,
+    RETRIEVAL_TOP_K,
+    ROUTING_RUNS,
+)
+from .datasets import Record, load_cases
+from .fusion import validate_weights
+from .report import LABELS, finish
 
-# 加载 .env 环境变量
-import dotenv
-dotenv.load_dotenv()
-
-from loguru import logger
-
-from mediZJ.eval.config import REPORTS_DIR, THRESHOLDS
-
-
-# ===== 评估器注册表 =====
-EVAL_REGISTRY = {
-    "routing": ("mediZJ.eval.evaluators.routing_eval", "run_routing_eval", "智能路由准确率"),
-    "retrieval": ("mediZJ.eval.evaluators.retrieval_eval", "run_retrieval_eval", "知识库检索准确率"),
-    "latency": ("mediZJ.eval.evaluators.latency_eval", "run_latency_eval", "响应时间"),
-    "multiturn": ("mediZJ.eval.evaluators.multiturn_eval", "run_multiturn_eval", "多轮对话上下文理解"),
-    "abtest": ("mediZJ.eval.evaluators.abtest_eval", "run_abtest_eval", "AB 测试"),
-}
+PROJECT = Path(__file__).resolve().parents[2]
+RUNTIME = PROJECT / "eval_runtime"
+LEGACY = ("latency", "abtest")
 
 
-async def _run_evaluations(metrics: List[str], coordinator) -> Dict[str, Any]:
-    """执行评估列表，返回结果字典"""
-    all_results = {}
-    for metric in metrics:
-        logger.info(f"\n{'='*50}")
-        logger.info(f"开始评估: {EVAL_REGISTRY[metric][2]}")
-        logger.info(f"{'='*50}")
-
-        eval_func, _ = _import_evaluator(metric)
-
-        try:
-            if metric == "retrieval":
-                result = await eval_func()
-            else:
-                result = await eval_func(coordinator=coordinator)
-            all_results[metric] = result
-        except Exception as e:
-            logger.error(f"评估 {metric} 失败: {e}")
-            all_results[metric] = {"error": str(e)}
-
-    return all_results
+def scoring_command() -> list[str]:
+    if (RUNTIME / "vendor").is_dir():
+        prefix = [sys.executable, "-I", "-S", "-B"]
+    else:
+        python = (
+            RUNTIME
+            / ".venv"
+            / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        )
+        if not python.is_file():
+            raise FileNotFoundError("请先运行 uv sync --project eval_runtime --frozen")
+        prefix = [str(python), "-I", "-B"]
+    return [*prefix, str(RUNTIME / "score.py")]
 
 
-def _import_evaluator(metric: str):
-    """动态导入评估器"""
-    module_path, func_name, display_name = EVAL_REGISTRY[metric]
-    import importlib
-    module = importlib.import_module(module_path)
-    return getattr(module, func_name), display_name
+def _child_env(*, inference: bool) -> dict[str, str]:
+    # 仅采集进程需要 LLM 配置；评分进程不继承服务密钥、代理和用户缓存。
+    keys = ["PATH", "LANG", "LC_ALL", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"]
+    if inference:
+        keys.extend(("HOME", "USERPROFILE", "SSL_CERT_FILE", *MODEL_VARS))
+    env = {k: os.environ[k] for k in keys if k in os.environ}
+    if inference and os.getenv("PYTHON_DOTENV_DISABLED") != "1":
+        from dotenv import dotenv_values
+
+        local = dotenv_values(PROJECT / ".env", interpolate=False)
+        for key in MODEL_VARS:
+            if local.get(key):
+                env.setdefault(key, str(local[key]))
+    return {
+        **env,
+        "PYTHON_DOTENV_DISABLED": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+    }
 
 
-def _generate_report(all_results: Dict[str, Any]) -> str:
-    """生成 Markdown 评估报告"""
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    lines = [
-        f"# MediZJ Agent Swarm 评估报告",
-        f"",
-        f"生成时间：{now}",
-        f"",
-        f"## 概览",
-        f"",
-        f"| 指标 | 结果 | 阈值 | 状态 |",
-        f"|------|------|------|------|",
-    ]
-
-    for metric, result in all_results.items():
-        if metric == "routing":
-            acc = result.get("agent_exact_accuracy", result.get("mode_accuracy", 0))
-            threshold = result.get("threshold", 0)
-            status = "PASS" if result.get("agent_pass") or result.get("mode_pass") else "FAIL"
-            lines.append(f"| 路由准确率 | {acc:.1%} | ≥{threshold:.0%} | {status} |")
-
-        elif metric == "retrieval":
-            score = result.get("composite_score", 0)
-            threshold = result.get("threshold", 0)
-            status = "PASS" if result.get("pass") else "FAIL"
-            lines.append(f"| 检索准确率 | {score:.1%} | ≥{threshold:.0%} | {status} |")
-
-        elif metric == "latency":
-            single = result.get("single_agent", {})
-            swarm = result.get("swarm", {})
-            s_status = "PASS" if single.get("pass") else "FAIL"
-            w_status = "PASS" if swarm.get("pass") else "FAIL"
-            lines.append(f"| 单Agent延迟 (P50) | {single.get('p50', 0)}s | ≤{single.get('threshold_max', 15)}s | {s_status} |")
-            lines.append(f"| Swarm延迟 (P50) | {swarm.get('p50', 0)}s | ≤{swarm.get('threshold_max', 30)}s | {w_status} |")
-
-        elif metric == "multiturn":
-            acc = result.get("accuracy", 0)
-            threshold = result.get("threshold", 0)
-            status = "PASS" if result.get("pass") else "FAIL"
-            lines.append(f"| 多轮对话准确率 | {acc:.1%} | ≥{threshold:.0%} | {status} |")
-
-        elif metric == "abtest":
-            status_text = result.get("status", "awaiting_scoring")
-            if status_text == "awaiting_scoring":
-                lines.append(f"| AB 测试 | 待评分 | - | - |")
-            else:
-                score = result.get("system_total", 0)
-                threshold = result.get("threshold", 0)
-                status = "PASS" if result.get("system_pass") else "FAIL"
-                lines.append(f"| AB 测试得分 | {score} | ≥{threshold} | {status} |")
-
-    # 详细结果
-    for metric, result in all_results.items():
-        _, display_name = _import_evaluator(metric)
-        lines.append(f"\n## {display_name}\n")
-
-        if metric == "routing":
-            lines.append(f"- 模式准确率: {result.get('mode_accuracy', 0):.1%}")
-            lines.append(f"- Agent 完全匹配: {result.get('agent_exact_accuracy', 0):.1%}")
-            lines.append(f"- 测试题数: {result.get('total_cases', 0)}")
-            lines.append(f"\n### 各题详情\n")
-            for d in result.get("details", []):
-                c = d.get("comparison", {})
-                lines.append(
-                    f"- **{d['case_id']}** ({d['difficulty']}): "
-                    f"模式={'✓' if c.get('mode_match') else '✗'} "
-                    f"Agent={'✓' if c.get('agent_exact_match') else '✗'} "
-                   f"→ {d['question'][:30]}"
-                )
-
-        elif metric == "retrieval":
-            lines.append(f"- Precision@5: {result.get('avg_precision', 0):.1%}")
-            lines.append(f"- Recall@5: {result.get('avg_recall', 0):.1%}")
-            lines.append(f"- MRR: {result.get('avg_mrr', 0):.1%}")
-            lines.append(f"- Hit Rate: {result.get('hit_rate', 0):.1%}")
-            lines.append(f"- 综合得分: {result.get('composite_score', 0):.1%}")
-
-        elif metric == "latency":
-            for label, key in [("单Agent", "single_agent"), ("Swarm", "swarm")]:
-                s = result.get(key, {})
-                lines.append(f"\n### {label}\n")
-                lines.append(f"- 样本数: {s.get('count', 0)}")
-                lines.append(f"- P50: {s.get('p50', 0)}s | P90: {s.get('p90', 0)}s | P95: {s.get('p95', 0)}s")
-                lines.append(f"- 超时率: {s.get('timeout_rate', 0):.1%}")
-
-        elif metric == "multiturn":
-            lines.append(f"- 总检查项: {result.get('total_checks', 0)}")
-            lines.append(f"- 通过项: {result.get('passed_checks', 0)}")
-            lines.append(f"- 准确率: {result.get('accuracy', 0):.1%}")
-
-        elif metric == "abtest":
-            lines.append(f"- 测试题数: {result.get('total_cases', 0)}")
-            lines.append(f"- 盲评文件: `{result.get('blind_review_path', 'N/A')}`")
-            lines.append(f"- 状态: {result.get('status', 'unknown')}")
-
-    return "\n".join(lines)
+def score_saved(
+    directory: Path,
+    data: Path,
+    weights: tuple[float, ...],
+    mode: str,
+    source_id: str | None = None,
+) -> Record:
+    validate_weights(weights)
+    path = directory / "predictions.json"
+    snapshot, _ = load_snapshot(path, data)
+    write_private(directory / "scoring.json", {"weights": list(weights)})
+    write_private(directory / "progress.json", {"stage": "scoring"})
+    with TemporaryDirectory(prefix="mm-scoring-") as tmp:
+        env = {
+            **_child_env(inference=False),
+            "HOME": tmp,
+            "USERPROFILE": tmp,
+            "XDG_CACHE_HOME": tmp,
+        }
+        subprocess.run(
+            [*scoring_command(), str(path), str(data), str(directory)],
+            cwd=tmp,
+            env=env,
+            check=True,
+            timeout=300,
+        )
+    scoring = read_json(directory / "scores.json")
+    report = finish(directory, snapshot, scoring, mode, source_id)
+    (directory / "scores.json").unlink()
+    write_private(directory / "progress.json", {"stage": "complete"})
+    return report
 
 
-async def main():
-    parser = argparse.ArgumentParser(description="MediZJ Agent Swarm 评估框架")
-    parser.add_argument(
+def _parse(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="MedicalMind 离线评测。真实采集会调用已配置的模型，快照复算无需密钥。"
+    )
+    p.add_argument(
         "--metrics",
-        type=str,
-        default="all",
-        help="要运行的评估指标，逗号分隔。可选: all, routing, retrieval, latency, multiturn, abtest"
+        help="core（默认）、routing,retrieval,multiturn、latency、abtest 或 all",
     )
-    parser.add_argument(
-        "--score-abtest",
-        action="store_true",
-        help="计算已有 AB 测试评分结果"
+    p.add_argument("--mode", choices=("collect", "replay"))
+    p.add_argument(
+        "--predictions", type=Path, help="已有私有快照，自动进入离线复算模式"
     )
-    args = parser.parse_args()
+    p.add_argument(
+        "--dataset-dir", type=Path, help="题集目录。复算默认读取原任务冻结的题集"
+    )
+    p.add_argument("--output-dir", type=Path, default=results_root())
+    p.add_argument("--job-dir", type=Path, help=argparse.SUPPRESS)
+    p.add_argument("--concurrency", type=int, default=2, help="并行样本数，1 到 6")
+    p.add_argument(
+        "--timeout", type=int, default=240, help="单次路由、回答或评审的超时秒数"
+    )
+    p.add_argument("--effort", choices=("none", "low", "medium", "high", "xhigh"))
+    p.add_argument("--top-k", type=int)
+    p.add_argument("--runs", type=int)
+    p.add_argument("--limit", type=int, help="快速验证，取每项前 N 例")
+    p.add_argument(
+        "--audit-percent", type=int, help="确定性抽检规则通过轮次的百分比，默认 20"
+    )
+    p.add_argument(
+        "--weights",
+        default=",".join(map(str, FUSION_WEIGHTS)),
+        help="仅诊断排名的向量、BM25、实体系数",
+    )
+    p.add_argument("--strict", action="store_true", help="有指标未达到目标时退出码为 1")
+    p.add_argument("--score-abtest", action="store_true", help="计算已有盲评文件")
+    args = p.parse_args(argv)
+    if (
+        args.mode == "collect"
+        and args.predictions
+        or args.mode == "replay"
+        and not args.predictions
+    ):
+        p.error("复算必须提供快照，采集不能使用已有快照")
+    if args.predictions and any(
+        v is not None
+        for v in (
+            args.runs,
+            args.top_k,
+            args.effort,
+            args.limit,
+            args.audit_percent,
+            args.metrics,
+        )
+    ):
+        p.error("复算沿用快照的题集、次数、模型、抽检比例和 K，只允许调整诊断权重")
+    args.mode = "replay" if args.predictions else "collect"
+    if args.score_abtest and (args.predictions or args.metrics):
+        p.error("--score-abtest 须独立运行")
+    names = args.metrics or "core"
+    metrics = {"core": CORE_METRICS, "all": (*CORE_METRICS, *LEGACY)}.get(names)
+    args.metrics = list(metrics or (x.strip() for x in names.split(",")))
+    if len(set(args.metrics)) != len(args.metrics) or set(args.metrics) - set(
+        CORE_METRICS + LEGACY
+    ):
+        p.error("指标名称重复或未知")
+    args.runs = ROUTING_RUNS if args.runs is None else args.runs
+    args.top_k = RETRIEVAL_TOP_K if args.top_k is None else args.top_k
+    args.audit_percent = 20 if args.audit_percent is None else args.audit_percent
+    for name, lower, upper in (
+        ("concurrency", 1, 6),
+        ("timeout", 1, 900),
+        ("runs", 1, 11),
+        ("top_k", 1, 100),
+        ("limit", 1, 100000),
+        ("audit_percent", 0, 100),
+    ):
+        value = getattr(args, name)
+        if value is not None and not lower <= value <= upper:
+            p.error(f"{name} 应介于 {lower} 和 {upper} 之间")
+    try:
+        args.weights = tuple(float(x) for x in args.weights.split(","))
+        validate_weights(args.weights)
+    except ValueError:
+        p.error("无效的融合权重")
+    return args
 
-    # 解析指标列表
-    if args.metrics == "all":
-        metrics = list(EVAL_REGISTRY.keys())
+
+def _core(args: argparse.Namespace, metrics: list[str], directory: Path) -> Record:
+    data = directory / "dataset"
+    source = args.dataset_dir or Path(DATA_DIR)
+    source_id = None
+    scoring_command()  # 在任何付费推理之前检查独立环境。
+    if args.predictions:
+        frozen = args.predictions.parent / "dataset"
+        if args.dataset_dir is None and frozen.is_dir():
+            source = frozen
+        if source.is_symlink():
+            raise ValueError("快照题集目录不允许为链接")
+        snapshot, cases = load_snapshot(args.predictions, source)
+        source_id = args.predictions.parent.name
+        write_private(directory / "predictions.json", snapshot)
     else:
-        metrics = [m.strip() for m in args.metrics.split(",")]
-        for m in metrics:
-            if m not in EVAL_REGISTRY:
-                logger.error(f"未知指标: {m}，可选: {list(EVAL_REGISTRY.keys())}")
-                return
+        cases = {metric: load_cases(metric, source, args.limit) for metric in metrics}
+    # 按任务保留实际使用的题目。后续编辑内置题集或另存为新版本均不改变这次的分母。
+    if data.is_symlink():
+        raise ValueError("任务题集目录不允许为链接")
+    data.mkdir(mode=0o700, exist_ok=True)
+    for metric, rows in cases.items():
+        write_private(data / f"{metric}_cases.json", rows)
+    if not args.predictions:
+        env = _child_env(inference=True)
+        if metrics == ["retrieval"]:
+            env = {k: v for k, v in env.items() if not k.startswith("LLM_")}
+        if set(metrics) - {"retrieval"} and not (
+            env.get("LLM_API_KEY") and env.get("LLM_BASE_URL")
+        ):
+            raise ValueError("尚未配置模型密钥或地址")
+        settings = {
+            k: getattr(args, k)
+            for k in (
+                "runs",
+                "top_k",
+                "limit",
+                "concurrency",
+                "audit_percent",
+                "timeout",
+                "effort",
+            )
+        }
+        settings["metrics"] = metrics
+        if args.job_dir and (directory / "status.json").is_file():
+            metadata = read_json(directory / "status.json")
+            for field in ("dataset_id", "dataset_name", "dataset_sha256"):
+                if field in metadata:
+                    settings[field] = metadata[field]
+        write_private(directory / "settings.json", settings)
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "mediZJ.eval.collector",
+                str(directory),
+                str(data),
+            ],
+            cwd=PROJECT,
+            env=env,
+            check=True,
+        )
+    return score_saved(directory, data, args.weights, args.mode, source_id)
 
-    # AB 测试评分模式
-    if args.score_abtest:
-        from mediZJ.eval.evaluators.abtest_eval import compute_abtest_scores
-        result = await compute_abtest_scores()
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return
 
-    logger.info(f"开始评估，指标: {metrics}")
+async def _legacy(metrics: list[str]) -> Record:
+    """保留原有手工盲评和延迟入口，核心三项从不走这条分支。"""
+    from .evaluators.abtest_eval import run_abtest_eval
+    from .evaluators.latency_eval import run_latency_eval
+    from .helpers import isolated_coordinator
+    from mediZJ.core.llm_client import close_shared_llm_clients
 
-    # 判断是否需要 coordinator（仅 retrieval 不需要）
-    needs_coordinator = any(m != "retrieval" for m in metrics)
-    all_results = {}
-
-    if needs_coordinator:
-        from mediZJ.eval.helpers import isolated_coordinator
+    results = {}
+    try:
         with isolated_coordinator() as coordinator:
-            all_results = await _run_evaluations(metrics, coordinator)
-    else:
-        all_results = await _run_evaluations(metrics, None)
+            for metric in metrics:
+                evaluate = run_latency_eval if metric == "latency" else run_abtest_eval
+                results[metric] = await evaluate(coordinator)
+    finally:
+        await close_shared_llm_clients()
+    return results
 
-    # 生成报告
-    report = _generate_report(all_results)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = os.path.join(REPORTS_DIR, f"eval_report_{timestamp}.md")
-    with open(report_path, "w", encoding="utf-8") as f:
-        f.write(report)
 
-    logger.info(f"\n评估报告已保存: {report_path}")
+def main(argv: list[str] | None = None) -> int:
+    args = _parse(argv)
+    if args.score_abtest:
+        from .evaluators.abtest_eval import compute_abtest_scores
 
-    # 保存 JSON 结果
-    json_path = os.path.join(REPORTS_DIR, f"eval_result_{timestamp}.json")
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(all_results, f, ensure_ascii=False, indent=2, default=str)
-
-    # 控制台输出摘要
-    print("\n" + "=" * 60)
-    print("评估完成")
-    print("=" * 60)
-    for metric in metrics:
-        if metric in all_results and "error" not in all_results[metric]:
-            _, display_name = _import_evaluator(metric)
-            r = all_results[metric]
-            if metric == "routing":
-                print(f"  路由准确率: {r.get('agent_exact_accuracy', 0):.1%}")
-            elif metric == "retrieval":
-                print(f"  检索综合得分: {r.get('composite_score', 0):.1%}")
-            elif metric == "latency":
-                print(f"  单Agent P50: {r.get('single_agent', {}).get('p50', 0)}s")
-                print(f"  Swarm P50: {r.get('swarm', {}).get('p50', 0)}s")
-            elif metric == "multiturn":
-                print(f"  多轮对话准确率: {r.get('accuracy', 0):.1%}")
-            elif metric == "abtest":
-                print(f"  AB 测试: {r.get('status', 'unknown')}")
-    print(f"\n报告: {report_path}")
+        print(
+            json.dumps(
+                asyncio.run(compute_abtest_scores()), ensure_ascii=False, indent=2
+            )
+        )
+        return 0
+    directory = (args.job_dir or args.output_dir / new_id()).resolve()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=bool(args.job_dir))
+    if any(
+        (directory / name).exists()
+        for name in ("settings.json", "predictions.json", "report.json")
+    ):
+        raise FileExistsError("结果目录已使用")
+    print(f"评测目录 {directory}", flush=True)
+    core = [m for m in args.metrics if m in CORE_METRICS]
+    legacy = [m for m in args.metrics if m in LEGACY]
+    exit_code = 0
+    if core:
+        report = _core(args, core, directory)
+        for name, result in report["results"].items():
+            print(
+                f"{LABELS[name]} {result['score']:.2%}，参考目标 {result['threshold']:.1%}"
+            )
+        print(f"评测报告 {directory / 'report.md'}")
+        if not report["complete"]:
+            exit_code = 2
+        elif args.strict and not report["targets_met"]:
+            exit_code = 1
+    if legacy:
+        for key, value in _child_env(inference=True).items():
+            os.environ.setdefault(key, value)
+        write_private(directory / "extra.json", asyncio.run(_legacy(legacy)))
+    return exit_code
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        sys.exit(main())
+    except (
+        ValueError,
+        FileNotFoundError,
+        FileExistsError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(f"评测未完成 {exc}", file=sys.stderr)
+        sys.exit(2)

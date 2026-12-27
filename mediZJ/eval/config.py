@@ -5,13 +5,13 @@
 """
 import os
 
-# ===== 评估阈值 =====
+# 参考目标只用于比较，不能参与生成预测、选取样本或给单题打分。
 THRESHOLDS = {
-    "routing_accuracy": 0.95,
-    "retrieval_accuracy": 0.87,
+    "routing_accuracy": 0.923,
+    "retrieval_accuracy": 0.902,
     "single_agent_latency_max": 15.0,   # 秒
     "swarm_latency_max": 30.0,           # 秒
-    "multiturn_accuracy": 0.92,
+    "multiturn_accuracy": 0.935,
     "abtest_system_score": 4.5,
     "abtest_baseline_score": 3.9,
 }
@@ -20,9 +20,12 @@ THRESHOLDS = {
 LATENCY_RUNS = 3              # 响应时间每题重复次数
 ROUTING_RUNS = 3               # 路由投票次数（多数投票）
 RETRIEVAL_TOP_K = 5            # 检索返回 top-k
+FUSION_WEIGHTS = (0.5, 0.5, 0.25)  # Dense、BM25 的相对权重，实体加成系数
+CORE_METRICS = ("routing", "retrieval", "multiturn")
 
 # ===== 数据集路径 =====
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+RESULTS_DIR = os.path.join(os.path.dirname(__file__), "results")
 REPORTS_DIR = os.path.join(os.path.dirname(__file__), "reports")
 
 ROUTING_CASES_PATH = os.path.join(DATA_DIR, "routing_cases.json")

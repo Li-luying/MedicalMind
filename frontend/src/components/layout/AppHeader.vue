@@ -15,6 +15,7 @@ const pageTitles: Record<string, string> = {
   Traces: 'Trace 追踪',
   TraceDetail: 'Trace 详情',
   Evolution: '自进化中心',
+  Evaluations: '离线评测',
   QQBot: 'QQ 群机器人',
   Personal: '个人中心',
   Triage: '就医紧急度评估',

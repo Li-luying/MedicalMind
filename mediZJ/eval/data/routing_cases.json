@@ -498,5 +498,646 @@
     "difficulty": "hard",
     "category": "complex_case",
     "annotation_note": "老年综合征：多尿+嗜睡+血压波动，需综合评估"
+  },
+  {
+    "id": "route_051",
+    "question": "我每天伏案八小时，怎么安排活动和休息，减少肩颈不舒服？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "workplace",
+    "annotation_note": "预防性日常活动"
+  },
+  {
+    "id": "route_052",
+    "question": "药盒上标的“餐后服用”是什么意思？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "medication",
+    "annotation_note": "常规用药术语"
+  },
+  {
+    "id": "route_053",
+    "question": "体检说有脂肪肝，常在外面吃饭，点菜有哪些小技巧？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "lifestyle",
+    "annotation_note": "已有结论下的饮食管理"
+  },
+  {
+    "id": "route_054",
+    "question": "家里老人洗澡时怎样减少滑倒的风险？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "prevention",
+    "annotation_note": "家庭预防"
+  },
+  {
+    "id": "route_055",
+    "question": "什么是过敏原？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "education",
+    "annotation_note": "一般概念解释"
+  },
+  {
+    "id": "route_056",
+    "question": "家用电子血压计的袖带应该怎么戴？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "monitoring",
+    "annotation_note": "设备操作"
+  },
+  {
+    "id": "route_057",
+    "question": "现在没什么不舒服，想知道长途乘车中如何活动双腿。",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "everyday",
+    "annotation_note": "旅途健康习惯"
+  },
+  {
+    "id": "route_058",
+    "question": "那平时清洗的时候有什么讲究？",
+    "context": {
+      "recent_history": [
+        {
+          "role": "user",
+          "content": "我在家用雾化器，想了解日常维护。"
+        }
+      ]
+    },
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "followup",
+    "annotation_note": "复用刚提及的器具，单点护理"
+  },
+  {
+    "id": "route_059",
+    "question": "牙齿戴着矫正器，吃完东西怎么清洁比较方便？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "routine",
+    "annotation_note": "口腔清洁"
+  },
+  {
+    "id": "route_060",
+    "question": "换成室内单车可以吗？",
+    "context": {
+      "recent_history": [
+        {
+          "role": "user",
+          "content": "医生建议我通过散步控制体重，最近总是下雨。"
+        }
+      ]
+    },
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "consultation_agent"
+    ],
+    "difficulty": "easy",
+    "category": "followup",
+    "annotation_note": "日常活动方式替换"
+  },
+  {
+    "id": "route_061",
+    "question": "我一吃冰的左边后牙就酸一下，可能和哪些问题有关？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "differential",
+    "annotation_note": "单一症状鉴别"
+  },
+  {
+    "id": "route_062",
+    "question": "我空腹血糖有一次偏高，还需要哪些检查才能弄清楚原因？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "workup",
+    "annotation_note": "个体异常的检查需求"
+  },
+  {
+    "id": "route_063",
+    "question": "我转头时偶尔耳朵里响一声，可能是什么原因？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "differential",
+    "annotation_note": "单独询问病因"
+  },
+  {
+    "id": "route_064",
+    "question": "我的体检单提示红细胞偏小，要查哪些项目鉴别原因？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "workup",
+    "annotation_note": "既有发现的进一步检查"
+  },
+  {
+    "id": "route_065",
+    "question": "我最近看远处有些模糊，验光之外还可做哪些检查来找原因？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "workup",
+    "annotation_note": "缓慢变化的单一症状检查"
+  },
+  {
+    "id": "route_066",
+    "question": "我只在换季时早晨打喷嚏，怎么区分过敏和普通感冒？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "differential",
+    "annotation_note": "具体情况鉴别"
+  },
+  {
+    "id": "route_067",
+    "question": "我每次跑完步膝盖外侧都酸，休息就好，可能是什么原因引起的？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "differential",
+    "annotation_note": "单一运动后不适"
+  },
+  {
+    "id": "route_068",
+    "question": "我体检发现轻度转氨酶升高，哪些化验有助于判断原因？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "workup",
+    "annotation_note": "解读个体复查需求"
+  },
+  {
+    "id": "route_069",
+    "question": "我喝了普通牛奶就肚子胀，换成酸奶没事，可能为什么？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "diagnostic_agent"
+    ],
+    "difficulty": "medium",
+    "category": "differential",
+    "annotation_note": "个体诱因分析"
+  },
+  {
+    "id": "route_070",
+    "question": "病案里偏头痛在 ICD-10 中应归到哪个编码？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "classification",
+    "annotation_note": "编码查询"
+  },
+  {
+    "id": "route_071",
+    "question": "慢性肾脏病的指南按什么指标划分分期？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "guideline",
+    "annotation_note": "分期标准"
+  },
+  {
+    "id": "route_072",
+    "question": "想了解哮喘防治指南是如何划分治疗阶梯的。",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "guideline",
+    "annotation_note": "指南摘要"
+  },
+  {
+    "id": "route_073",
+    "question": "有比较过正念练习和睡眠卫生教育的随机对照研究吗？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "evidence",
+    "annotation_note": "研究证据"
+  },
+  {
+    "id": "route_074",
+    "question": "查一下双相情感障碍和抑郁症的疾病分类代码。",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "classification",
+    "annotation_note": "同一专业内两个编码"
+  },
+  {
+    "id": "route_075",
+    "question": "只需列出骨质疏松的诊断标准，不涉及具体患者。",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "guideline",
+    "annotation_note": "规范查询"
+  },
+  {
+    "id": "route_076",
+    "question": "系统综述中如何评价运动干预对慢性腰痛的影响？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "evidence",
+    "annotation_note": "循证结论"
+  },
+  {
+    "id": "route_077",
+    "question": "特应性皮炎在国际疾病分类里对应什么编号？",
+    "context": {},
+    "expected_mode": "single_agent",
+    "expected_agents": [
+      "research_agent"
+    ],
+    "difficulty": "easy",
+    "category": "classification",
+    "annotation_note": "疾病代码"
+  },
+  {
+    "id": "route_078",
+    "question": "爸爸突然说话含糊，端着杯子的右手使不上劲，我现在该做什么？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "urgent",
+    "annotation_note": "新发急性异常与行动"
+  },
+  {
+    "id": "route_079",
+    "question": "我吃完海鲜后全身风团，嗓子发紧，呼吸也费劲，严重吗？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "urgent",
+    "annotation_note": "急性风险及即时行动"
+  },
+  {
+    "id": "route_080",
+    "question": "老人刚摔过头，现在越叫越难醒，该怎么处理？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "urgent",
+    "annotation_note": "新发意识变化"
+  },
+  {
+    "id": "route_081",
+    "question": "我突然一只眼看不见了，现在能先等到明天再处理吗？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "urgent",
+    "annotation_note": "需要同时判断紧急性和就医安排"
+  },
+  {
+    "id": "route_082",
+    "question": "朋友在闷热的操场上倒下，摸着很烫，叫他也没反应，怎么办？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "urgent",
+    "annotation_note": "高风险现场应对"
+  },
+  {
+    "id": "route_083",
+    "question": "刚生完孩子没多久，突然流了很多血，还头晕得站不住，怎么办？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "urgent",
+    "annotation_note": "特殊人群急性异常"
+  },
+  {
+    "id": "route_084",
+    "question": "孕中期今天突然肚子疼，还见红了，可能是什么原因？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "safety",
+    "annotation_note": "特殊人群新增危险信号"
+  },
+  {
+    "id": "route_085",
+    "question": "我双脚肿了三天，今天走几步就喘。危险吗，应该去哪儿看？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "risk_action",
+    "annotation_note": "症状变化和就医行动"
+  },
+  {
+    "id": "route_086",
+    "question": "爷爷反复黑便还冒冷汗，人越来越虚弱，需要检查什么？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "risk_action",
+    "annotation_note": "警示信号优先于检查建议"
+  },
+  {
+    "id": "route_087",
+    "question": "最近我总在夜里心跳很快，今天有过一次晕倒，现在该怎么办？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent"
+    ],
+    "difficulty": "hard",
+    "category": "risk_action",
+    "annotation_note": "新出现晕厥与行动建议"
+  },
+  {
+    "id": "route_088",
+    "question": "想知道痛风管理指南对饮食的建议，顺便教我在食堂怎么选菜。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "guidance",
+    "annotation_note": "查证依据并转成生活指导"
+  },
+  {
+    "id": "route_089",
+    "question": "请解释失眠指南对睡眠习惯的建议，再给一份上班族能执行的睡前安排。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "guidance",
+    "annotation_note": "指南解读和生活计划"
+  },
+  {
+    "id": "route_090",
+    "question": "查一下白内障的 ICD-10 编码，再讲讲老人在家怎么防跌倒。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "guidance",
+    "annotation_note": "编码和家庭照护"
+  },
+  {
+    "id": "route_091",
+    "question": "有没有关于办公室久坐的研究？再帮我设计几个工位上能做的活动。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "guidance",
+    "annotation_note": "研究和实践安排"
+  },
+  {
+    "id": "route_092",
+    "question": "儿童龋齿预防有哪些权威指南？家长怎么帮孩子养成刷牙习惯？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "guidance",
+    "annotation_note": "指南与日常预防"
+  },
+  {
+    "id": "route_093",
+    "question": "我想看慢阻肺康复的循证依据，还想学日常怎么记录活动情况。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "guidance",
+    "annotation_note": "证据与实际自我管理"
+  },
+  {
+    "id": "route_094",
+    "question": "我有慢性肾病和贫血，请对照指南分析我的贫血可能有哪些原因，暂不讨论护理。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "diagnostic_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "evidence_risk",
+    "annotation_note": "共病原因评估与指南对照"
+  },
+  {
+    "id": "route_095",
+    "question": "本人患有糖尿病和高血压，想结合研究证据评估两者对我的肾病风险有什么叠加影响。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "diagnostic_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "evidence_risk",
+    "annotation_note": "共病风险与证据"
+  },
+  {
+    "id": "route_096",
+    "question": "我有慢阻肺和冠心病，想请你结合指南鉴别我运动耐量下降可能的原因。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "diagnostic_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "evidence_risk",
+    "annotation_note": "共病鉴别与指南分析"
+  },
+  {
+    "id": "route_097",
+    "question": "我有冠心病和肾功能不全，还合并糖尿病，能结合各科指南评估我的用药风险，并帮我整理日常监测计划吗？",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "complex",
+    "annotation_note": "共病风险、证据及日常执行"
+  },
+  {
+    "id": "route_098",
+    "question": "妈妈患骨质疏松、慢性肾病，去年骨折过。请评估她再次骨折的风险，比较指南里的治疗选择并说说家中照护。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "complex",
+    "annotation_note": "个体风险、指南与照护"
+  },
+  {
+    "id": "route_099",
+    "question": "我患心衰和房颤，近期活动后气短比之前重。请判断就医紧急程度，说明指南依据，再列出家属能做的事。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "complex",
+    "annotation_note": "症状恶化、证据、家属行动"
+  },
+  {
+    "id": "route_100",
+    "question": "父亲有高血压、糖尿病和痛风。请对照指南分析他的心血管风险，给一个兼顾几种病的饮食和随访计划。",
+    "context": {},
+    "expected_mode": "swarm",
+    "expected_agents": [
+      "consultation_agent",
+      "diagnostic_agent",
+      "research_agent"
+    ],
+    "difficulty": "hard",
+    "category": "complex",
+    "annotation_note": "多病风险评估、指南和实际计划"
   }
 ]

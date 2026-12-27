@@ -1,48 +1,152 @@
-"""
-评估辅助工具
+"""采集只在独立进程中运行。复算时不导入模型、数据库或记忆模块。"""
 
-测试隔离：session_id 生成、PersonalProfile 隔离
-"""
+import asyncio
 import uuid
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, TypeVar
 
-from mediZJ.memory.personal_profile import PersonalProfile
+from .datasets import Record, fingerprint
+
+T = TypeVar("T")
+DOCUMENTS = Path(__file__).resolve().with_name("corpus")
+if not DOCUMENTS.is_dir():
+    DOCUMENTS = Path(__file__).resolve().parents[1] / "knowledge/data/documents"
 
 
 def make_session_id(prefix: str) -> str:
-    """生成隔离的评估用 session_id，避免 LTM 交叉污染"""
-    return f"eval-{prefix}-{uuid.uuid4().hex[:8]}"
+    return f"eval-{prefix}-{uuid.uuid4().hex}"
+
+
+async def collect_cases(
+    cases: list[Record],
+    collect: Callable[[Record], Awaitable[T]],
+    concurrency: int,
+    progress: Callable[[int, int], None] | None = None,
+) -> dict[str, T]:
+    """并行不同用例，同一会话内严格串行。返回顺序固定。"""
+    if concurrency < 1:
+        raise ValueError("并发数必须大于零")
+    gate = asyncio.Semaphore(concurrency)
+    completed = 0
+
+    async def one(case: Record) -> tuple[str, T]:
+        nonlocal completed
+        async with gate:
+            result = await collect(case)
+            completed += 1
+            if progress:
+                progress(completed, len(cases))
+            return case["id"], result
+
+    tasks = [asyncio.create_task(one(case)) for case in cases]
+    try:
+        return dict(await asyncio.gather(*tasks))
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @contextmanager
-def isolated_coordinator():
-    """
-    创建评估专用 SwarmCoordinator，自动处理 PersonalProfile 隔离
+def temporary_knowledge_base(
+    directory: Path = DOCUMENTS,
+) -> Iterator[tuple[Any, Record]]:
+    """在独占的 CLI 进程中构建临时索引，使框架和技能使用同一个 Milvus 实例。"""
+    from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
+    from mediZJ.knowledge.scripts.import_hardcoded_data import (
+        load_documents_from_directory,
+    )
 
-    使用方式：
-        with isolated_coordinator() as coordinator:
-            result = await coordinator.process(question, session_id=session_id)
-    """
-    from mediZJ.swarm.swarm_coordinator import SwarmCoordinator
+    if MedicalKnowledgeBase._instance is not None:
+        raise RuntimeError("当前进程已打开知识库，请使用独立评测进程")
+    docs = load_documents_from_directory(directory)
+    if not docs or len(docs) != len(list(directory.glob("*.txt"))):
+        raise ValueError("评测知识库为空或文档未完整载入")
+    with TemporaryDirectory(prefix="mm-eval-") as tmp:
+        path = str(Path(tmp) / "eval.db")
+        try:
+            kb = MedicalKnowledgeBase(db_path=path)
+            if kb.db_path != path:
+                raise RuntimeError("无法隔离评测知识库")
+            count = kb.add_documents(docs)
+            if count < len(docs):
+                raise RuntimeError("评测索引未完整建立")
+            yield (
+                kb,
+                {
+                    "corpus_sha256": fingerprint(
+                        [(doc["id"], doc["content"]) for doc in docs]
+                    ),
+                    "documents": len(docs),
+                    "chunks": count,
+                    "embedding": "BAAI/bge-small-zh-v1.5",
+                    "doc_ids": [doc["id"] for doc in docs],
+                },
+            )
+        finally:
+            active = MedicalKnowledgeBase._instance
+            if active is not None and getattr(active, "db_path", None) == path:
+                try:
+                    if hasattr(active, "milvus_client"):
+                        active.milvus_client.close()
+                finally:
+                    MedicalKnowledgeBase._instance = None
 
-    # 备份 default 用户的档案（与 coordinator 同源，走同一个 SessionDB 单例）
-    profile = PersonalProfile("default")
-    backup_info = profile.load()
-    backup_records = profile.load_records()
-    backup_pending = profile.load_pending()
 
-    try:
-        # 重置为空，避免评估间信息泄漏
-        profile.save({})
-        profile.save_records([])
-        profile.save_pending([])
+class EvaluationCoordinator:
+    """只向医疗主图传入本次用例的成功问答，永不备份、清空或恢复真实用户档案。"""
 
-        coordinator = SwarmCoordinator()
-        # 同步到所有 Worker 的 user_context
-        coordinator._refresh_worker_profiles()
-        yield coordinator
-    finally:
-        # 恢复原始内容
-        profile.save(backup_info)
-        profile.save_records(backup_records)
-        profile.save_pending(backup_pending)
+    def __init__(self, llm_client: Any) -> None:
+        from mediZJ.swarm.lead_agent import LeadAgent
+
+        self.llm_client = llm_client
+        self.lead_agent = LeadAgent(llm_client=llm_client)
+        self._history: dict[str, list[dict[str, str]]] = {}
+
+    async def process(self, question: str, session_id: str) -> Record:
+        from mediZJ.swarm.swarm_coordinator import SwarmCoordinator
+
+        history = self._history.setdefault(session_id, [])
+        coordinator = SwarmCoordinator(
+            llm_client=self.llm_client,
+            user_id=session_id,
+            temporary_history=tuple(dict(item) for item in history),
+            defer_medical=True,
+        )
+        # 复用无持久化的医疗路径，在创建 Worker 前移除特定渠道的话术。
+        coordinator.lead_agent.channel_instructions = ""
+        result = await coordinator.process(question=question, session_id=session_id)
+        if (
+            result.get("error")
+            or result.get("timeout_occurred")
+            or not (result.get("answer") or "").strip()
+        ):
+            raise RuntimeError("本轮没有获得有效回答")
+        history.extend(
+            [
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": result["answer"]},
+            ]
+        )
+        return result
+
+    def clear(self) -> None:
+        self._history.clear()
+
+
+@contextmanager
+def isolated_coordinator(
+    llm_client: Any = None, *, with_knowledge: bool = True
+) -> Iterator[EvaluationCoordinator]:
+    from mediZJ.core.llm_client import LLMClient
+
+    coordinator = EvaluationCoordinator(llm_client or LLMClient())
+    with temporary_knowledge_base() if with_knowledge else nullcontext():
+        try:
+            yield coordinator
+        finally:
+            coordinator.clear()

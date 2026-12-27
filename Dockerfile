@@ -47,11 +47,16 @@ RUN set -eux; \
       --index-strategy unsafe-best-match \
       --no-deps "torch==${TORCH_CPU_VERSION}"
 
+# Scoring uses a separate lock and interpreter so it cannot upgrade the API's dependencies.
+COPY eval_runtime/pyproject.toml eval_runtime/uv.lock ./eval_runtime/
+RUN uv sync --project eval_runtime --frozen --no-dev --no-install-project --python /usr/local/bin/python
+COPY eval_runtime/score.py ./eval_runtime/
 COPY mediZJ ./mediZJ
 # Keep seed documents outside the Milvus runtime volume. The latter is a
 # named Docker volume because Milvus Lite is unreliable on Docker Desktop
 # host bind mounts.
 COPY mediZJ/knowledge/data/documents /opt/medicalmind/seed-documents
+COPY mediZJ/knowledge/data/documents ./mediZJ/eval/corpus/
 COPY scripts ./scripts
 COPY .claude/skills ./.claude/skills
 

@@ -1,172 +1,235 @@
-"""
-指标 1：智能路由准确率评估 (目标 ≥ 95%)
+"""以 (执行模式, Agent 集合) 为一张票。失败不投票但保留分母。"""
 
-评估方法：
-- 对每道题调用 lead_agent.assess_and_decompose() 获取路由决策
-- 每题跑 3 次取多数投票
-- 比对 expected vs actual：mode + agent 集合
-"""
-import json
 import asyncio
-from typing import Dict, Any, List, Tuple
 from collections import Counter
-from loguru import logger
+from collections.abc import Callable
+from statistics import fmean
+from typing import Any
 
-from mediZJ.eval.config import ROUTING_CASES_PATH, ROUTING_RUNS, THRESHOLDS
-from mediZJ.eval.helpers import make_session_id
+from ..config import ROUTING_RUNS, THRESHOLDS
+from ..datasets import (
+    Record,
+    check_predictions,
+    load_cases,
+    string_list,
+    validate_cases,
+)
+from ..helpers import collect_cases, isolated_coordinator
 
 
-async def _run_single_routing(coordinator, question: str) -> Dict[str, Any]:
-    """执行单次路由评估，只获取路由决策，不执行完整 Agent 流程"""
-    # 使用 assess_and_decompose 获取路由决策（更轻量，不需要完整 process）
-    assessment = await coordinator.lead_agent.assess_and_decompose(question)
-    subtasks = assessment.get("subtasks", [])
+async def _run_single_routing(
+    coordinator: Any, question: str, context: Record | None = None
+) -> Record:
+    """与 SupervisorGraph 的医疗分解节点保持一致，不执行后面的专科 Worker。"""
+    from mediZJ.lgraph.decompose_rules import try_rule_decompose
 
-    if len(subtasks) == 0:
-        return {"mode": "fallback", "agents": ["consultation_agent"]}
-    elif len(subtasks) == 1:
-        agent_id = subtasks[0].get("assigned_agent", "consultation_agent")
-        return {"mode": "single_agent", "agents": [agent_id]}
+    context = context or {}
+    tasks = try_rule_decompose(
+        {
+            "question": question,
+            "intent": "medical",
+            "context": context,
+            "recent_history": context.get("recent_history", []),
+            "clarify_rounds": context.get("clarify_rounds", 0),
+        }
+    )
+    source = "rule"
+    if tasks is None:
+        source = "llm"
+        assessment = await coordinator.lead_agent.assess_and_decompose(
+            question, context=context
+        )
+        if assessment.get("_parse_error") or assessment.get("_schema_violation"):
+            return {"error": "InvalidAssessment", "source": source}
+        tasks = assessment.get("subtasks")
+    if not isinstance(tasks, list) or not tasks:
+        return {"error": "NoSubtasks", "source": source}
+    agents = [
+        task.get("assigned_agent") if isinstance(task, dict) else None for task in tasks
+    ]
+    if not string_list(agents):
+        return {"error": "MissingAgent", "source": source}
+    return {
+        "mode": "single_agent" if len(tasks) == 1 else "swarm",
+        "agents": sorted(set(agents)),
+        "source": source,
+    }
+
+
+def _vote_routing(results: list[Record]) -> Record:
+    if not results:
+        raise ValueError("路由至少需要一次预测")
+    votes: Counter[tuple[str, tuple[str, ...]]] = Counter()
+    for attempt in results:
+        if not isinstance(attempt, dict):
+            raise ValueError("路由预测格式无效")
+        mode, agents = attempt.get("mode"), attempt.get("agents")
+        if attempt.get("error") or mode == "error":
+            continue
+        if mode not in ("single_agent", "swarm") or not string_list(agents):
+            raise ValueError("无效的路由模式或 Agent")
+        unique = tuple(sorted(set(agents)))
+        if mode == "single_agent" and len(unique) != 1:
+            raise ValueError("单 Agent 路由需要恰好一个 Agent")
+        votes[(mode, unique)] += 1
+    count = max(votes.values(), default=0)
+    majority = count * 2 > len(results)
+    if majority:
+        (mode, selected), _ = votes.most_common(1)[0]
     else:
-        agents = list(set(
-            st.get("assigned_agent", "consultation_agent") for st in subtasks
-        ))
-        return {"mode": "swarm", "agents": agents}
-
-
-def _vote_routing(results: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    多数投票：选择出现次数最多的 (mode, frozenset(agents)) 组合
-    """
-    counter = Counter()
-    for r in results:
-        key = (r["mode"], frozenset(r["agents"]))
-        counter[key] += 1
-
-    best_key, count = counter.most_common(1)[0]
-    mode, agents_frozen = best_key
+        mode, selected = "no_majority", ()
     return {
         "mode": mode,
-        "agents": sorted(agents_frozen),
+        "agents": list(selected),
+        "majority": majority,
         "vote_count": count,
         "total_runs": len(results),
-        "all_results": results
+        "failed_runs": len(results) - sum(votes.values()),
+        "distinct_votes": len(votes),
     }
 
 
-def _compare_routing(expected: Dict, actual: Dict) -> Dict[str, Any]:
-    """比对期望路由与实际路由"""
+def _compare_routing(expected: Record, actual: Record) -> Record:
     mode_match = expected["expected_mode"] == actual["mode"]
-
-    expected_set = set(expected["expected_agents"])
-    actual_set = set(actual["agents"])
-
-    # 完全匹配
-    exact_match = mode_match and (expected_set == actual_set)
-
-    # Agent 召回率：预期 Agent 中有多少被实际选中
-    if expected_set:
-        recall = len(expected_set & actual_set) / len(expected_set)
-    else:
-        recall = 1.0
-
-    # Agent 精确率：实际选中 Agent 中有多少是预期的
-    if actual_set:
-        precision = len(expected_set & actual_set) / len(actual_set)
-    else:
-        precision = 0.0
-
+    gold, selected = set(expected["expected_agents"]), set(actual["agents"])
+    overlap = len(gold & selected)
     return {
         "mode_match": mode_match,
-        "agent_exact_match": exact_match,
-        "agent_recall": recall,
-        "agent_precision": precision,
+        "agent_exact_match": mode_match and gold == selected,
+        "agent_set_match": gold == selected,
+        "agent_recall": overlap / len(gold) if gold else 0.0,
+        "agent_precision": overlap / len(selected) if selected else 0.0,
         "expected_mode": expected["expected_mode"],
         "actual_mode": actual["mode"],
-        "expected_agents": sorted(expected["expected_agents"]),
-        "actual_agents": actual["agents"]
+        "expected_agents": sorted(gold),
+        "actual_agents": sorted(selected),
+        "missing_agents": sorted(gold - selected),
+        "extra_agents": sorted(selected - gold),
     }
 
 
-async def run_routing_eval(coordinator=None) -> Dict[str, Any]:
-    """
-    运行路由评估
+async def collect_routing(
+    cases: list[Record],
+    coordinator: Any,
+    *,
+    runs: int = ROUTING_RUNS,
+    concurrency: int = 1,
+    timeout: float = 120,
+    progress: Callable[[int, int], None] | None = None,
+) -> Record:
+    if runs < 1:
+        raise ValueError("投票次数必须为正数")
 
-    Returns:
-        评估结果，包含准确率、详细记录等
-    """
-    from mediZJ.swarm.swarm_coordinator import SwarmCoordinator
-
-    # 加载测试数据
-    with open(ROUTING_CASES_PATH, "r", encoding="utf-8") as f:
-        cases = json.load(f)
-
-    logger.info(f"路由评估：加载 {len(cases)} 道测试题")
-
-    if coordinator is None:
-        coordinator = SwarmCoordinator()
-
-    results = []
-    mode_correct = 0
-    agent_exact_correct = 0
-
-    for case in cases:
-        case_id = case["id"]
-        question = case["question"]
-        logger.info(f"评估 [{case_id}]: {question[:30]}...")
-
-        # 多次运行取投票
-        run_results = []
-        for run_i in range(ROUTING_RUNS):
-            session_id = make_session_id(f"routing-{case_id}-{run_i}")
+    async def collect(case: Record) -> list[Record]:
+        attempts = []
+        for _ in range(runs):
             try:
-                result = await _run_single_routing(coordinator, question)
-                run_results.append(result)
-            except Exception as e:
-                logger.error(f"  运行 {run_i+1} 失败: {e}")
-                run_results.append({"mode": "error", "agents": []})
+                result = await asyncio.wait_for(
+                    _run_single_routing(
+                        coordinator, case["question"], case.get("context")
+                    ),
+                    timeout,
+                )
+            except Exception as exc:
+                result = {"error": type(exc).__name__, "source": "llm"}
+            attempts.append(result)
+        return attempts
 
-        voted = _vote_routing(run_results)
-        comparison = _compare_routing(case, voted)
-
-        if comparison["mode_match"]:
-            mode_correct += 1
-        if comparison["agent_exact_match"]:
-            agent_exact_correct += 1
-
-        results.append({
-            "case_id": case_id,
-            "question": question,
-            "difficulty": case.get("difficulty", "unknown"),
-            "voted_result": voted,
-            "comparison": comparison
-        })
-
-        logger.info(
-            f"  模式={voted['mode']} ({'✓' if comparison['mode_match'] else '✗'}) | "
-            f"Agent={voted['agents']} ({'✓' if comparison['agent_exact_match'] else '✗'})"
-        )
-
-    total = len(cases)
-    mode_accuracy = mode_correct / total if total > 0 else 0
-    agent_accuracy = agent_exact_correct / total if total > 0 else 0
-    threshold = THRESHOLDS["routing_accuracy"]
-
-    summary = {
-        "metric": "routing_accuracy",
-        "total_cases": total,
-        "mode_accuracy": round(mode_accuracy, 4),
-        "agent_exact_accuracy": round(agent_accuracy, 4),
-        "threshold": threshold,
-        "mode_pass": mode_accuracy >= threshold,
-        "agent_pass": agent_accuracy >= threshold,
-        "details": results
-    }
-
-    logger.info(
-        f"\n路由评估结果："
-        f"\n  模式准确率: {mode_accuracy:.1%} ({'PASS' if summary['mode_pass'] else 'FAIL'}, 阈值 {threshold:.0%})"
-        f"\n  Agent 完全匹配: {agent_accuracy:.1%}"
+    return await collect_cases(
+        validate_cases("routing", cases), collect, concurrency, progress
     )
 
-    return summary
+
+def score_routing(
+    cases: list[Record], predictions: Record, runs: int = ROUTING_RUNS
+) -> Record:
+    check_predictions(validate_cases("routing", cases), predictions)
+    details = []
+    sources: Counter[str] = Counter()
+    first_correct = 0
+    for case in cases:
+        attempts = predictions[case["id"]]
+        if not isinstance(attempts, list) or len(attempts) != runs:
+            raise ValueError(f"{case['id']} 的投票次数不匹配")
+        voted = _vote_routing(attempts)
+        sources.update(attempt.get("source", "unknown") for attempt in attempts)
+        single = [
+            _compare_routing(case, _vote_routing([attempt]))["agent_exact_match"]
+            for attempt in attempts
+        ]
+        first = single[0]
+        first_correct += int(first)
+        comparison = _compare_routing(case, voted)
+        if not voted["majority"]:
+            reason = "no_majority"
+        elif comparison["agent_exact_match"]:
+            reason = "ok"
+        elif not comparison["mode_match"]:
+            reason = "mode"
+        elif comparison["missing_agents"] and comparison["extra_agents"]:
+            reason = "wrong_agent"
+        else:
+            reason = "missing_agent" if comparison["missing_agents"] else "extra_agent"
+        details.append(
+            {
+                "case_id": case["id"],
+                "difficulty": case.get("difficulty", "unknown"),
+                "voted_result": voted,
+                "comparison": comparison,
+                "reason": reason,
+                "first_exact_match": first,
+                "attempts_correct": sum(single),
+                "invalid_attempts": [
+                    i
+                    for i, attempt in enumerate(attempts, 1)
+                    if attempt.get("error") or attempt.get("mode") == "error"
+                ],
+            }
+        )
+
+    total = len(details)
+    comparisons = [row["comparison"] for row in details]
+    votes = [row["voted_result"] for row in details]
+    correct = sum(c["agent_exact_match"] for c in comparisons)
+    accuracy = correct / total
+    mode_accuracy = sum(c["mode_match"] for c in comparisons) / total
+    threshold = THRESHOLDS["routing_accuracy"]
+    errors = sum(v["failed_runs"] for v in votes)
+    return {
+        "metric": "routing_accuracy",
+        "total_cases": total,
+        "runs": runs,
+        "correct": correct,
+        "score": accuracy,
+        "agent_exact_accuracy": accuracy,
+        "first_exact_accuracy": first_correct / total,
+        "mode_accuracy": mode_accuracy,
+        "vote_gain": (correct - first_correct) / total,
+        "pass_all": sum(row["attempts_correct"] == runs for row in details) / total,
+        "consistency": sum(v["vote_count"] == runs for v in votes) / total,
+        "failures": dict(Counter(r["reason"] for r in details if r["reason"] != "ok")),
+        "agent_set_accuracy": sum(c["agent_set_match"] for c in comparisons) / total,
+        "agent_precision": fmean(c["agent_precision"] for c in comparisons),
+        "agent_recall": fmean(c["agent_recall"] for c in comparisons),
+        "no_majority": sum(not v["majority"] for v in votes),
+        "disagreements": sum(v["distinct_votes"] > 1 for v in votes),
+        "sources": dict(sources),
+        "errors": errors,
+        "threshold": threshold,
+        "mode_pass": mode_accuracy >= threshold,
+        "agent_pass": accuracy >= threshold,
+        "pass": accuracy >= threshold and errors == 0,
+        "details": details,
+    }
+
+
+async def run_routing_eval(
+    coordinator: Any = None, *, runs: int = ROUTING_RUNS
+) -> Record:
+    if coordinator is None:
+        with isolated_coordinator(with_knowledge=False) as isolated:
+            return await run_routing_eval(isolated, runs=runs)
+    cases = load_cases("routing")
+    return score_routing(
+        cases, await collect_routing(cases, coordinator, runs=runs), runs
+    )
