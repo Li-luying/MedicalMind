@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import { ref, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useChatStore } from '../../stores/chat'
 import { useAuthStore } from '../../stores/auth'
@@ -37,55 +37,85 @@ const navItems = [
 
 const sessions = ref<SessionItem[]>([])
 const loading = ref(false)
+const listError = ref('')
+let refreshTimer: ReturnType<typeof setTimeout> | undefined
+let sessionRequest = 0
+let pendingRequest = 0
+const deleting = ref(false)
+function invalidateRequests() {
+  clearTimeout(refreshTimer)
+  sessionRequest++
+  pendingRequest++
+  loading.value = false
+  listError.value = ''
+}
+onBeforeUnmount(invalidateRequests)
 const pendingCount = ref(0)
 const newSessionId = ref<string | null>(null) // 追踪最新创建的会话 ID，用于 loadSessions 后重新标记
 
 async function loadPendingCount() {
+  const request = ++pendingRequest
   if (!auth.isAuthenticated) {
     pendingCount.value = 0
     return
   }
   try {
     const data = await getPersonalInfo()
-    pendingCount.value = (data.pending_items || []).length
+    if (request === pendingRequest) pendingCount.value = (data.pending_items || []).length
   } catch {
-    pendingCount.value = 0
+    if (request === pendingRequest) pendingCount.value = 0
   }
 }
 
 async function loadSessions() {
-  if (loading.value || !auth.isAuthenticated) return
+  if (!auth.isAuthenticated) return
+  const request = ++sessionRequest
   loading.value = true
+  listError.value = ''
   try {
-    sessions.value = await getSessions(200, 0)
-    // 重新标记新建会话（loadSessions 会丢失 _isNew 标记）
-    if (newSessionId.value) {
-      const s = sessions.value.find((s) => s.session_id === newSessionId.value)
-      if (s) (s as any)._isNew = true
+    const items = await getSessions(200, 0)
+    if (request !== sessionRequest) return
+    const recent = newSessionId.value
+    if (recent) {
+      const saved = items.find((s) => s.session_id === recent)
+      if (saved) saved._isNew = true
+      else if (chatStore.isStreaming) {
+        const placeholder = sessions.value.find((s) => s.session_id === recent)
+        if (placeholder) items.unshift(placeholder)
+      }
     }
-  } catch (e) {
-    console.error('Failed to load sessions:', e)
+    sessions.value = items
+  } catch {
+    if (request === sessionRequest) listError.value = '会话列表加载失败，点击重试'
   } finally {
-    loading.value = false
+    if (request === sessionRequest) loading.value = false
   }
 }
 
 function openSession(session: SessionItem) {
-  chatStore.sessionTitle = session.first_question || '未命名会话'
-  router.push(`/chat/${session.session_id}`)
+  void router.push({ name: 'ChatSession', params: { sessionId: session.session_id } })
 }
 
 async function handleDelete(sessionId: string, e: Event) {
   e.stopPropagation()
+  if (deleting.value || !window.confirm('确定删除这条会话吗？')) return
+  const user = auth.user?.user_id
+  deleting.value = true
   try {
     await deleteSession(sessionId)
+    if (user !== auth.user?.user_id) return
+    sessionRequest++
+    loading.value = false
+    if (sessionId === newSessionId.value) newSessionId.value = null
     sessions.value = sessions.value.filter((s) => s.session_id !== sessionId)
-    if (route.params.sessionId === sessionId) {
+    if (chatStore.sessionId === sessionId || route.params.sessionId === sessionId) {
       chatStore.clearChat()
-      router.push('/chat')
+      if (route.params.sessionId === sessionId) void router.replace('/chat')
     }
-  } catch (e) {
-    console.error('Delete failed:', e)
+  } catch {
+    if (user === auth.user?.user_id) listError.value = '删除未完成，点击刷新列表'
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -129,6 +159,8 @@ onMounted(() => {
 watch(
   () => auth.user?.user_id,
   (userId) => {
+    invalidateRequests()
+    newSessionId.value = null
     sessions.value = []
     pendingCount.value = 0
     if (userId) {
@@ -142,7 +174,7 @@ watch(
 watch(
   () => chatStore.sessionId,
   (newId, oldId) => {
-    if (newId && !oldId) {
+    if (newId && !oldId && chatStore.isStreaming) {
       const firstQ = chatStore.messages.find((m) => m.role === 'user')?.content || '新会话'
       const placeholder: SessionItem = {
         session_id: newId,
@@ -171,7 +203,8 @@ watch(
   (streaming, wasStreaming) => {
     if (wasStreaming && !streaming && chatStore.sessionId) {
       // 延迟刷新，确保后端持久化已完成
-      setTimeout(() => {
+      clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => {
         loadSessions()
         loadPendingCount()
       }, 500)
@@ -196,7 +229,7 @@ watch(
 
 <template>
   <aside
-    class="w-60 h-screen flex flex-col shrink-0 overflow-hidden text-slate-200 bg-gradient-to-b from-slate-900 to-slate-800 border-r border-white/5"
+    class="w-60 h-full min-h-[36rem] lg:min-h-0 flex flex-col shrink-0 overflow-hidden text-slate-200 bg-gradient-to-b from-slate-900 to-slate-800 border-r border-white/5"
   >
     <!-- Logo -->
     <div class="px-4 py-4 border-b border-white/5">
@@ -256,13 +289,16 @@ watch(
     </nav>
 
     <!-- 最近会话列表 -->
-    <div class="group/sessions flex-1 flex flex-col min-h-0 mt-2 px-3 overflow-hidden">
+    <div class="group/sessions flex-1 flex flex-col min-h-24 lg:min-h-0 mt-2 px-3 overflow-hidden">
       <div
         class="shrink-0 px-3 pt-1.5 pb-3 text-xs text-slate-500 font-medium uppercase tracking-wide"
       >
         最近会话
       </div>
       <div class="flex-1 min-h-0 overflow-y-auto pb-2 scrollbar-thin relative space-y-0.5">
+        <button v-if="listError" class="py-2 text-xs text-amber-200" @click="loadSessions">
+          {{ listError }}
+        </button>
         <div
           v-for="s in sessions"
           :key="s.session_id"
@@ -282,7 +318,11 @@ watch(
             <span class="text-xs text-slate-500">{{ formatTime(s.created_at) }}</span>
             <button
               @click="handleDelete(s.session_id, $event)"
-              class="p-0.5 text-slate-500 hover:text-red-400 opacity-0 group-hover:opacity-100 transition"
+              aria-label="删除会话"
+              :disabled="
+                deleting || (chatStore.isStreaming && chatStore.sessionId === s.session_id)
+              "
+              class="flex size-8 items-center justify-center text-slate-400 hover:text-red-400 lg:opacity-0 group-hover:opacity-100 focus:opacity-100 transition disabled:invisible"
             >
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path

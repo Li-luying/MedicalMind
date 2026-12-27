@@ -126,3 +126,59 @@ class TestLTMSingleTrigger:
         await asyncio.sleep(0)
         assert "_ltm_save_task" not in result
         save_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", [False, True])
+async def test_background_memory_shutdown_bounded_and_idempotent(finish):
+    from contextvars import ContextVar
+    from mediZJ.swarm.swarm_coordinator import _pending_memory_saves, shutdown_memory_saves
+
+    request = ContextVar("request", default=None)
+    token = request.set("request trace")
+    started, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def save(**kwargs):
+        assert request.get() is None
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            stopped.set()
+
+    try:
+        task = _compose(save, {"final_answer": "test"})["_ltm_save_task"]
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert task in _pending_memory_saves
+        if finish:
+            release.set()
+        await asyncio.wait_for(shutdown_memory_saves(0.5 if finish else 0), timeout=1)
+        assert stopped.is_set() and task.cancelled() != finish
+        assert task not in _pending_memory_saves
+        await shutdown_memory_saves()
+    finally:
+        request.reset(token)
+        release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("score", "expected"), [("7", 7), (3.5, 3.5), (99, 0), (None, 0), (True, 0)])
+async def test_memory_extraction_validates_items_without_dropping_whole_turn(score, expected):
+    import json
+
+    session = SimpleNamespace(metadata={})
+    stub = SimpleNamespace(
+        personal_profile=SimpleNamespace(to_text=lambda: ""),
+        short_term_memory=SimpleNamespace(get_session=lambda sid: session),
+        llm_client=SimpleNamespace(chat=AsyncMock(return_value=json.dumps({
+            "score": score,
+            "personal_info": [None, {"key": "年龄", "value": 30}, {"value": "invalid"}],
+            "medical_records": None,
+            "facts": [1, {"fact": "a\nb"}, {"fact": "  "}],
+        }))),
+    )
+    result = await SwarmCoordinator._evaluate_and_extract_memory(stub, "test", "Q", "A")
+    assert result["stable_info"] == [{"key": "年龄", "value": "30"}]
+    assert result["medical_records"] == []
+    assert result["score"] == expected
+    assert session.metadata["extracted_facts"] == [{"fact": "a b"}]

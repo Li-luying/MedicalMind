@@ -30,7 +30,11 @@ const experiences = ref<Item[]>([])
 const jobs = ref<Item[]>([])
 const releases = ref<Item[]>([])
 const healthSafetyReviews = ref<Item[]>([])
-const loading = ref(true)
+const loading = ref(false)
+const saving = ref(false)
+const busy = computed(() => loading.value || saving.value || !!loadError.value)
+const loadError = ref('')
+let sourceRevision = 0
 const actionError = ref('')
 const sourceSnippet = ref<SourceSnippet | null>(null)
 const sourceLoading = ref(false)
@@ -164,82 +168,84 @@ function sourceLocations(value: unknown): SourceLocation[] {
 }
 
 async function openSource(sourceId: string) {
+  const id = ++sourceRevision
+  sourceSnippet.value = null
   sourceLoading.value = true
   sourceError.value = ''
   try {
-    sourceSnippet.value = await getSourceSnippet(sourceId)
+    const snippet = await getSourceSnippet(sourceId)
+    if (id === sourceRevision) sourceSnippet.value = snippet
   } catch {
-    sourceError.value = '源码片段加载失败'
+    if (id === sourceRevision) sourceError.value = '源码片段加载失败'
   } finally {
-    sourceLoading.value = false
+    if (id === sourceRevision) sourceLoading.value = false
   }
 }
 
 function closeSource() {
+  sourceRevision++
+  sourceLoading.value = false
   sourceSnippet.value = null
   sourceError.value = ''
 }
 
 async function load() {
+  if (loading.value) return
   loading.value = true
   try {
-    const operations = getEvolutionOperations()
-    ;[
-      overview.value,
-      evaluations.value,
-      failures.value,
-      experiences.value,
-      healthSafetyReviews.value,
-    ] = await Promise.all([
+    loadError.value = ''
+    const [summary, assessments, errors, examples, reviews, operations] = await Promise.all([
       getEvolutionOverview(),
       getEvolutionItems('evaluations'),
       getEvolutionItems('failures'),
       getEvolutionItems('experiences'),
       getHealthSafetyReviews(),
+      getEvolutionOperations(),
     ])
-    const operationData = await operations
-    jobs.value = operationData.jobs
-    releases.value = operationData.releases
+    overview.value = summary
+    evaluations.value = assessments
+    failures.value = errors
+    experiences.value = examples
+    healthSafetyReviews.value = reviews
+    jobs.value = operations.jobs
+    releases.value = operations.releases
+  } catch {
+    loadError.value = '治理数据加载失败，请稍后重试'
   } finally {
     loading.value = false
   }
 }
 
-async function setStatus(id: string, action: ExperienceAction) {
+async function mutate(action: () => Promise<unknown>, fallback: string) {
+  if (busy.value) return
+  saving.value = true
   actionError.value = ''
   try {
-    await updateExperienceStatus(id, action)
+    await action()
     await load()
-  } catch (error: unknown) {
-    const response = (error as { response?: { data?: { detail?: string } } }).response
-    actionError.value = response?.data?.detail || '操作失败，请稍后重试'
+  } catch (error) {
+    const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+    actionError.value = typeof detail === 'string' ? detail : fallback
+  } finally {
+    saving.value = false
   }
 }
 
-async function deleteExperience(id: string) {
-  if (!window.confirm('确定永久删除这条已驳回经验吗？')) return
-  await setStatus(id, 'delete')
+function setStatus(id: string, action: ExperienceAction) {
+  return mutate(() => updateExperienceStatus(id, action), '操作失败，请稍后重试')
 }
 
-async function retryJob(id: string) {
-  actionError.value = ''
-  try {
-    await retryEvolutionJob(id)
-    await load()
-  } catch {
-    actionError.value = '任务重新入队失败'
-  }
+function deleteExperience(id: string) {
+  if (!busy.value && window.confirm('确定永久删除这条已驳回经验吗？'))
+    return setStatus(id, 'delete')
 }
 
-async function rollback(version: number) {
-  actionError.value = ''
-  try {
-    await rollbackEvolutionRelease(version)
-    await load()
-  } catch (error: unknown) {
-    const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
-    actionError.value = typeof detail === 'string' ? detail : '版本包含不安全经验，无法回滚'
-  }
+function retryJob(id: string) {
+  return mutate(() => retryEvolutionJob(id), '任务重新入队失败')
+}
+
+function rollback(version: number) {
+  return mutate(() => rollbackEvolutionRelease(version), '回滚失败，请检查版本状态后重试')
 }
 
 onMounted(load)
@@ -247,12 +253,15 @@ onMounted(load)
 
 <template>
   <div class="h-full overflow-y-auto bg-slate-50 p-4 sm:p-6">
-    <div class="mx-auto max-w-6xl space-y-6">
+    <div class="mx-auto min-w-0 max-w-6xl space-y-6 break-words">
       <div>
         <h2 class="text-lg font-semibold text-slate-800">治理概览</h2>
         <p class="mt-1 text-sm text-slate-500">评审对话质量，审批经验并持续优化策略。</p>
       </div>
 
+      <div v-if="loadError" class="rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">
+        {{ loadError }} <button class="ml-2 underline" @click="load">重试</button>
+      </div>
       <div class="grid grid-cols-2 gap-4 md:grid-cols-6">
         <div
           v-for="card in overviewCards"
@@ -291,7 +300,7 @@ onMounted(load)
           :key="String(item.experience_id)"
           class="border-t py-3 first:border-0"
         >
-          <div class="flex items-start justify-between gap-4">
+          <div class="flex flex-col sm:flex-row items-start justify-between gap-4">
             <div class="min-w-0 flex-1">
               <div class="mb-1 flex flex-wrap gap-2 text-xs">
                 <span class="rounded bg-blue-50 px-2 py-0.5 text-blue-700">
@@ -328,12 +337,13 @@ onMounted(load)
                 暂不可发布：{{ item.publication_blocker }}
               </div>
             </div>
-            <div class="flex shrink-0 gap-2">
+            <div class="flex flex-wrap shrink-0 gap-2">
               <button
                 v-if="item.status === 'candidate'"
                 class="rounded bg-emerald-600 px-2 py-1 text-xs text-white disabled:cursor-not-allowed disabled:opacity-40"
                 :disabled="
-                  item.scope === 'global' ? !item.eligible_for_observation : !item.publishable
+                  busy ||
+                  (item.scope === 'global' ? !item.eligible_for_observation : !item.publishable)
                 "
                 :title="
                   String(
@@ -354,6 +364,7 @@ onMounted(load)
               <button
                 v-if="item.status === 'candidate'"
                 class="rounded bg-slate-200 px-2 py-1 text-xs"
+                :disabled="busy"
                 @click="setStatus(String(item.experience_id), 'reject')"
               >
                 驳回
@@ -361,6 +372,7 @@ onMounted(load)
               <button
                 v-if="item.status === 'retired'"
                 class="rounded bg-slate-200 px-2 py-1 text-xs"
+                :disabled="busy"
                 @click="setStatus(String(item.experience_id), 'reject')"
               >
                 转为驳回
@@ -368,6 +380,7 @@ onMounted(load)
               <button
                 v-if="item.status === 'rejected'"
                 class="rounded bg-blue-100 px-2 py-1 text-xs text-blue-700"
+                :disabled="busy"
                 @click="setStatus(String(item.experience_id), 'reapply')"
               >
                 重新应用
@@ -375,6 +388,7 @@ onMounted(load)
               <button
                 v-if="item.status === 'rejected'"
                 class="rounded bg-red-100 px-2 py-1 text-xs text-red-700"
+                :disabled="busy"
                 @click="deleteExperience(String(item.experience_id))"
               >
                 删除
@@ -382,7 +396,7 @@ onMounted(load)
               <button
                 v-if="item.status === 'observing'"
                 class="rounded bg-emerald-600 px-2 py-1 text-xs text-white disabled:cursor-not-allowed disabled:opacity-40"
-                :disabled="!item.eligible_for_activation"
+                :disabled="busy || !item.eligible_for_activation"
                 :title="String(item.activation_blocker || '')"
                 @click="setStatus(String(item.experience_id), 'activate')"
               >
@@ -391,6 +405,7 @@ onMounted(load)
               <button
                 v-if="item.status === 'active' || item.status === 'observing'"
                 class="rounded bg-amber-100 px-2 py-1 text-xs text-amber-700"
+                :disabled="busy"
                 @click="setStatus(String(item.experience_id), 'retire')"
               >
                 停用
@@ -435,7 +450,7 @@ onMounted(load)
           <div
             v-for="job in jobs.filter((entry) => entry.status === 'failed').slice(0, 20)"
             :key="String(job.job_id)"
-            class="flex items-center justify-between border-t py-3 text-sm first:border-0"
+            class="flex flex-wrap gap-2 items-center justify-between border-t py-3 text-sm first:border-0"
           >
             <div class="min-w-0">
               <div>回答 {{ job.assistant_message_id }} · 尝试 {{ job.attempts }} 次</div>
@@ -443,6 +458,7 @@ onMounted(load)
             </div>
             <button
               class="rounded bg-blue-50 px-2 py-1 text-xs text-blue-700"
+              :disabled="busy"
               @click="retryJob(String(job.job_id))"
             >
               重新入队
@@ -455,7 +471,7 @@ onMounted(load)
           <div
             v-for="release in releases.slice(0, 20)"
             :key="String(release.release_id)"
-            class="flex items-center justify-between border-t py-3 text-sm first:border-0"
+            class="flex flex-wrap gap-2 items-center justify-between border-t py-3 text-sm first:border-0"
           >
             <div>
               <div>版本 {{ release.version }} · {{ release.action }}</div>
@@ -463,6 +479,7 @@ onMounted(load)
             </div>
             <button
               class="rounded bg-amber-50 px-2 py-1 text-xs text-amber-700"
+              :disabled="busy"
               @click="rollback(Number(release.version))"
             >
               安全回滚

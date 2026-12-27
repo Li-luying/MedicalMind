@@ -2,11 +2,15 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteHealthTask, getHealthTasks, submitHealthTaskFeedback } from '../../api/tasks'
+import { localTask } from '../../utils/privateStorage'
 import type { HealthTask, HealthTaskType } from '../../types'
 
 const router = useRouter()
 const tasks = ref<HealthTask[]>([])
 const loading = ref(false)
+const error = ref('')
+const total = ref(0)
+const deleting = ref<string | null>(null)
 const filter = ref<HealthTaskType | ''>('')
 const statusFilter = ref<HealthTask['status'] | ''>('')
 const feedback = ref<Record<string, 'like' | 'dislike'>>({})
@@ -47,10 +51,16 @@ const statusClass: Record<string, string> = {
 const selectClass =
   'h-10 w-full appearance-none rounded-xl border border-slate-200 bg-white py-2 pl-3 pr-9 text-sm font-medium text-slate-700 shadow-sm transition hover:border-slate-300 focus:border-blue-500 focus:outline-none focus:ring-4 focus:ring-blue-100/70'
 
-async function load() {
+async function load(append = false) {
+  if (loading.value) return
+  error.value = ''
   loading.value = true
   try {
-    tasks.value = (await getHealthTasks({ limit: 100 })).tasks
+    const response = await getHealthTasks({ limit: 100, offset: append ? tasks.value.length : 0 })
+    tasks.value = append ? [...tasks.value, ...response.tasks] : response.tasks
+    total.value = response.total
+  } catch {
+    error.value = '健康任务加载失败，请刷新重试'
   } finally {
     loading.value = false
   }
@@ -75,17 +85,31 @@ async function open(task: HealthTask) {
 async function remove(task: HealthTask, event: Event) {
   event.stopPropagation()
   if (!confirm('确定删除这条健康任务记录？')) return
-  await deleteHealthTask(task.task_id)
-  tasks.value = tasks.value.filter((item) => item.task_id !== task.task_id)
+  if (deleting.value || loading.value) return
+  error.value = ''
+  deleting.value = task.task_id
+  try {
+    await deleteHealthTask(task.task_id)
+    tasks.value = tasks.value.filter((item) => item.task_id !== task.task_id)
+    total.value--
+    if (localTask() === task.task_id) localTask(null)
+  } catch {
+    error.value = '任务未删除，请稍后重试'
+  } finally {
+    deleting.value = null
+  }
 }
 
 async function rate(task: HealthTask, rating: 'like' | 'dislike', event: Event) {
   event.stopPropagation()
-  if (feedbackSaving.value === task.task_id) return
+  if (feedbackSaving.value) return
+  error.value = ''
   feedbackSaving.value = task.task_id
   try {
     await submitHealthTaskFeedback(task.task_id, rating)
     feedback.value[task.task_id] = rating
+  } catch {
+    error.value = '反馈提交失败，请重试'
   } finally {
     feedbackSaving.value = null
   }
@@ -152,14 +176,17 @@ onMounted(load)
         </div>
       </div>
     </div>
+    <p v-if="error" class="mb-3 text-sm text-red-700" role="alert">
+      {{ error }} <button @click="load()">刷新记录</button>
+    </p>
     <div
-      v-if="loading"
+      v-if="loading && !tasks.length"
       class="rounded-xl border border-slate-200 bg-white py-8 text-center text-sm text-slate-500"
     >
       加载中...
     </div>
     <div
-      v-else-if="!visible.length"
+      v-else-if="!visible.length && !error"
       class="rounded-xl border border-dashed border-slate-300 bg-white py-8 text-center text-sm text-slate-500"
     >
       暂无健康任务
@@ -204,7 +231,7 @@ onMounted(load)
           <button
             class="p-1 text-slate-400 hover:text-emerald-700 disabled:opacity-50"
             :class="{ 'text-emerald-700': feedback[task.task_id] === 'like' }"
-            :disabled="feedbackSaving === task.task_id"
+            :disabled="!!feedbackSaving || deleting === task.task_id"
             title="有帮助"
             aria-label="这条结果有帮助"
             @click="rate(task, 'like', $event)"
@@ -221,7 +248,7 @@ onMounted(load)
           <button
             class="p-1 text-slate-400 hover:text-amber-700 disabled:opacity-50"
             :class="{ 'text-amber-700': feedback[task.task_id] === 'dislike' }"
-            :disabled="feedbackSaving === task.task_id"
+            :disabled="!!feedbackSaving || deleting === task.task_id"
             title="需改进"
             aria-label="这条结果需要改进"
             @click="rate(task, 'dislike', $event)"
@@ -241,6 +268,7 @@ onMounted(load)
           class="shrink-0 p-1 text-slate-400 opacity-100 hover:text-red-700 sm:opacity-0 sm:group-hover:opacity-100"
           title="删除任务"
           aria-label="删除任务"
+          :disabled="!!deleting || loading || feedbackSaving === task.task_id"
           @click="remove(task, $event)"
         >
           <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -249,5 +277,13 @@ onMounted(load)
         </button>
       </div>
     </div>
+    <button
+      v-if="tasks.length < total"
+      :disabled="loading || !!deleting"
+      class="mt-3 w-full p-2 text-sm text-blue-700"
+      @click="load(true)"
+    >
+      {{ loading ? '加载中...' : '加载更多记录' }}
+    </button>
   </section>
 </template>

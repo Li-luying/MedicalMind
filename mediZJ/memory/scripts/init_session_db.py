@@ -8,15 +8,14 @@
   python memory/scripts/init_session_db.py          # 初始化（已存在则跳过）
   python memory/scripts/init_session_db.py --clean  # 清除后重新初始化
 """
-import shutil
 import sys
 from pathlib import Path
+from loguru import logger
 
 # 将项目根目录加入 sys.path
 project_root = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(project_root))
 
-from loguru import logger
 
 
 def clean_data(data_dir: Path):

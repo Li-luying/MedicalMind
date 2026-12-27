@@ -1,12 +1,16 @@
 """认证接口模型。"""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+from mediZJ.api.passwords import MAX_PASSWORD_LENGTH
 
 
 class LoginRequest(BaseModel):
-    """免密登录请求。"""
+    """账号和密码。角色只由服务端分配。"""
 
+    model_config = ConfigDict(extra="forbid")
     username: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    password: SecretStr = Field(min_length=1, max_length=MAX_PASSWORD_LENGTH)
 
 
 class UserResponse(BaseModel):

@@ -7,8 +7,9 @@ LangGraph 流式适配层
 - 事件类型名称和顺序与当前一致
 - 客户端断开检测
 """
+import inspect
 import time as _time
-from typing import Dict, Any, Optional, Callable, AsyncGenerator
+from typing import Dict, Any, Optional, Callable, AsyncGenerator, Awaitable
 from datetime import datetime
 from loguru import logger
 
@@ -39,7 +40,7 @@ class LangGraphStreamAdapter:
         astream_iter,                       # graph.astream() 返回的异步迭代器
         session_id: str,
         collected_events: list,             # 输出：收集所有事件用于持久化
-        is_disconnected: Optional[Callable[[], bool]] = None,
+        is_disconnected: Optional[Callable[[], bool | Awaitable[bool]]] = None,
     ) -> AsyncGenerator[str, None]:
         """
         将 astream() 输出转为 NDJSON 行
@@ -58,12 +59,15 @@ class LangGraphStreamAdapter:
         collected_events.append(("start", start_data))
         yield self._json_line("start", start_data)
 
-        result = None
+        self._think_buf.clear()
 
         try:
             async for chunk in astream_iter:
                 # 客户端断开检测
-                if is_disconnected and is_disconnected():
+                disconnected = is_disconnected() if is_disconnected else False
+                if inspect.isawaitable(disconnected):
+                    disconnected = await disconnected
+                if disconnected:
                     logger.info(f"客户端断开: session={session_id}")
                     return
 
@@ -72,8 +76,10 @@ class LangGraphStreamAdapter:
                     yield event_str
 
         except Exception as e:
-            logger.error(f"astream 异常: {e}")
-            yield self._json_line("error", {"error": str(e)})
+            logger.error("astream 异常 ({})", type(e).__name__)
+            error = {"error": "暂时无法完成咨询，请稍后重试。"}
+            collected_events.append(("error", error))
+            yield self._json_line("error", error)
             return
 
         # 2. 刷新 thinking 缓冲
@@ -151,7 +157,7 @@ class LangGraphStreamAdapter:
             }
         self._think_buf[key]["content"] += content
 
-    def _flush_think_buffer(self, force: bool = False, collected_events: list = None):
+    def _flush_think_buffer(self, force: bool = False, collected_events: Optional[list] = None):
         """刷新 thinking 缓冲，生成合并的 agent_thinking 事件"""
         now = _time.monotonic()
         for key, entry in list(self._think_buf.items()):

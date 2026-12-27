@@ -15,7 +15,6 @@ project_root = Path(__file__).parent.parent
 load_dotenv(project_root / ".env")
 sys.path.insert(0, str(project_root))
 
-from mediZJ.swarm import process_with_swarm
 
 
 def setup_logger(verbose: bool = False):
@@ -49,6 +48,7 @@ def setup_logger(verbose: bool = False):
 
 async def interactive_mode():
     """交互式对话模式"""
+    from mediZJ.swarm import process_with_swarm
     print("\n" + "🏥 " * 20)
     print(" " * 15 + "MediZJ多智能体医疗助手")
     print(" " * 15 + "智能群体协作系统")
@@ -123,13 +123,13 @@ async def interactive_mode():
                 timeout_occurred = result.get('timeout_occurred', False)
 
                 if timeout_occurred and agents_count == 0:
-                    print(f"⚠️  群体智能模式：系统超时，所有Agent未完成")
+                    print("⚠️  群体智能模式：系统超时，所有Agent未完成")
                 elif timeout_occurred:
                     print(f"⚠️  群体智能模式：{agents_count} 个Agent完成（部分超时）")
                 else:
                     print(f"🐝 群体智能模式：{agents_count} 个Agent协作")
             else:
-                print(f"🤖 单Agent模式")
+                print("🤖 单Agent模式")
 
             # 打印执行时间
             print(f"⏱️  执行时间：{execution_time:.2f} 秒")
@@ -147,7 +147,7 @@ async def interactive_mode():
                     print(f"  {i}. {suggestion}")
 
             # 显示免责声明（固定文案，CLI 末尾统一展示）
-            print(f"\n⚠️ 以上信息仅供参考，不能替代专业医生的诊断和治疗。如有疑虑，请及时就医。")
+            print("\n⚠️ 以上信息仅供参考，不能替代专业医生的诊断和治疗。如有疑虑，请及时就医。")
             print("\n" + "=" * 60 + "\n")
 
         except KeyboardInterrupt:

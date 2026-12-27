@@ -55,6 +55,10 @@ REPORT_EXTRACTION_PROMPT = """
 身份证号、电话、住址、完整报告正文或图片 Base64。"""
 
 
+class ImageAnalysisError(RuntimeError):
+    """可直接展示给用户的图片处理错误。"""
+
+
 class ImageAnalyzer:
     """图片分析器：用 Vision 模型将图片转为文字描述"""
 
@@ -72,45 +76,17 @@ class ImageAnalyzer:
         if not 0 <= self.report_min_confidence <= 1:
             raise ValueError("REPORT_VISION_MIN_CONFIDENCE 必须在 0 到 1 之间")
 
-        if not self.api_key or not self.base_url:
-            logger.warning(
-                "Vision API 凭据未配置，图片分析将不可用。"
-                "请设置 VISION_API_KEY/VISION_BASE_URL 或 LLM_API_KEY/LLM_BASE_URL"
-            )
-
     def _get_client(self) -> LLMClient:
-        """创建临时 LLMClient 实例，使用 Vision 模型配置"""
-        prev = {}
-        for key in (
-            "LLM_MODEL_NAME",
-            "LLM_API_KEY",
-            "LLM_BASE_URL",
-            "LLM_TEMPERATURE",
-            "LLM_MAX_TOKENS",
-        ):
-            prev[key] = os.environ.get(key)
-
-        try:
-            os.environ["LLM_MODEL_NAME"] = self.model_name
-            os.environ["LLM_API_KEY"] = self.api_key or ""
-            os.environ["LLM_BASE_URL"] = self.base_url or ""
-            os.environ["LLM_TEMPERATURE"] = str(self.temperature)
-            os.environ["LLM_MAX_TOKENS"] = str(self.max_tokens)
-            return LLMClient(model_type="openai_compatible")
-        finally:
-            for k, v in prev.items():
-                if v is not None:
-                    os.environ[k] = v
-                else:
-                    os.environ.pop(k, None)
+        """独立配置 Vision 客户端，不改动同进程的普通对话配置。"""
+        return LLMClient(
+            model_name=self.model_name, api_key=self.api_key, base_url=self.base_url,
+            temperature=self.temperature, max_tokens=self.max_tokens,
+        )
 
     def _image_to_base64(self, image_path: str) -> Optional[str]:
         """将本地图片路径转为 base64 data URI"""
         filename = Path(image_path).name
         file_path = _UPLOAD_DIR / filename
-
-        if not file_path.exists():
-            file_path = Path(image_path)
 
         if not file_path.exists():
             logger.warning(f"图片文件不存在: {image_path}")
@@ -144,21 +120,17 @@ class ImageAnalyzer:
             return user_question
 
         if not self.api_key or not self.base_url:
-            logger.warning("Vision API 未配置，跳过图片分析")
-            return user_question
-
+            raise ImageAnalysisError("图片分析暂不可用，请改用文字描述")
         try:
             client = self._get_client()
-        except Exception as e:
-            logger.error(f"创建 Vision LLMClient 失败: {e}，跳过图片分析")
-            return user_question
+        except Exception as exc:
+            raise ImageAnalysisError("图片分析暂不可用，请稍后重试") from exc
 
         descriptions = []
         for i, img_path in enumerate(image_paths, 1):
             data_uri = self._image_to_base64(img_path)
             if not data_uri:
-                descriptions.append(f"图片{i}（{img_path}）：无法加载")
-                continue
+                raise ImageAnalysisError(f"第 {i} 张图片无法读取，请重新上传")
 
             messages: Any = [
                 {
@@ -172,15 +144,15 @@ class ImageAnalyzer:
 
             try:
                 response = await client.chat(messages)
-                desc_text = response.strip() if response else "（无描述）"
-                descriptions.append(f"图片{i}（{img_path}）：\n{desc_text}")
-                logger.info(f"图片 {img_path} 分析完成 ({len(desc_text)} 字符)")
-            except Exception as e:
-                logger.error(f"Vision 模型分析图片 {img_path} 失败: {e}")
-                descriptions.append(f"图片{i}（{img_path}）：分析失败 - {e}")
-
-        if not descriptions:
-            return user_question
+                desc_text = (response or "").strip()
+                if not desc_text:
+                    raise ValueError("Empty image analysis")
+                descriptions.append(f"图片{i}：\n{desc_text}")
+            except Exception as exc:
+                logger.warning("图片分析失败 ({})", type(exc).__name__)
+                raise ImageAnalysisError(
+                    f"第 {i} 张图片分析失败，请稍后重试或使用文字描述"
+                ) from exc
 
         image_context = "\n\n".join(descriptions)
         enhanced = (

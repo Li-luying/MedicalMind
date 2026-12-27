@@ -3,7 +3,7 @@
 
 编排多步骤研究流程：查询规划 → 搜索 → 检索 → 综合 → 验证
 """
-from typing import List, Dict, Any, Optional
+from typing import Awaitable, List, Dict, Any, Optional
 from loguru import logger
 import asyncio
 
@@ -79,28 +79,25 @@ class DeepResearchWorkflow:
         logger.info(f"Starting DeepResearch for: {question}")
 
         # Step 1: 查询规划
-        sub_queries = await self._plan_queries(question)
+        sub_queries = (await self._plan_queries(question))[:3] or [question]
         logger.info(f"Planned {len(sub_queries)} sub-queries")
 
-        # Step 2: 并行搜索
+        # 总条数小于子查询数时，不向下游发出 limit=0 的请求。
+        def budgets(total: int):
+            count = min(total, len(sub_queries))
+            for index in range(count):
+                yield sub_queries[index], total // count + int(index < total % count)
+
         web_results: List[SearchResult] = []
-        kb_results: List[Document] = []
-
-        search_tasks = []
-
+        kb_results: List[Dict[str, Any]] = []
+        search_tasks: List[Awaitable[List[Any]]] = []
         if self.use_web_search and self.web_search:
-            # 网络搜索
-            for query in sub_queries[:3]:  # 限制子查询数量
-                search_tasks.append(
-                    self.web_search.search(query, max_results=max_web_results // len(sub_queries))
-                )
+            for query, limit in budgets(max_web_results):
+                search_tasks.append(self.web_search.search(query, max_results=limit))
 
         if self.use_knowledge_base and self.knowledge_base:
-            # 从 Milvus 知识库检索
-            for query in sub_queries[:3]:
-                search_tasks.append(
-                    self._search_milvus(query, top_k=max_kb_results // len(sub_queries))
-                )
+            for query, limit in budgets(max_kb_results):
+                search_tasks.append(self._search_milvus(query, top_k=limit))
 
         # 并行执行
         if search_tasks:
@@ -149,7 +146,11 @@ class DeepResearchWorkflow:
             文档列表（字典格式）
         """
         try:
-            results = self.knowledge_base.search(query=query, top_k=top_k, filter_type=None)
+            if self.knowledge_base is None or top_k < 1:
+                return []
+            results = await asyncio.to_thread(
+                self.knowledge_base.search, query=query, top_k=top_k, filter_type=None
+            )
             logger.debug(f"Milvus search returned {len(results)} results for: {query[:50]}...")
             return results
         except Exception as e:
@@ -215,7 +216,8 @@ class DeepResearchWorkflow:
         """
         logger.info(f"Starting iterative research (max_iterations={max_iterations})")
 
-        report = None
+        if max_iterations < 1:
+            raise ValueError("max_iterations 必须至少为 1")
 
         for iteration in range(max_iterations):
             logger.info(f"Iteration {iteration + 1}/{max_iterations}")

@@ -1,6 +1,8 @@
 """问答接口的请求/响应模型"""
 from typing import Dict, Any, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from mediZJ.core.llm_client import ReasoningEffort
 
 
 class Citation(BaseModel):
@@ -19,12 +21,19 @@ class Citation(BaseModel):
 class ChatRequest(BaseModel):
     """问答请求"""
     question: str
-    session_id: Optional[str] = None
+    reasoning_effort: Optional[ReasoningEffort] = None
+    session_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
     context: Optional[Dict[str, Any]] = None
     # 用户标识：用于隔离个人健康档案，缺省为 default（单用户兼容行为）
     user_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
     # 图片 URL 列表（用于多模态分析，先上传后引用）
-    images: Optional[List[str]] = None
+    images: Optional[List[str]] = Field(default=None, max_length=5)
+
+    @model_validator(mode="after")
+    def validate_question(self) -> "ChatRequest":
+        if not self.question.strip() and not self.images:
+            raise ValueError("请输入问题或上传图片")
+        return self
 
 
 class ChatResponse(BaseModel):

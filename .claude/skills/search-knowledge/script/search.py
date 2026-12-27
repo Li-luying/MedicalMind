@@ -2,6 +2,7 @@
 Search Knowledge Skill
 搜索医学知识库 Skill（自包含，无需依赖tools）
 """
+import asyncio
 from typing import Dict, Any
 from loguru import logger
 
@@ -36,15 +37,11 @@ async def search_knowledge(query: str, max_results: int = 5) -> Dict[str, Any]:
     """
     logger.info(f"Searching knowledge base: query={query}, max_results={max_results}")
 
-    # 获取知识库单例（避免重复加载模型）
-    kb = get_knowledge_base()
+    # 首次初始化、向量编码和 Milvus 检索都是同步操作，不能阻塞其他会话推流。
+    def search():
+        return get_knowledge_base().search(query=query, top_k=max_results, filter_type=None)
 
-    # 使用 Milvus 进行语义检索
-    results = kb.search(
-        query=query,
-        top_k=max_results,
-        filter_type=None
-    )
+    results = await asyncio.to_thread(search)
 
     # 格式化结果（同时构建 references）
     formatted_results = []
@@ -124,7 +121,6 @@ def format_results(results: list) -> str:
 # 同步版本（如果需要）
 def search_knowledge_sync(query: str, max_results: int = 5) -> Dict[str, Any]:
     """同步版本的搜索知识库"""
-    import asyncio
     return asyncio.run(search_knowledge(query, max_results))
 
 

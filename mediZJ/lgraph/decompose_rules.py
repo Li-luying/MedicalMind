@@ -1,12 +1,14 @@
 """任务分解规则短路
 
-追问轮 + 单点诉求的问题不需要 LLM 参与分解：下游只用得到"几个子任务、交给谁"，
-而这类问题的答案恒为"1 个、consultation_agent"。规则命中即跳过一次 4s 级别的
-LLM 往返；任一条件不满足则回落 LLM 分解（宁可多花时间，不可降低路由质量）。
+独立的通用科普和单点追问均可交给一个 consultation_agent。
+其他首轮问题、复杂或高危问题仍交给 LLM 分解。
 """
+import re
 from typing import Any, Dict, List, Mapping, Optional
 
 from loguru import logger
+
+from mediZJ.swarm.intent_classifier import education_topic
 
 # 单点诉求的问题长度上限（超过则认为可能含多个诉求，交给 LLM 判断）
 _MAX_SINGLE_POINT_LEN = 60
@@ -26,11 +28,40 @@ _HIGH_RISK_WORDS = frozenset({
 _BLOCKING_WORDS = _CONJUNCTIONS | _EVIDENCE_WORDS | _HIGH_RISK_WORDS
 
 
+def _standalone(state: Mapping[str, Any]) -> bool:
+    """问卷、任务、附件、历史等上下文均不能按孤立科普问题处理。"""
+    if state.get("intent") != "medical" or any(state.get(key) for key in (
+        "recent_history", "clarify_round", "clarify_rounds", "collected_info",
+        "task_id", "task_type", "safety_flags", "output_schema",
+    )):
+        return False
+    context = state.get("context") or {}
+    return not (set(context) - {"verified_experiences", "applied_experience_ids", "experience_assignments"})
+
+
+def first_turn_education(state: Mapping[str, Any]) -> Optional[str]:
+    if not _standalone(state):
+        return None
+    return education_topic(state.get("question") or "")
+
+
+def confirmed_consultation(state: Mapping[str, Any], reply: Optional[str]) -> bool:
+    """仅复用澄清模型已给出的单项科普分工，不跳过澄清，不替 Worker 选择工具。"""
+    if (reply or "").strip() != "单项科普" or not _standalone(state):
+        return False
+    question = (state.get("question") or "").strip().rstrip("？?。")
+    if not re.fullmatch(r"[一-鿿]{3,40}", question):
+        return False
+    if re.search(r"我|家人|孩子|孕|婴|患者|药|剂量|治疗|症状|疼|痛|发热|发烧|不适|难受|怎么办|严重|风险|就医|诊断|报告|和|及|与|又|还", question):
+        return False
+    return not any(word in question for word in _BLOCKING_WORDS)
+
+
 def try_rule_decompose(state: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
     """尝试用规则替代 LLM 分解。
 
     命中条件（合取，全部满足才短路）：
-    1. 是追问轮：存在最近对话（首轮冷启动不短路）
+    1. 有最近对话、命中独立科普白名单，或澄清已确认单项科普
     2. 本轮未做澄清：做过澄清说明 LeadAgent 判定信息不足，交回 LLM 组织子任务
     3. 单点诉求：长度不超过 _MAX_SINGLE_POINT_LEN
     4. 不含并列连接词、指南/证据类词、高危词
@@ -45,7 +76,8 @@ def try_rule_decompose(state: Mapping[str, Any]) -> Optional[List[Dict[str, Any]
     if not question:
         return None
 
-    if not state.get("recent_history"):
+    topic = first_turn_education(state)
+    if not state.get("recent_history") and not topic and not state.get("direct_consultation"):
         return None
 
     if state.get("clarify_rounds"):
@@ -60,7 +92,7 @@ def try_rule_decompose(state: Mapping[str, Any]) -> Optional[List[Dict[str, Any]
         return None
 
     return [{
-        "type": "general",
+        "type": "education" if topic else "general",
         "description": question,
         "assigned_agent": "consultation_agent",
         "id": "rule",

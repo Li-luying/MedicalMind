@@ -1,7 +1,5 @@
 """test_swarm/test_events.py — Event 数据模型与 EventType 枚举测试"""
 
-import pytest
-from datetime import datetime
 from mediZJ.swarm.events import Event, EventType, health_task_event
 
 

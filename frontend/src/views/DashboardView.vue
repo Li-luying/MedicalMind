@@ -1,24 +1,11 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { getDashboardStats } from '../api/dashboard'
-import type { DashboardStats } from '../types'
+import { onMounted } from 'vue'
+import { storeToRefs } from 'pinia'
+import { useDashboardStore } from '../stores/dashboard'
 
-const stats = ref<DashboardStats | null>(null)
-const loading = ref(true)
-const error = ref<string | null>(null)
-
-async function loadDashboard() {
-  loading.value = true
-  error.value = null
-  try {
-    stats.value = await getDashboardStats()
-  } catch (e: any) {
-    error.value = e.message || '加载仪表盘数据失败'
-    console.error('Failed to load dashboard:', e)
-  } finally {
-    loading.value = false
-  }
-}
+const store = useDashboardStore()
+const { stats, loading, error } = storeToRefs(store)
+const loadDashboard = store.fetchStats
 
 onMounted(loadDashboard)
 
@@ -63,16 +50,21 @@ const colorMap: Record<string, string> = {
   rose: 'bg-rose-50 text-rose-500',
 }
 
-function getStatValue(key: string): number {
+function getStatValue(key: string): number | string {
   if (!stats.value) return 0
   const record = stats.value as unknown as Record<string, unknown>
   const val = record[key]
+  if (key === 'knowledge_base_size' && val == null) return '暂不可用'
   return typeof val === 'number' ? val : 0
+}
+
+function percentage(value?: number): string {
+  return typeof value === 'number' && Number.isFinite(value) ? (value * 100).toFixed(1) + '%' : '—'
 }
 
 function getAgentBarWidth(count: unknown): number {
   if (!stats.value) return 0
-  const values = Object.values(stats.value.agents_usage)
+  const values = Object.values(stats.value.agents_usage || {})
   const maxVal = Math.max(...values, 1)
   return Math.min(100, (Number(count) / maxVal) * 100)
 }
@@ -134,31 +126,31 @@ function getAgentBarWidth(count: unknown): number {
             <div class="rounded-lg bg-slate-50 p-3">
               <p class="text-xs text-slate-500">任务总数</p>
               <p class="mt-1 text-xl font-semibold tabular-figures">
-                {{ stats.health_task_stats.total }}
+                {{ stats.health_task_stats.total ?? '—' }}
               </p>
             </div>
             <div class="rounded-lg bg-emerald-50/70 p-3">
               <p class="text-xs text-slate-500">完成率</p>
               <p class="mt-1 text-xl font-semibold text-emerald-700 tabular-figures">
-                {{ (stats.health_task_stats.completion_rate * 100).toFixed(1) }}%
+                {{ percentage(stats.health_task_stats.completion_rate) }}
               </p>
             </div>
             <div class="rounded-lg bg-slate-50 p-3">
               <p class="text-xs text-slate-500">问卷放弃率</p>
               <p class="mt-1 text-xl font-semibold tabular-figures">
-                {{ (stats.health_task_stats.questionnaire_abandonment_rate * 100).toFixed(1) }}%
+                {{ percentage(stats.health_task_stats.questionnaire_abandonment_rate) }}
               </p>
             </div>
             <div class="rounded-lg bg-slate-50 p-3">
               <p class="text-xs text-slate-500">知识无结果率</p>
               <p class="mt-1 text-xl font-semibold tabular-figures">
-                {{ (stats.health_task_stats.knowledge_empty_rate * 100).toFixed(1) }}%
+                {{ percentage(stats.health_task_stats.knowledge_empty_rate) }}
               </p>
             </div>
             <div class="rounded-lg bg-slate-50 p-3">
               <p class="text-xs text-slate-500">报告确认率</p>
               <p class="mt-1 text-xl font-semibold tabular-figures">
-                {{ (stats.health_task_stats.report_confirmation_rate * 100).toFixed(1) }}%
+                {{ percentage(stats.health_task_stats.report_confirmation_rate) }}
               </p>
             </div>
           </div>
@@ -174,9 +166,9 @@ function getAgentBarWidth(count: unknown): number {
             <div>
               <div class="flex items-center justify-between mb-1">
                 <span class="text-xs text-slate-500">并行效率</span>
-                <span class="text-xs font-medium text-blue-600"
-                  >{{ (stats.avg_parallel_efficiency * 100).toFixed(1) }}%</span
-                >
+                <span class="text-xs font-medium text-blue-600">{{
+                  percentage(stats.avg_parallel_efficiency)
+                }}</span>
               </div>
               <div class="bg-slate-100 rounded-full h-2">
                 <div
@@ -188,9 +180,9 @@ function getAgentBarWidth(count: unknown): number {
             <div>
               <div class="flex items-center justify-between mb-1">
                 <span class="text-xs text-slate-500">子任务覆盖</span>
-                <span class="text-xs font-medium text-green-600"
-                  >{{ (stats.avg_information_coverage * 100).toFixed(1) }}%</span
-                >
+                <span class="text-xs font-medium text-green-600">{{
+                  percentage(stats.avg_information_coverage)
+                }}</span>
               </div>
               <div class="bg-slate-100 rounded-full h-2">
                 <div
@@ -205,7 +197,7 @@ function getAgentBarWidth(count: unknown): number {
                 <span
                   class="text-xs font-medium"
                   :class="stats.avg_redundancy > 0.5 ? 'text-amber-600' : 'text-slate-600'"
-                  >{{ (stats.avg_redundancy * 100).toFixed(1) }}%</span
+                  >{{ percentage(stats.avg_redundancy) }}</span
                 >
               </div>
               <div class="bg-slate-100 rounded-full h-2">
@@ -244,7 +236,7 @@ function getAgentBarWidth(count: unknown): number {
         <div class="surface-card rounded-xl border p-5 shadow-design-sm">
           <h3 class="text-sm font-semibold text-slate-700 mb-4">最近会话</h3>
           <div
-            v-if="stats.recent_sessions.length === 0"
+            v-if="!stats.recent_sessions?.length"
             class="text-sm text-slate-400 text-center py-4"
           >
             暂无会话记录

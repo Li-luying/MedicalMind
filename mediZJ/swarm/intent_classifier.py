@@ -1,33 +1,98 @@
-"""意图识别：判断用户输入是否涉及医疗/健康诉求，用于门控长期记忆检索。"""
+"""区分健康咨询与通用请求，直接生成非医疗回复。"""
 
 import asyncio
 import json
 import os
+import re
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Optional
 
 from mediZJ.core.llm_client import LLMClient
 from mediZJ.core.prompt_loader import PromptLoader
+from mediZJ.core.stream_token_router import FINAL_MARKER, StreamTokenRouter, strip_final_marker
 
 # 合法意图取值
 _MEDICAL = "medical"
 _OTHERS = "others"
 _VALID_INTENTS = frozenset({_MEDICAL, _OTHERS})
+_MEDICAL_MARKER = "[[MEDICAL]]"
+# “检查代码”“医院管理系统开发”等不是靠字面医疗名词就能判定的诉求。
+_AMBIGUOUS = re.compile(
+    r"代码|编程|编译|脚本|程序|软件|算法|数据库|系统设计|管理系统|后台开发|网页|界面|"
+    r"作文|文案|造句|翻译|写诗|写作|润色|小说|电影|痛点|痛快|心疼|痛苦|维修|排查|语法|bug|python|javascript|sql",
+    re.IGNORECASE,
+)
 
-# 规则快路：命中即判 medical，省掉一次 LLM 往返。
-# 只对 medical 方向做快路——把医疗问题误判成闲聊会直接送进 chat_reply，
-# 是唯一不可接受的错误方向，所以 others 一律回落 LLM。
+# 医疗关键词优先。只有整句话都是独立社交用语才可以直接闲聊。
+# 不能用 startswith("你好")，否则“你好，我这两天不舒服”可能丢失医疗诉求。
 _MEDICAL_KEYWORDS = frozenset({
     "疼", "痛", "发烧", "发热", "咳嗽", "咳痰", "头晕", "恶心", "呕吐", "腹泻",
     "血压", "血糖", "血脂", "心率", "过敏", "皮疹", "失眠", "水肿",
     "用药", "服药", "吃药", "剂量", "副作用", "忌口", "疗程",
-    "症状", "病史", "检查", "化验", "复查", "就医", "挂号", "门诊", "手术",
-    "医生", "医院", "科室", "确诊", "治疗", "康复",
+    "症状", "病史", "检查报告", "化验", "复查", "就医", "挂号", "手术",
+    "确诊", "治疗", "康复",
+    "睡不着", "布洛芬", "感冒", "糖尿病", "咽喉",
 })
 
 # 规则结果的置信度：刻意低于 clarify 短路门限（0.95），
 # 避免用置信度数值隐式控制"是否跳过澄清"。
 _RULE_CONFIDENCE = 0.9
+
+# 只接受完整、独立的通用科普问句。任何个人情况、用量、伴随症状或
+# 第二个问题都会使 fullmatch 失败，仍由原来的澄清及分解流程判断。
+_TOPICS = r"(?:高血压|糖尿病|高血脂|冠心病|骨质疏松|脂肪肝|高尿酸血症|贫血|近视|龋齿|流感)"
+_HOW = r"(?:应该|需要|可以)?(?:如何|怎样|怎么)"
+_DAILY = r"(?:(?:健康)?(?:成年人|成人))?(?:每天|每日|一天)?(?:通常|一般)?(?:应该|需要|要)?"
+_METRIC = r"(?:血压|空腹血糖|静息心率|体温|血脂|血氧饱和度|体重指数)"
+_EDUCATION_PATTERNS = {
+    "sleep": (
+        rf"(?:{_HOW}(?:改善|提高|提升)睡眠质量|"
+        rf"{_DAILY}睡(?:几个小时|多少小时|多久)(?:比较好|才够|合适|最好)?)"
+    ),
+    "activity": (
+        rf"(?:{_DAILY}(?:运动|锻炼)(?:多长时间|多久)|{_DAILY}走多少步)"
+        r"(?:比较好|合适|最好)?"
+    ),
+    "hydration": (
+        rf"(?:(?:运动|锻炼|跑步)(?:前|后|时){_HOW}(?:补充水分|补水|喝水)|"
+        rf"{_DAILY}喝(?:多少|几杯)水(?:比较好|合适|最好)?)"
+    ),
+    "range": (
+        rf"(?:成年人|成人)?(?:{_METRIC}的?正常(?:值|范围)|正常{_METRIC}(?:值|范围)?)"
+        r"(?:是多少|是什么|是多少到多少)?"
+    ),
+    "diet": rf"{_TOPICS}(?:患者|人群)?的?饮食(?:有哪些注意事项|注意事项|(?:要|应该)?注意什么)",
+    "medication": r"(?:服用|使用)?布洛芬(?:的|有哪些|有什么)?注意事项",
+    "definition": rf"(?:什么是{_TOPICS}|{_TOPICS}是什么)",
+    "prevention": rf"(?:{_HOW}预防{_TOPICS}|{_TOPICS}{_HOW}预防)",
+}
+
+EDUCATION_TOPICS = frozenset(_EDUCATION_PATTERNS)
+
+
+def education_topic(question: str) -> str | None:
+    """返回经过白名单校验的主题标识，绝不把输入内容当作主题。"""
+    text = question.strip().removeprefix("请问").lstrip("，, ").rstrip("？?。")
+    return next((topic for topic, rule in _EDUCATION_PATTERNS.items() if re.fullmatch(rule, text)), None)
+
+
+_SOCIAL = re.compile(
+    r"(?:你好|您好|哈喽|哈啰|嗨|在吗|在不在|早安|午安|晚安|早上好|上午好|下午好|中午好|晚上好|"
+    r"谢谢(?:你|您|啦|了)?|多谢|非常感谢|感谢(?:你|您)?|辛苦了|不客气|再见|拜拜|回头见|"
+    r"你是谁|你能做什么|你有什么功能|介绍一下你自己|聊聊天|陪我聊聊天|我们聊聊天|"
+    r"hi|hello|hey|thanks|thank you|bye|goodbye|good morning|good evening)"
+    r"[呀啊呢哦啦嘛吗]?[😊🙂👋🙏]*",
+    re.IGNORECASE,
+)
+
+
+def is_plain_chat(question: str) -> bool:
+    """仅匹配完整的寒暄、致谢、告别与能力询问；组合句中的每个分句都要匹配。"""
+    text = (question or "").strip().strip("，,。.!！?？~～")
+    if not text or len(text) > 48:
+        return False
+    parts = re.split(r"[，,。.!！?？~～]+", text)
+    return all(_SOCIAL.fullmatch(part.strip()) is not None for part in parts)
 
 
 @dataclass
@@ -38,6 +103,7 @@ class IntentResult:
     confidence: float      # 0.0 ~ 1.0
     source: str            # "rule" | "llm" | "fallback"
     reason: str = ""
+    reply: str = ""  # 联合分流调用返回的非医疗答案
 
     @property
     def skip_long_term(self) -> bool:
@@ -46,16 +112,20 @@ class IntentResult:
 
 
 def try_rule_classify(question: str) -> IntentResult | None:
-    """医疗关键词规则快路：命中即判 medical，不调用 LLM。
-
-    只做 medical 方向的判定。判 others 的错误代价（医疗问题被送进闲聊直答）
-    远高于多调一次 LLM，因此未命中一律返回 None 回落 LLM。
-    """
+    """明确医疗、独立科普、整句闲聊走规则；有歧义时仍由模型判定。"""
     text = (question or "").strip()
     if not text:
         return None
+    if education_topic(text):
+        return IntentResult(_MEDICAL, _RULE_CONFIDENCE, "rule", "通用健康知识问题")
+    if _AMBIGUOUS.search(text) and not re.search(
+        r"呼吸困难|胸痛|自杀|自伤|昏迷|过量|中毒|大出血|我(?:最近|现在|有点)?(?:头疼|头痛|发热|头晕)", text,
+    ):
+        return None
     hit = next((w for w in _MEDICAL_KEYWORDS if w in text), None)
     if hit is None:
+        if is_plain_chat(text):
+            return IntentResult(_OTHERS, 1.0, "rule", "独立闲聊")
         return None
     return IntentResult(
         intent=_MEDICAL,
@@ -66,7 +136,7 @@ def try_rule_classify(question: str) -> IntentResult | None:
 
 
 class IntentClassifier:
-    """意图识别器：医疗关键词规则快路 + LLM 兜底判断。
+    """意图识别器：医疗关键词、完整闲聊规则和 LLM 兜底判断。
 
     医学安全优先：判断失败或不确定时一律降级为 medical（不跳过检索），
     宁可多检索一次 Mem0，也不丢医疗问题。
@@ -92,7 +162,7 @@ class IntentClassifier:
 
         Returns:
             IntentResult：intent 为 medical 或 others。
-            命中医疗关键词时走规则快路（source="rule"），不调用 LLM。
+            确定性规则命中时不调用分类模型。
             任何异常（超时、JSON 解析失败、网络错误）均降级为 medical。
         """
         rule_result = try_rule_classify(question)
@@ -120,6 +190,61 @@ class IntentClassifier:
             return self._fallback(reason=f"意图识别失败: {exc}")
         except Exception as exc:
             return self._fallback(reason=f"意图识别异常: {exc}")
+
+    async def classify_or_answer(
+        self,
+        question: str,
+        history: list[dict[str, Any]],
+        on_content: Optional[Callable[[str], None]] = None,
+        on_analyzing: Optional[Callable[[], None]] = None,
+        *, qq_group: bool = False,
+    ) -> IntentResult:
+        """一次生成完成开放式意图识别和非医疗作答。只有正文标记之后才允许推流。"""
+        prompt = PromptLoader.render(
+            "memory/intent_or_answer.j2", medical=_MEDICAL_MARKER, general=FINAL_MARKER, qq_group=qq_group,
+        )
+        messages = [{"role": "system", "content": prompt}]
+        messages.extend(
+            {"role": item["role"], "content": item["content"]}
+            for item in history[-8:]
+            if item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str)
+        )
+        messages.append({"role": "user", "content": question})
+        router = StreamTokenRouter(on_content=on_content, require_final_marker=True)
+
+        def notify_once(_token: str) -> None:
+            nonlocal on_analyzing
+            if on_analyzing and not router.content_started:
+                on_analyzing()
+                on_analyzing = None
+
+        # 此调用可能生成完整长回答，沿用上游读超时和主图请求超时。
+        # 单独 classify() 使用的短分类超时不能截断程序、长文等正文。
+        try:
+            if on_content:
+                response = await self.llm_client.chat_with_tools_stream(
+                    messages=messages, tools=None, temperature=0.3,
+                    on_content_token=router.on_content_token,
+                    on_reasoning_token=notify_once,
+                )
+                raw = response.content or ""
+            else:
+                raw = await self.llm_client.chat(messages, temperature=0.3)
+        except Exception as exc:
+            if router.content_started:
+                raise
+            return self._fallback(reason=f"分流失败 ({type(exc).__name__})")
+        if raw.strip() == _MEDICAL_MARKER:
+            return IntentResult(_MEDICAL, _RULE_CONFIDENCE, "llm", "健康咨询")
+        if raw.lstrip().startswith(FINAL_MARKER):
+            reply = strip_final_marker(raw)
+            if reply:
+                if on_content and not router.content_started:
+                    on_content(reply)
+                return IntentResult(_OTHERS, 1.0, "llm", "直接回答非医疗问题", reply=reply)
+        if router.content_started:
+            raise ValueError("Inconsistent response after first token")
+        return self._fallback(reason="未收到可识别的分流标记")
 
     @staticmethod
     def _normalize(raw: Dict[str, Any]) -> IntentResult:

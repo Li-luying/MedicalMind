@@ -45,7 +45,12 @@ export interface WaterfallSpan {
   duration_ms: number
   depth: number
   error_message?: string | null
-  attributes: Record<string, any>
+  attributes: {
+    llm?: { output_content_summary?: string | null; [name: string]: unknown }
+    tool?: { result_summary?: string | null; [name: string]: unknown }
+    agent?: Record<string, unknown>
+    [name: string]: unknown
+  }
 }
 
 export interface WaterfallResponse {

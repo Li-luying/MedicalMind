@@ -5,6 +5,7 @@ import { useChatStore } from '../../stores/chat'
 import { usePortal } from '../../composables/usePortal'
 import type { ChatMessage, ThinkingBlock } from '../../types'
 import ThinkingBlockItem from './ThinkingBlock.vue'
+import ThinkingProgress from './ThinkingProgress.vue'
 import QuestionnaireCard from './QuestionnaireCard.vue'
 import CitationPopover from './CitationPopover.vue'
 import { getFeedback, submitFeedback, type FeedbackRating } from '../../api/evolution'
@@ -31,6 +32,8 @@ const isUser = computed(() => props.message.role === 'user')
 const feedbackRating = ref<FeedbackRating | null>(null)
 const feedbackOpen = ref(false)
 const feedbackSaving = ref(false)
+const feedbackError = ref('')
+let feedbackChanged = false
 const feedbackReasons = ref<string[]>([])
 const feedbackComment = ref('')
 const reasonOptions = [
@@ -45,7 +48,7 @@ async function loadFeedback() {
   if (!props.message.assistantMessageId) return
   try {
     const feedback = await getFeedback(props.message.assistantMessageId)
-    if (feedback) {
+    if (feedback && !feedbackChanged) {
       feedbackRating.value = feedback.rating
       feedbackReasons.value = feedback.reason_codes
       feedbackComment.value = feedback.comment
@@ -56,6 +59,8 @@ async function loadFeedback() {
 }
 
 async function rate(rating: FeedbackRating) {
+  if (feedbackSaving.value) return
+  feedbackChanged = true
   feedbackRating.value = rating
   feedbackOpen.value = rating === 'dislike'
   if (rating === 'like') await saveFeedback()
@@ -64,6 +69,7 @@ async function rate(rating: FeedbackRating) {
 async function saveFeedback() {
   if (!props.message.assistantMessageId || !feedbackRating.value || feedbackSaving.value) return
   feedbackSaving.value = true
+  feedbackError.value = ''
   try {
     await submitFeedback(
       props.message.assistantMessageId,
@@ -72,6 +78,8 @@ async function saveFeedback() {
       feedbackComment.value,
     )
     feedbackOpen.value = false
+  } catch {
+    feedbackError.value = '反馈未保存，请重试。'
   } finally {
     feedbackSaving.value = false
   }
@@ -218,8 +226,12 @@ watch(
               v-for="(url, idx) in message.images"
               :key="idx"
               :src="url"
-              class="max-w-[200px] max-h-[200px] rounded-lg object-cover border border-white/30 cursor-pointer hover:opacity-80 transition"
+              class="max-w-[min(100%,200px)] max-h-[200px] rounded-lg object-cover border border-white/30 cursor-pointer hover:opacity-80 transition"
               alt="用户上传图片"
+              role="button"
+              tabindex="0"
+              @keydown.enter="$emit('preview-image', url)"
+              @keydown.space.prevent="$emit('preview-image', url)"
               @click="$emit('preview-image', url)"
             />
           </div>
@@ -247,8 +259,9 @@ watch(
           <div
             class="flex-1 min-w-0 surface-card rounded-2xl border shadow-design-sm px-4 py-4 sm:px-5"
           >
+            <ThinkingProgress v-if="!showInternalDetails" :message="message" />
             <div
-              v-if="message.isStreaming && !message.content"
+              v-else-if="message.isStreaming && !message.content && !message.questionnaire"
               class="flex items-center gap-1 text-slate-400 text-sm"
             >
               <span class="animate-pulse">思考中</span>
@@ -345,18 +358,6 @@ watch(
                       :is-collapsed="block.isCollapsed"
                       :status="block.status"
                       :label="block.title || `信息澄清（第 ${block.iteration} 轮）`"
-                    />
-                    <QuestionnaireCard
-                      v-if="message.questionnaire"
-                      :questionnaire="message.questionnaire"
-                      :error="message.questionnaireError"
-                      @submit="
-                        (answers) =>
-                          chatStore.submitAnswers(
-                            message.questionnaire?.questionnaire_id || '',
-                            answers,
-                          )
-                      "
                     />
                   </div>
 
@@ -569,7 +570,8 @@ watch(
 
             <!-- 交互式问卷 -->
             <QuestionnaireCard
-              v-if="message.questionnaire && leadClarifyBlocks.length === 0"
+              v-if="message.questionnaire"
+              :key="message.questionnaire.questionnaire_id"
               :questionnaire="message.questionnaire"
               :error="message.questionnaireError"
               @submit="
@@ -581,7 +583,7 @@ watch(
 
             <!-- 免责声明（仅对话最后一条消息在元信息上方展示） -->
             <div
-              v-if="showDisclaimer"
+              v-if="showDisclaimer && !message.isGeneral"
               class="mt-4 flex items-start gap-2 pl-3 py-2.5 border-l-2 border-slate-300 bg-slate-50 rounded-r-lg text-xs text-slate-600"
             >
               <svg
@@ -604,7 +606,10 @@ watch(
               v-if="message.assistantMessageId && !message.isStreaming"
               class="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-400"
             >
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span v-if="feedbackError" class="w-full text-red-700" role="alert">{{
+                  feedbackError
+                }}</span>
                 <span class="mr-1">这个回答有帮助吗？</span>
                 <button
                   class="rounded-full px-3 py-1.5 border transition-colors"
@@ -664,7 +669,7 @@ watch(
             <!-- 元信息 -->
             <div
               v-if="message.metadata && showInternalDetails"
-              class="mt-2 flex items-center gap-3 text-xs text-slate-400"
+              class="mt-2 flex flex-wrap items-center gap-3 text-xs text-slate-400"
             >
               <span v-if="message.metadata.timeToFirstToken != null">
                 首字响应 {{ message.metadata.timeToFirstToken.toFixed(1) }}s

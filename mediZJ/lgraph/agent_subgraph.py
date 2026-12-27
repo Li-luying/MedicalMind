@@ -12,18 +12,22 @@ AgentSubGraph — 替代 AgentLoop.run() 的 LangGraph 子图
 """
 import json
 import asyncio
+import time
 from typing import Dict, Any, List, Optional, Callable
 from loguru import logger
 
 from langgraph.graph import StateGraph, START, END
+from langgraph.graph.state import CompiledStateGraph
 
 from langchain_core.messages import convert_to_openai_messages
 
 from mediZJ.lgraph.agent_state import AgentState
 from mediZJ.lgraph.tool_registry import ToolRegistry
-from mediZJ.lgraph.tool_executor import make_tool_execution_node
-from mediZJ.core.llm_client import LLMResponse
+from mediZJ.lgraph.tool_executor import make_tool_execution_node, _extract_tool_calls
+from mediZJ.core.llm_client import LLMResponse, ToolCall
+from mediZJ.swarm.intent_classifier import education_topic
 from mediZJ.core.prompt_loader import PromptLoader
+from mediZJ.core.stream_token_router import FINAL_MARKER, StreamTokenRouter, strip_final_marker
 
 
 _CHINESE_REASONING_REMINDER = (
@@ -32,15 +36,6 @@ _CHINESE_REASONING_REMINDER = (
     "即使上一条 Skill 指令或工具结果使用英文，也不得改用英文思考。"
     "仅工具名、Skill 名、药品名和必要的专有名词可保留原文。"
 )
-
-# 约束验证和自动修复
-try:
-    from mediZJ.constraints import ConstraintValidator
-    from mediZJ.validation import AutoFixer
-    CONSTRAINTS_ENABLED = True
-except ImportError:
-    CONSTRAINTS_ENABLED = False
-
 
 def build_agent_subgraph(
     worker,                         # Worker 实例（持有 LLMClient、流式回调等）
@@ -51,7 +46,8 @@ def build_agent_subgraph(
     on_tool_step: Optional[Callable] = None,
     on_thinking_done: Optional[Callable] = None,
     on_content_token: Optional[Callable] = None,
-) -> StateGraph:
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> CompiledStateGraph:
     """
     为给定 Worker 构建 LangGraph 子图
 
@@ -64,23 +60,15 @@ def build_agent_subgraph(
         on_tool_step: 工具步骤回调
         on_thinking_done: 推理轮次结束回调
         on_content_token: 内容 token 回调
+        on_progress: 对外可见的真实执行节点
 
     Returns:
         编译后的 CompiledStateGraph
     """
-    if CONSTRAINTS_ENABLED:
-        from mediZJ.constraints.validator import get_shared_validator
-        from mediZJ.validation.auto_fixer import get_shared_auto_fixer
-        validator = get_shared_validator()
-        auto_fixer = get_shared_auto_fixer()
-    else:
-        validator = None
-        auto_fixer = None
-
     # 工具执行节点
     _tool_execution_node = make_tool_execution_node(
         tool_registry=tool_registry,
-        validator=validator,
+        max_tool_calls=max_tool_calls,
         on_tool_step=on_tool_step,
     )
 
@@ -180,6 +168,7 @@ def build_agent_subgraph(
             "messages": messages,
             "iteration": 0,
             "tool_call_count": 0,
+            "max_tool_calls": max_tool_calls,
             "force_answer": False,
             "active_skill": default_skill,
             "completed": False,
@@ -216,11 +205,38 @@ def build_agent_subgraph(
         # 流式或非流式 LLM 调用
         use_streaming = bool(on_thinking or on_content_token)
 
+        # 独立科普请求的唯一检索参数就是完整问题。在正常工具执行节点中
+        # 完成权限、计数、异常和引用处理，不再为选择同一工具等一次模型。
+        direct_lookup = (
+            iteration == 1 and max_tool_calls == 1
+            and state.get("agent_id") == "consultation_agent"
+            and state.get("subtask_id") == "rule"
+            and state.get("subtask_type") == "education"
+            and not state.get("recent_history") and not state.get("collected_info")
+            and education_topic(state.get("question", ""))
+            and tool_registry.is_visible("search_knowledge", active_skill, state.get("agent_id"))
+        )
+        started_at = time.monotonic()
+        router = None
         try:
-            if use_streaming:
-                from mediZJ.core.stream_token_router import StreamTokenRouter
-
+            if direct_lookup:
+                if on_progress:
+                    on_progress("search")
+                if on_thinking:
+                    on_thinking(content="正在检索相关医学知识。", iteration=iteration)
+                llm_response = LLMResponse(
+                    content=None, finish_reason="tool_calls",
+                    tool_calls=[ToolCall("call_knowledge", "search_knowledge", {"query": state["question"]})],
+                )
+            elif use_streaming:
+                gated = bool(visible_tools and on_content_token)
+                if gated:
+                    messages.append({
+                        "role": "system",
+                        "content": PromptLoader.render("lgraph/stream_answer.j2", marker=FINAL_MARKER),
+                    })
                 router = StreamTokenRouter(
+                    require_final_marker=gated,
                     on_think=lambda token: (
                         on_thinking and on_thinking(content=token, iteration=iteration)
                     ),
@@ -229,20 +245,24 @@ def build_agent_subgraph(
                     ),
                 )
 
-                llm_response: LLMResponse = await worker.llm_client.chat_with_tools_stream(
+                llm_response = await worker.llm_client.chat_with_tools_stream(
                     messages=messages,
                     tools=visible_tools if visible_tools else None,
                     tool_choice="auto",
                     temperature=worker.config.get('temperature', 0.7),
-                    on_content_token=router.on_content_token,
+                    # 工具尚未决定时不把中间草稿当作正文。无工具时直接透传。
+                    on_content_token=router.on_content_token if visible_tools else on_content_token,
                     on_reasoning_token=router.on_reasoning_token,
                     on_tools_detected=router.on_tools_detected,
                 )
 
-                if not router.tools_detected:
-                    router.flush_content_buffer()
+                if gated and not llm_response.has_tool_calls() and not router.tools_detected:
+                    llm_response.content = strip_final_marker(llm_response.content or "")
+                    if not router.content_started and llm_response.content and on_content_token:
+                        # 旧模型不识别标记。等确认没有工具，才可使用最终正文。
+                        on_content_token(llm_response.content)
             else:
-                llm_response: LLMResponse = await worker.llm_client.chat_with_tools_retry(
+                llm_response = await worker.llm_client.chat_with_tools_retry(
                     messages=messages,
                     tools=visible_tools if visible_tools else None,
                     tool_choice="auto",
@@ -251,7 +271,9 @@ def build_agent_subgraph(
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.error(f"LLM 调用异常 (iteration={iteration}): {e}")
+            if router and router.content_started:
+                raise
+            logger.error("LLM 调用异常 (iteration={}): {}", iteration, type(e).__name__)
             return {
                 "iteration": iteration,
                 "completed": True,
@@ -265,10 +287,6 @@ def build_agent_subgraph(
             usage["prompt_tokens"] += llm_response.usage.get("prompt_tokens", 0)
             usage["completion_tokens"] += llm_response.usage.get("completion_tokens", 0)
             usage["total_tokens"] += llm_response.usage.get("total_tokens", 0)
-
-        # Thinking 内容推送
-        if on_thinking and llm_response.reasoning_content:
-            on_thinking(content=llm_response.reasoning_content, iteration=iteration)
 
         # 构建 assistant 消息
         assistant_msg: Dict[str, Any] = {
@@ -303,8 +321,8 @@ def build_agent_subgraph(
             )
 
         # Thinking done 回调
-        if on_thinking_done and llm_response.has_tool_calls():
-            on_thinking_done(iteration=iteration, elapsed_seconds=0)
+        if on_thinking_done:
+            on_thinking_done(iteration=iteration, elapsed_seconds=round(time.monotonic() - started_at, 2))
 
         msg_count = state.get("message_count", 0) + 1
 
@@ -349,33 +367,71 @@ def build_agent_subgraph(
         result = await worker.post_process_result(result, content)
 
         return {
-            "final_answer": content,
+            "final_answer": result.get("answer") or content,
+            "suggestions": result.get("suggestions", []),
+            "iterations": iteration,
             "completed": True,
             "message_count": msg_count,
         }
 
     async def _force_answer_node(state: AgentState) -> dict:
         """强制收尾节点（替代 AgentLoop 中 max_iterations 耗尽时的处理）"""
-        messages = state.get("messages", [])
+        messages = list(state.get("messages", []))
+        usage = dict(state.get("usage", {}))
 
         # 添加强制总结提示
         force_prompt = PromptLoader.render("lgraph/force_answer.j2")
         messages.append({"role": "user", "content": force_prompt})
 
-        try:
-            # 调用 LLM（禁用 tools）
-            # 将 LangChain 消息对象转换为 OpenAI API 格式
-            openai_messages = convert_to_openai_messages(messages)
-            response = await worker.llm_client.chat_with_tools_retry(
-                messages=openai_messages,
-                tools=None,
-                temperature=0.7,
-            )
+        # 最后一轮已经禁用了工具，正文不再需要等待工具选择结果。
+        # 只有单 Agent 路径安装了正文回调，Swarm 子任务仍只进入汇总。
+        answer_iteration = state.get("iteration", 0) + 1
+        started_at = time.monotonic()
+        emitted = False
 
+        def emit_body(token: str) -> None:
+            nonlocal emitted
+            if on_content_token and token:
+                emitted = True
+                on_content_token(token)
+
+        try:
+            openai_messages = convert_to_openai_messages(messages)
+            if on_content_token or on_thinking:
+                if on_progress:
+                    on_progress("compose")
+                response = await worker.llm_client.chat_with_tools_stream(
+                    messages=openai_messages,
+                    tools=None,
+                    temperature=0.7,
+                    on_content_token=emit_body if on_content_token else None,
+                    on_reasoning_token=(
+                        (lambda token: on_thinking(content=token, iteration=answer_iteration))
+                        if on_thinking else None
+                    ),
+                )
+            else:
+                response = await worker.llm_client.chat_with_tools_retry(
+                    messages=openai_messages,
+                    tools=None,
+                    temperature=0.7,
+                )
+
+            for name, value in (response.usage or {}).items():
+                usage[name] = usage.get(name, 0) + value
             final_answer = response.content or "抱歉，未能完成任务。"
         except Exception as e:
-            logger.error(f"强制收尾 LLM 调用失败: {e}")
+            logger.error("强制收尾 LLM 调用失败 ({})", type(e).__name__)
+            if emitted:
+                # 已下发部分回答时不能重放或将半截回答当成功保存。
+                raise
             final_answer = "抱歉，系统在处理您的问题时遇到了问题。建议您简化问题或稍后重试。"
+        finally:
+            if on_thinking_done:
+                on_thinking_done(
+                    iteration=answer_iteration,
+                    elapsed_seconds=round(time.monotonic() - started_at, 2),
+                )
 
         # 记录到短期记忆
         if (worker.short_term_memory
@@ -388,7 +444,6 @@ def build_agent_subgraph(
             )
 
         msg_count = state.get("message_count", 0) + 1
-        usage = state.get("usage", {})
         references = state.get("references", [])
         iteration = state.get("iteration", 0)
 
@@ -406,9 +461,12 @@ def build_agent_subgraph(
         result = await worker.post_process_result(result, final_answer)
 
         return {
-            "final_answer": final_answer,
+            "final_answer": result.get("answer") or final_answer,
+            "usage": usage,
+            "iterations": iteration,
+            "suggestions": result.get("suggestions", []),
             "completed": True,
-            "messages": messages,
+            "messages": [messages[-1], {"role": "assistant", "content": final_answer}],
             "message_count": msg_count,
         }
 
@@ -428,37 +486,8 @@ def build_agent_subgraph(
         if not messages:
             return "done"
 
-        last_message = messages[-1]
-
-        # 兼容 LangChain AIMessage 对象（add_messages reducer 转换后）和 dict
-        if hasattr(last_message, 'type') and not isinstance(last_message, dict):
-            # LangChain AIMessage
-            if last_message.type != "ai":
-                return "done"
-            tool_calls = getattr(last_message, 'tool_calls', []) or []
-            # AIMessage.tool_calls 格式: [{"name": "...", "args": {}, "id": "...", "type": "tool_call"}]
-            _get_tc_name = lambda tc: tc.get("name", "") if isinstance(tc, dict) else getattr(tc, 'name', '')
-        else:
-            # dict 格式
-            if last_message.get("role") != "assistant":
-                return "done"
-            tool_calls = last_message.get("tool_calls", [])
-            _get_tc_name = lambda tc: tc.get("function", {}).get("name", "")
-
-        if not tool_calls:
-            # 无 tool_calls → 最终回答
-            return "done"
-
-        # 检查是否达到最大工具调用次数（activate_skill 不计入）
-        non_activate = [tc for tc in tool_calls
-                        if _get_tc_name(tc) != "activate_skill"]
-        tool_call_count = state.get("tool_call_count", 0)
-        if non_activate and tool_call_count >= max_tool_calls:
-            logger.warning(f"达到最大工具调用次数 {max_tool_calls}，强制收尾")
-            return "force_answer"
-
-        # 工具调用统一走 tool_execution 节点
-        return "tool_execution"
+        # 所有 tool_call_id 都必须配对。额度用完时由执行节点返回未执行说明。
+        return "tool_execution" if _extract_tool_calls(messages[-1]) else "done"
 
     def _route_after_tool(state: AgentState) -> str:
         """工具执行后的路由决策"""

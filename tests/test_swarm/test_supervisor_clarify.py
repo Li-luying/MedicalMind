@@ -547,3 +547,38 @@ class TestQuestionToolVisibility:
         names = {t["function"]["name"] for t in tools}
         assert "question_for_user" not in names
         assert "activate_skill" in names
+
+
+@pytest.mark.parametrize(("question", "reply", "clarify", "decompose"), [
+    ("怎样改善睡眠质量", "无需额外信息", False, False),
+    ("什么是高血压？", "无需额外信息", False, False),
+    ("运动后应该怎样补水？", "无需额外信息", False, False),
+    ("成年人一天应该睡几个小时？", "无需额外信息", False, False),
+    ("血压的正常范围是多少？", "无需额外信息", False, False),
+    ("日常有哪些保护牙齿的小习惯", "单项科普", True, False),
+    ("日常有哪些保护牙齿的小习惯", "无需额外信息", True, True),
+    ("我头痛还恶心", "单项科普", True, True),
+    ("有没有最新指南", "单项科普", True, True),
+    ("儿童用药剂量怎么确定", "单项科普", True, True),
+    ("胸闷应该怎么办", "单项科普", True, True),
+])
+async def test_standalone_education_avoids_only_unneeded_calls(question, reply, clarify, decompose):
+    from mediZJ.lgraph.supervisor_graph import build_supervisor_graph
+
+    coordinator = _make_coordinator(MagicMock(), LLMResponse(reply, [], "stop"))
+    registry = MagicMock()
+    registry.get_visible_tools.return_value = []
+    registry.is_visible.return_value = False
+    events = []
+    graph = build_supervisor_graph(
+        coordinator, tool_registry=registry, hitl_enabled=True, event_callback=events.append,
+    )
+    result = await graph.ainvoke(
+        {"question": question, "session_id": "route"},
+        {"configurable": {"thread_id": "route"}},
+    )
+    assert result.get("final_answer")
+    assert coordinator.lead_agent.llm_client.chat_with_tools_stream.await_count == int(clarify)
+    assert coordinator.lead_agent.assess_and_decompose.await_count == int(decompose)
+    assert coordinator.long_term_memory.search_similar_sessions.await_count == int(clarify)
+    assert result["skip_long_term_retrieval"] is (not clarify)

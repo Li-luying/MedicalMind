@@ -30,6 +30,11 @@ const navItems = [
     icon: 'M4 4v6h6M20 20v-6h-6M5 19a9 9 0 0014-7M19 5A9 9 0 005 12',
   },
   {
+    path: '/o/qq-bot',
+    label: 'QQ 群机器人',
+    icon: 'M12 3v3m-6 0h12a2 2 0 012 2v10a2 2 0 01-2 2H6a2 2 0 01-2-2V8a2 2 0 012-2zm3 6v1m6-1v1m-6 3h6M2 10v5m20-5v5',
+  },
+  {
     path: '/o/chat',
     label: '调试对话',
     icon: 'M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z',
@@ -37,7 +42,7 @@ const navItems = [
 ]
 
 async function handleLogout() {
-  await auth.logout()
+  if (!(await auth.logout())) return
   chatStore.clearChat()
   await router.replace('/login')
 }
@@ -45,7 +50,7 @@ async function handleLogout() {
 
 <template>
   <aside
-    class="w-60 h-screen flex flex-col shrink-0 overflow-hidden bg-gradient-to-b from-slate-950 to-slate-900 text-slate-200 border-r border-indigo-300/10"
+    class="w-60 h-full min-h-[30rem] lg:min-h-0 flex flex-col shrink-0 overflow-hidden bg-gradient-to-b from-slate-950 to-slate-900 text-slate-200 border-r border-indigo-300/10"
   >
     <div class="px-4 py-4 border-b border-indigo-300/10">
       <div class="flex items-center gap-2.5">
@@ -109,10 +114,12 @@ async function handleLogout() {
         </div>
         <button
           class="mt-3 w-full rounded-lg bg-white/10 py-1.5 text-xs text-slate-200 hover:bg-white/15 transition"
+          :disabled="auth.loading"
           @click="handleLogout"
         >
           退出登录
         </button>
+        <p v-if="auth.error" role="alert" class="mt-2 text-xs text-rose-200">{{ auth.error }}</p>
       </div>
     </div>
 

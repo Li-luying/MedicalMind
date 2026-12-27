@@ -180,6 +180,8 @@ select {
   font-weight: 600;
 }
 .markdown-body table {
+  display: block;
+  overflow-x: auto;
   width: 100%;
   border-collapse: collapse;
   margin: 0.5rem 0;

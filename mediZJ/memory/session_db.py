@@ -15,9 +15,13 @@ import os
 import sqlite3
 import threading
 import uuid
-from datetime import datetime
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
+
+from mediZJ.sqlite_connections import SQLiteConnections
 
 from loguru import logger
 
@@ -43,47 +47,57 @@ class SessionDB:
         return cls._instance
 
     def __init__(self, db_path: str = _DEFAULT_DB_PATH):
-        if hasattr(self, "_initialized"):
-            return
+        with self._init_lock:
+            if hasattr(self, "_initialized"):
+                return
 
-        self.db_path = db_path
-        self._local = threading.local()
+            self.db_path = db_path
+            self._connections = SQLiteConnections(self.db_path)
 
-        # 确保目录存在
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            # 确保目录存在
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
-        # 初始化数据库表
-        self._execute(self._create_tables)
-        self._execute(self._migrate_tables)
+            # 初始化数据库表
+            self._execute(self._create_tables)
+            self._execute(self._migrate_tables)
 
-        self._initialized = True
-        logger.info(f"SessionDB initialized: {db_path}")
+            self._initialized = True
+            logger.info(f"SessionDB initialized: {db_path}")
 
     @classmethod
     def reset(cls):
         """重置单例（仅测试使用，生产代码禁止调用）"""
-        cls._instance = None
+        with cls._init_lock:
+            if cls._instance is not None and hasattr(cls._instance, "_connections"):
+                cls._instance.close()
+            cls._instance = None
+
+    def close(self) -> None:
+        self._connections.close()
 
     def _get_conn(self) -> sqlite3.Connection:
-        """获取当前线程的数据库连接"""
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            self._local.conn = conn
-        return self._local.conn
+        return self._connections.current()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """只包围同步数据库操作，避免跨 await 复用同线程连接。"""
+        conn = self._get_conn()
+        conn.execute("SAVEPOINT mm_write")
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK TO mm_write")
+            raise
+        finally:
+            conn.execute("RELEASE mm_write")
 
     def _execute(self, func, *args, **kwargs):
-        """在线程安全的连接上执行操作"""
+        """嵌套操作由调用方统一提交或回滚。"""
         conn = self._get_conn()
-        try:
-            result = func(conn, *args, **kwargs)
-            conn.commit()
-            return result
-        except Exception:
-            conn.rollback()
-            raise
+        if conn.in_transaction:
+            return func(conn, *args, **kwargs)
+        with conn:
+            return func(conn, *args, **kwargs)
 
     @staticmethod
     def _create_tables(conn: sqlite3.Connection):
@@ -354,14 +368,16 @@ class SessionDB:
                     "SELECT * FROM users WHERE username_normalized = ?",
                     (normalized,),
                 ).fetchone()
-            effective_role = "admin" if role == "admin" else row["role"]
+            if not row["is_active"]:
+                return dict(row)
+            # 登录时使用服务端本次确认的角色，避免历史管理员永久保留权限。
             conn.execute(
                 """
                 UPDATE users
                 SET last_login_at = ?, role = ?
                 WHERE user_id = ?
                 """,
-                (now, effective_role, row["user_id"]),
+                (now, role, row["user_id"]),
             )
             row = conn.execute(
                 "SELECT * FROM users WHERE user_id = ?",
@@ -510,10 +526,10 @@ class SessionDB:
             rows = conn.execute(
                 """
                 SELECT * FROM uploads
-                WHERE expires_at IS NOT NULL AND expires_at <= ?
+                WHERE expires_at IS NOT NULL AND julianday(expires_at) <= julianday(?)
                 ORDER BY expires_at
                 """,
-                (now or datetime.now().isoformat(),),
+                (now or datetime.now(timezone.utc).isoformat(),),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -641,12 +657,19 @@ class SessionDB:
                 """
                 SELECT * FROM health_tasks
                 WHERE expires_at IS NOT NULL
-                  AND expires_at <= ?
+                  AND CASE
+                    WHEN substr(expires_at, -6, 1) IN ('+', '-') OR substr(expires_at, -1) = 'Z'
+                    THEN julianday(expires_at)
+                    ELSE julianday(expires_at, 'utc')
+                  END <= julianday(?)
                   AND status IN ('created', 'collecting', 'processing',
                                  'waiting_confirmation')
                 ORDER BY expires_at
                 """,
-                (now or datetime.now().isoformat(),),
+                (
+                    datetime.fromisoformat(now).astimezone(timezone.utc).isoformat()
+                    if now else datetime.now(timezone.utc).isoformat(),
+                ),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -1250,6 +1273,16 @@ class SessionDB:
         )
         return saved
 
+    def get_session_owner(self, session_id: str) -> Optional[str]:
+        """只取会话归属，不重复加载所有轮次和事件。"""
+        def _read(conn: sqlite3.Connection) -> Optional[str]:
+            row = conn.execute(
+                "SELECT user_id FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            return row["user_id"] if row else None
+
+        return self._execute(_read)
+
     def get_session(
         self,
         session_id: str,
@@ -1408,6 +1441,65 @@ class SessionDB:
             return [dict(r) for r in rows]
 
         return self._execute(_do_list)
+
+    def session_metrics(self, user_id: Optional[str] = None) -> Dict[str, Any]:
+        """全量统计。响应耗时按有效回复计算，Agent 参与数按会话去重。"""
+        conn = self._get_conn()
+        params = (user_id, user_id)
+        totals = conn.execute(
+            """
+            SELECT COUNT(*) AS total_sessions,
+                   COUNT(CASE WHEN mode='swarm' THEN 1 END) AS swarm_sessions,
+                   COALESCE(SUM(message_count), 0) AS total_messages,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                   AVG(CASE WHEN mode='swarm' AND parallel_efficiency>0
+                       THEN parallel_efficiency END) AS avg_parallel_efficiency,
+                   AVG(CASE WHEN mode='swarm' AND parallel_efficiency>0
+                       THEN information_coverage END) AS avg_information_coverage,
+                   AVG(CASE WHEN mode='swarm' AND parallel_efficiency>0
+                       THEN redundancy END) AS avg_redundancy
+            FROM sessions WHERE (? IS NULL OR user_id=?)
+            """, params,
+        ).fetchone()
+        result = dict(totals)
+        result["single_sessions"] = totals["total_sessions"] - totals["swarm_sessions"]
+        for name in ("avg_parallel_efficiency", "avg_information_coverage", "avg_redundancy"):
+            result[name] = round(totals[name] or 0.0, 4)
+
+        replies = conn.execute(
+            """
+            SELECT m.session_id, m.agents_involved, m.total_time
+            FROM messages AS m JOIN sessions AS s ON s.session_id=m.session_id
+            WHERE m.role='assistant' AND (? IS NULL OR s.user_id=?)
+            ORDER BY m.session_id
+            """, params,
+        )
+        usage: Counter[str] = Counter()
+        seen: set[str] = set()
+        previous = None
+        elapsed, count = 0.0, 0
+        for reply in replies:
+            if previous != reply["session_id"]:
+                previous = reply["session_id"]
+                seen.clear()
+            seconds = reply["total_time"]
+            if isinstance(seconds, (int, float)) and seconds > 0:
+                elapsed += seconds
+                count += 1
+            if not reply["agents_involved"]:
+                continue
+            try:
+                agents = json.loads(reply["agents_involved"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(agents, list):
+                for agent in agents:
+                    if isinstance(agent, str) and agent and agent not in seen:
+                        usage[agent] += 1
+                        seen.add(agent)
+        result["agents_usage"] = dict(usage)
+        result["avg_response_time"] = round(elapsed / count, 2) if count else 0.0
+        return result
 
     def count_sessions(self, user_id: Optional[str] = None) -> int:
         """获取会话总数"""

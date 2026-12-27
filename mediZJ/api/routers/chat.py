@@ -7,8 +7,8 @@ from mediZJ.api.models.chat import ChatRequest, ChatResponse, MessageHistory, Me
 from mediZJ.api.services.chat_service import (
     chat_non_stream,
     chat_stream,
-    claim_session,
-    get_manager,
+    check_session_owner,
+    resolve_pending_answer,
     session_owner,
 )
 from mediZJ.api.auth import get_current_user
@@ -36,22 +36,52 @@ def _validate_owned_images(images: list[str] | None, user: dict) -> None:
             raise HTTPException(status_code=404, detail="Image not found")
 
 
-@router.post("", response_model=ChatResponse)
+def _owned_request(body: ChatRequest, user: dict) -> ChatRequest:
+    """只接受页面实际传递的任务引用。用户身份、病历内容和运行参数由服务端决定。"""
+    supplied = body.context or {}
+    context: dict = {}
+    for key in ("triage_task_id", "knowledge_search_id"):
+        if key in supplied:
+            value = supplied[key]
+            if not isinstance(value, str) or not 1 <= len(value) <= 128:
+                raise HTTPException(422, "关联记录无效")
+            context[key] = value
+    if "knowledge_search_id" in context:
+        items = supplied.get("citations")
+        if not isinstance(items, list) or not 1 <= len(items) <= 5:
+            raise HTTPException(422, "请选择有效来源")
+        context["citations"] = []
+        for item in items:
+            doc_id = item.get("doc_id") if isinstance(item, dict) else None
+            if not isinstance(doc_id, str) or not 1 <= len(doc_id) <= 512:
+                raise HTTPException(422, "请选择有效来源")
+            context["citations"].append({"doc_id": doc_id})
+    if "triage_task_id" in context and "knowledge_search_id" in context:
+        raise HTTPException(422, "只能关联一项任务")
+    _validate_owned_images(body.images, user)
+    if body.session_id:
+        try:
+            check_session_owner(body.session_id, user["user_id"])
+        except PermissionError as exc:
+            raise HTTPException(status_code=404, detail="Session not found") from exc
+    return body.model_copy(update={"user_id": user["user_id"], "context": context or None})
+
+
+@router.post("", response_model=ChatResponse, response_model_exclude_unset=True)
 async def chat(
     request: ChatRequest,
     user: dict = Depends(get_current_user),
 ):
     """非流式问答"""
-    authenticated_request = request.model_copy(
-        update={"user_id": user["user_id"]}
+    authenticated_request = _owned_request(request, user)
+    result = await chat_non_stream(authenticated_request)
+    if user["role"] == "admin":
+        return result
+    return ChatResponse(
+        answer=result.answer, suggestions=result.suggestions, session_id=result.session_id,
+        assistant_message_id=result.assistant_message_id, total_time=result.total_time,
+        timeout_occurred=result.timeout_occurred, citations=result.citations,
     )
-    _validate_owned_images(authenticated_request.images, user)
-    if authenticated_request.session_id:
-        try:
-            claim_session(authenticated_request.session_id, user["user_id"])
-        except PermissionError as exc:
-            raise HTTPException(status_code=404, detail="Session not found") from exc
-    return await chat_non_stream(authenticated_request)
 
 
 @router.post("/stream")
@@ -61,23 +91,16 @@ async def chat_stream_endpoint(
     user: dict = Depends(get_current_user),
 ):
     """流式问答（换行分隔 JSON）"""
-    authenticated_request = chat_req.model_copy(
-        update={"user_id": user["user_id"]}
-    )
-    _validate_owned_images(authenticated_request.images, user)
-    if authenticated_request.session_id:
-        try:
-            claim_session(authenticated_request.session_id, user["user_id"])
-        except PermissionError as exc:
-            raise HTTPException(status_code=404, detail="Session not found") from exc
+    authenticated_request = _owned_request(chat_req, user)
     return StreamingResponse(
         chat_stream(
             authenticated_request,
             http_request,
+            include_internal=user["role"] == "admin",
         ),
         media_type="application/x-ndjson",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         }
@@ -100,12 +123,11 @@ async def submit_answer(
 
     from mediZJ.api.services.session_runtime import put_answer
 
-    if put_answer(request.session_id, request.answers):
+    if put_answer(request.session_id, request.answers, request.questionnaire_id):
         return AnswerResponse(success=True, message="答案已提交")
 
     # 无活动信号队列（非流式/已清理）：回退到 QuestionnaireManager 兼容逻辑
-    manager = get_manager(request.session_id)
-    resolved = manager.resolve(request.questionnaire_id, request.answers)
+    resolved = resolve_pending_answer(request.session_id, request.questionnaire_id, request.answers)
     if resolved:
         return AnswerResponse(success=True, message="答案已提交")
     else:
@@ -118,7 +140,6 @@ async def get_chat_history(
     user: dict = Depends(get_current_user),
 ):
     """获取会话历史"""
-    from mediZJ.memory.short_term import ShortTermMemory
     from mediZJ.memory.session_db import SessionDB
 
     db = SessionDB()
@@ -130,24 +151,18 @@ async def get_chat_history(
     if session_data is None:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    memory = ShortTermMemory()
-    raw_messages = await memory.get_recent_messages(session_id=session_id, limit=50)
-
-    # 内存无数据时从 SQLite 加载（同步驱动，下线程执行）
-    if not raw_messages:
-        raw_messages = [
-            {"role": m["role"], "content": m["content"], "timestamp": m.get("timestamp"),
-             "images": m.get("images")}
-            for m in session_data.get("messages", [])
-            if m.get("role") in ("user", "assistant")
-        ]
+    # 压缩后的短期上下文只给模型使用。界面始终读取持久化的原始消息和附件。
+    raw_messages = [
+        message for message in session_data.get("messages", [])
+        if message.get("role") in ("user", "assistant")
+    ][-50:]
 
     messages = [
         MessageItem(
             role=msg.get("role", "unknown"),
             content=msg.get("content", ""),
             images=(
-                msg.get("images")
+                msg["images"]
                 if isinstance(msg.get("images"), list)
                 else None
             ),

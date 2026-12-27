@@ -4,6 +4,8 @@ import sqlite3
 import threading
 from typing import Any, Dict, List, Optional
 
+from mediZJ.sqlite_connections import SQLiteConnections
+
 
 def _loads_agents(value: Any) -> List[str]:
     """安全解析 agents_involved 列，容忍历史脏数据/非法 JSON"""
@@ -32,26 +34,28 @@ class TraceAnalyzer:
         return cls._instance
 
     def __init__(self, db_path: Optional[str] = None):
-        if hasattr(self, "_initialized"):
-            return
-        if db_path is None:
-            from .storage import TraceSqliteStorage
-            db_path = TraceSqliteStorage().db_path
-        self.db_path = db_path
-        self._local = threading.local()
-        self._initialized = True
+        with self._lock:
+            if hasattr(self, "_initialized"):
+                return
+            if db_path is None:
+                from .storage import TraceSqliteStorage
+                db_path = TraceSqliteStorage().db_path
+            self.db_path = db_path
+            self._connections = SQLiteConnections(self.db_path)
+            self._initialized = True
 
     @classmethod
     def reset(cls):
-        cls._instance = None
+        with cls._lock:
+            if cls._instance is not None and hasattr(cls._instance, "_connections"):
+                cls._instance.close()
+            cls._instance = None
+
+    def close(self) -> None:
+        self._connections.close()
 
     def _get_conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn = conn
-        return self._local.conn
+        return self._connections.current()
 
     def get_agent_stats(self, days: int = 7) -> Dict[str, Any]:
         """per-agent 统计：avg/p50/p90 延迟、成功率、avg tokens"""

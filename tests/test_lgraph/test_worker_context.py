@@ -178,3 +178,104 @@ class TestDefaultSkillPreactivation:
         }
         assert tool_names == {"activate_skill"}
         assert all("技能说明" not in c for c in _system_contents(worker))
+
+
+@pytest.mark.parametrize("use_rule", [True, False])
+async def test_knowledge_lookup_streams_before_model_finishes(use_rule):
+    from mediZJ.core.llm_client import ToolCall
+
+    worker = _FakeWorker("search_knowledge")
+    body, reasoning, finishes, stages, tools = [], [], [], [], []
+    calls = []
+
+    async def stream(messages, tools, **hooks):
+        calls.append(messages)
+        if tools:
+            hooks["on_reasoning_token"]("选择检索")
+            hooks["on_content_token"]("不应显示的草稿")
+            hooks["on_tools_detected"]()
+            return LLMResponse(
+                content="草稿",
+                tool_calls=[ToolCall("call1", "search_knowledge", {"query": "测试"})],
+                reasoning_content="选择检索",
+                finish_reason="tool_calls",
+            )
+        assert messages[-2]["role"] == "tool"
+        assert messages[-2]["tool_call_id"] == messages[-3]["tool_calls"][0]["id"]
+        hooks["on_reasoning_token"]("整理分析")
+        hooks["on_content_token"]("首段")
+        assert body == ["首段"]
+        hooks["on_content_token"]("末段")
+        return LLMResponse("首段末段", [], "stop", "整理分析", {"total_tokens": 9})
+
+    worker.llm_client.chat_with_tools_stream = stream
+    graph = build_agent_subgraph(
+        worker, _make_registry(), max_tool_calls=1, on_content_token=body.append,
+        on_thinking=lambda **kw: reasoning.append(kw["content"]),
+        on_thinking_done=lambda **kw: finishes.append(kw["iteration"]),
+        on_tool_step=lambda **kw: tools.append(kw), on_progress=stages.append,
+    )
+    result = await graph.ainvoke({
+        "question": "怎样改善睡眠质量", "agent_id": worker.agent_id,
+        "subtask_id": "rule" if use_rule else "normal", "subtask_type": "education",
+    })
+    assert result["final_answer"] == "".join(body) == "首段末段"
+    assert len(calls) == (1 if use_rule else 2)
+    assert len(tools) == 1 and tools[0]["hit_count"] == 0
+    assert stages == (["search", "compose"] if use_rule else ["compose"])
+    assert finishes == [1, 2]
+    assert reasoning.count("选择检索") == (0 if use_rule else 1)
+    assert reasoning.count("整理分析") == 1
+    assert result["usage"]["total_tokens"] == 9
+    assert not worker.llm_client.calls
+
+
+@pytest.mark.parametrize("marked", [True, False])
+async def test_direct_final_marker_is_split_or_omitted(marked):
+    from mediZJ.core.stream_token_router import FINAL_MARKER
+
+    worker = _FakeWorker("search_knowledge")
+    body = []
+
+    async def stream(**hooks):
+        hooks["on_reasoning_token"]("内部")
+        text = (FINAL_MARKER if marked else "") + "回答"
+        for char in text:
+            hooks["on_content_token"](char)
+        assert body == (["回", "答"] if marked else [])
+        return LLMResponse(text, [], "stop", "内部")
+
+    worker.llm_client.chat_with_tools_stream = stream
+    graph = build_agent_subgraph(worker, _make_registry(), on_content_token=body.append)
+    result = await graph.ainvoke({"question": "咨询", "agent_id": worker.agent_id})
+    assert "".join(body) == result["final_answer"] == "回答"
+
+
+@pytest.mark.parametrize("partial", [True, False])
+async def test_final_stream_failure_does_not_replay_partial_text(partial):
+    worker = _FakeWorker("search_knowledge")
+    body = []
+
+    async def broken(**hooks):
+        assert hooks["tools"] is None
+        if partial:
+            hooks["on_content_token"]("首段")
+        raise ConnectionError("internal")
+
+    worker.llm_client.chat_with_tools_stream = broken
+    graph = build_agent_subgraph(
+        worker, _make_registry(), max_tool_calls=1, on_content_token=body.append,
+    )
+    request = {
+        "question": "怎样改善睡眠质量", "agent_id": worker.agent_id,
+        "subtask_type": "education", "subtask_id": "rule",
+    }
+    if partial:
+        with pytest.raises(ConnectionError):
+            await graph.ainvoke(request)
+        assert body == ["首段"]
+    else:
+        result = await graph.ainvoke(request)
+        assert "请" in result["final_answer"] or "重试" in result["final_answer"]
+        assert "internal" not in result["final_answer"]
+        assert body == []

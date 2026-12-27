@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import uuid
@@ -14,6 +15,7 @@ from fastapi import UploadFile
 from mediZJ.api.models.report import (
     AbnormalFlag,
     ConfirmMeasurementsRequest,
+    ReportAnalysisDraft,
     ReportDocumentType,
     ReportInterpretation,
     ReportMeasurement,
@@ -82,32 +84,33 @@ class ReportService:
         )
         try:
             report_id = str(uuid.uuid4())
-            task = self.tasks.create(
-                user_id,
-                HealthTaskCreate(
-                    task_type=TaskType.REPORT_INTERPRETATION,
-                    input_snapshot={
+            with self.db.transaction():
+                task = self.tasks.create(
+                    user_id,
+                    HealthTaskCreate(
+                        task_type=TaskType.REPORT_INTERPRETATION,
+                        input_snapshot={
+                            "upload_filename": saved.filename,
+                            "document_type": document_type.value,
+                            "report_id": report_id,
+                        },
+                        expires_at=(
+                            datetime.fromisoformat(saved.expires_at)
+                            if saved.expires_at
+                            else None
+                        ),
+                    ),
+                )
+                self.db.create_report(
+                    {
+                        "report_id": report_id,
+                        "task_id": task.task_id,
+                        "user_id": user_id,
                         "upload_filename": saved.filename,
                         "document_type": document_type.value,
-                        "report_id": report_id,
-                    },
-                    expires_at=(
-                        datetime.fromisoformat(saved.expires_at)
-                        if saved.expires_at
-                        else None
-                    ),
-                ),
-            )
-            self.db.create_report(
-                {
-                    "report_id": report_id,
-                    "task_id": task.task_id,
-                    "user_id": user_id,
-                    "upload_filename": saved.filename,
-                    "document_type": document_type.value,
-                    "status": ReportStatus.UPLOADED.value,
-                }
-            )
+                        "status": ReportStatus.UPLOADED.value,
+                    }
+                )
             trace = self.traces.start(
                 task, user_id=user_id, operation="report.upload"
             )
@@ -182,118 +185,109 @@ class ReportService:
             raise ReportStateError("当前报告状态不能开始分析")
 
         task = self.tasks.get(report["task_id"], user_id)
-        trace = self.traces.start(task, user_id=user_id, operation="report.analyze")
-        task = set_task_trace(self.tasks, task, user_id, trace.trace_id)
-        if task.status in {TaskStatus.CREATED, TaskStatus.FAILED}:
-            self.tasks.update(
-                task.task_id, user_id, status=TaskStatus.PROCESSING
-            )
-        self.db.update_report(
-            report_id,
-            user_id,
-            {"status": ReportStatus.ANALYZING.value, "analysis_error": None},
-        )
+        if task.expires_at and task.expires_at <= datetime.now(task.expires_at.tzinfo):
+            raise ReportStateError("报告已过期，请重新上传")
         try:
-            draft = await self.analyzer.analyze_report(
-                [f"/uploads/{report['upload_filename']}"]
-            )
-            rows = []
-            for measurement in draft.measurements:
-                item = measurement.model_dump(mode="json")
-                item["measurement_id"] = str(uuid.uuid4())
-                rows.append(item)
-            self.db.replace_report_measurements(report_id, rows)
-
-            if not rows:
+            self.uploads.ensure_owned(report["upload_filename"], user_id)
+        except FileNotFoundError as exc:
+            raise ReportStateError("原图不可用，请重新上传") from exc
+        trace = self.traces.start(task, user_id=user_id, operation="report.analyze")
+        error_code = ""
+        try:
+            with self.db.transaction():
+                task = self.tasks.update(
+                    task.task_id, user_id, status=TaskStatus.PROCESSING, trace_id=trace.trace_id
+                )
                 self.db.update_report(
-                    report_id,
-                    user_id,
+                    report_id, user_id,
+                    {"status": ReportStatus.ANALYZING.value, "analysis_error": None},
+                )
+                self.db.replace_report_measurements(report_id, [])
+            try:
+                draft = await self.analyzer.analyze_report(
+                    [f"/uploads/{report['upload_filename']}"]
+                )
+            except (Exception, asyncio.CancelledError) as exc:
+                draft = None
+                error_code = "report_analysis_failed"
+                if isinstance(exc, asyncio.CancelledError):
+                    self._save_analysis(report_id, user_id, trace.trace_id, draft)
+                    raise
+            if draft is not None and not draft.measurements:
+                error_code = "no_measurements"
+            result = self._save_analysis(report_id, user_id, trace.trace_id, draft)
+            task = result.task
+            if task.status == TaskStatus.CANCELLED:
+                error_code = "cancelled"
+            return result
+        except ReportNotFoundError:
+            error_code = "deleted"
+            raise
+        finally:
+            _, decision = self.traces.risk_and_safety(task)
+            self.traces.finish(trace, task=task, safety_decision=decision, error_code=error_code)
+
+    def _save_analysis(
+        self, report_id: str, user_id: str, trace_id: str, draft: Optional[ReportAnalysisDraft]
+    ) -> ReportResponse:
+        """识别期间可能取消、删除或重新发起分析，只接收当前这次请求的结果。"""
+        with self.db.transaction():
+            report = self._owned_report(report_id, user_id)
+            task = self.tasks.get(report["task_id"], user_id)
+            if (
+                task.status != TaskStatus.PROCESSING
+                or task.trace_id != trace_id
+                or report["status"] != ReportStatus.ANALYZING.value
+            ):
+                return self.get(report_id, user_id)
+
+            if not draft or not draft.measurements:
+                self.db.update_report(
+                    report_id, user_id,
                     {
                         "status": ReportStatus.FAILED.value,
-                        "document_type": draft.document_type.value,
-                        "analysis_error": "未识别到可确认的指标，请上传更清晰的报告",
+                        "document_type": draft.document_type.value if draft else report["document_type"],
+                        "analysis_error": (
+                            "未识别到可确认的指标，请上传更清晰的报告"
+                            if draft else "报告分析失败，请稍后重试"
+                        ),
                     },
                 )
                 self.tasks.update(
-                    task.task_id,
-                    user_id,
-                    status=TaskStatus.FAILED,
+                    task.task_id, user_id, status=TaskStatus.FAILED,
                     safety_flags=[{"decision": "manual_review"}],
                 )
-                failed_task = self.tasks.get(report["task_id"], user_id)
-                self.traces.finish(
-                    trace,
-                    task=failed_task,
-                    safety_decision="manual_review",
-                    error_code="no_measurements",
-                )
-                return self.get(report_id, user_id)
-
-            report_status = (
-                ReportStatus.MANUAL_REVIEW
-                if draft.manual_review
-                else ReportStatus.WAITING_CONFIRMATION
-            )
-            self.db.update_report(
-                report_id,
-                user_id,
-                {
-                    "status": report_status.value,
-                    "document_type": draft.document_type.value,
-                    "analysis_error": (
-                        "；".join(draft.warnings) if draft.manual_review else None
-                    ),
-                },
-            )
-            waiting_task = self.tasks.update(
-                task.task_id,
-                user_id,
-                status=TaskStatus.WAITING_CONFIRMATION,
-                result={
-                    "draft": {
-                        "measurement_count": len(rows),
-                        "confidence": draft.confidence,
-                        "warnings": draft.warnings,
-                    }
-                },
-                safety_flags=[
+            else:
+                rows = [
+                    dict(measurement.model_dump(mode="json"), measurement_id=str(uuid.uuid4()),
+                         user_confirmed=False, unable_to_confirm=False)
+                    for measurement in draft.measurements
+                ]
+                self.db.replace_report_measurements(report_id, rows)
+                status = (ReportStatus.MANUAL_REVIEW if draft.manual_review
+                          else ReportStatus.WAITING_CONFIRMATION)
+                self.db.update_report(
+                    report_id, user_id,
                     {
-                        "decision": "manual_review"
-                        if draft.manual_review
-                        else "allow_with_notice"
-                    }
-                ],
-            )
-            self.traces.finish(
-                trace,
-                task=waiting_task,
-                safety_decision=(
-                    "manual_review" if draft.manual_review else "allow_with_notice"
-                ),
-            )
-        except Exception:
-            self.db.update_report(
-                report_id,
-                user_id,
-                {
-                    "status": ReportStatus.FAILED.value,
-                    "analysis_error": "报告分析失败，请稍后重试",
-                },
-            )
-            current_task = self.tasks.get(report["task_id"], user_id)
-            if current_task.status == TaskStatus.PROCESSING:
-                self.tasks.update(
-                    current_task.task_id,
-                    user_id,
-                    status=TaskStatus.FAILED,
+                        "status": status.value,
+                        "document_type": draft.document_type.value,
+                        "analysis_error": "；".join(draft.warnings) if draft.manual_review else None,
+                    },
                 )
-                current_task = self.tasks.get(report["task_id"], user_id)
-            self.traces.finish(
-                trace,
-                task=current_task,
-                error_code="report_analysis_failed",
-            )
-        return self.get(report_id, user_id)
+                self.tasks.update(
+                    task.task_id, user_id, status=TaskStatus.WAITING_CONFIRMATION,
+                    result={
+                        "draft": {
+                            "measurement_count": len(rows),
+                            "confidence": draft.confidence,
+                            "warnings": draft.warnings,
+                        }
+                    },
+                    safety_flags=[
+                        {"decision": "manual_review" if draft.manual_review else "allow_with_notice"}
+                    ],
+                )
+            return self.get(report_id, user_id)
 
     @staticmethod
     def _validate_number(value: Optional[str]) -> None:
@@ -313,6 +307,17 @@ class ReportService:
             low = Decimal(match.group(1))
             high = Decimal(match.group(2))
         except (InvalidOperation, ValueError):
+            return AbnormalFlag.UNKNOWN
+        if not current.is_finite() or low > high:
+            return AbnormalFlag.UNKNOWN
+        operator = value.strip()[0]
+        if operator in "<≤":
+            if current < low or (current == low and operator == "<"):
+                return AbnormalFlag.LOW
+            return AbnormalFlag.UNKNOWN
+        if operator in ">≥":
+            if current > high or (current == high and operator == ">"):
+                return AbnormalFlag.HIGH
             return AbnormalFlag.UNKNOWN
         if current < low:
             return AbnormalFlag.LOW
@@ -394,63 +399,68 @@ class ReportService:
         }:
             raise ReportStateError("当前报告不处于待确认状态")
         task = self.tasks.get(report["task_id"], user_id)
-        trace = self.traces.start(task, user_id=user_id, operation="report.confirm")
-        task = set_task_trace(self.tasks, task, user_id, trace.trace_id)
+        if task.expires_at and task.expires_at <= datetime.now(task.expires_at.tzinfo):
+            raise ReportStateError("报告已过期，请重新上传")
         existing = {
             row["measurement_id"]: row
             for row in self.db.list_report_measurements(report_id)
         }
-        if any(item.measurement_id not in existing for item in request.measurements):
-            raise ReportNotFoundError("Measurement not found")
-
+        changes: dict[str, dict[str, Any] | None] = {}
+        confirmed = []
         for item in request.measurements:
+            key = item.measurement_id
+            if key not in existing:
+                raise ReportNotFoundError("Measurement not found")
+            if key in changes:
+                raise ReportStateError("同一指标不能重复提交")
             if item.deleted:
-                self.db.delete_report_measurement(item.measurement_id, report_id)
+                changes[key] = None
                 continue
+            if not item.name.strip():
+                raise ReportStateError("指标名称不能为空")
             if item.user_confirmed:
                 self._validate_number(item.value)
-            abnormal = self._calculate_flag(item.value, item.reference_range)
-            self.db.update_report_measurement(
-                item.measurement_id,
-                report_id,
-                {
-                    "name": item.name,
-                    "value": item.value,
-                    "unit": item.unit,
-                    "reference_range": item.reference_range,
-                    "abnormal_flag": abnormal.value,
-                    "user_confirmed": item.user_confirmed,
-                    "unable_to_confirm": item.unable_to_confirm,
-                },
+            abnormal = (
+                self._calculate_flag(item.value, item.reference_range)
+                if item.unit and item.unit.strip() else AbnormalFlag.UNKNOWN
             )
+            update = item.model_dump(exclude={"measurement_id", "deleted"})
+            update.update(name=item.name.strip(), abnormal_flag=abnormal.value)
+            changes[key] = update
+            if item.user_confirmed:
+                confirmed.append(self._measurement_from_row({**existing[key], **update}))
+        if not confirmed:
+            raise ReportStateError("请至少确认一项有效指标后再生成解释")
 
-        self.db.update_report(
-            report_id,
-            user_id,
-            {"status": ReportStatus.PROCESSING.value, "analysis_error": None},
-        )
-        self.tasks.update(task.task_id, user_id, status=TaskStatus.PROCESSING)
-        confirmed = [
-            self._measurement_from_row(row)
-            for row in self.db.list_report_measurements(report_id)
-            if row.get("user_confirmed") and not row.get("unable_to_confirm")
-        ]
-        result = self._interpret(confirmed)
-        completed_task = self.tasks.update(
-            task.task_id,
-            user_id,
-            status=TaskStatus.COMPLETED,
-            result=result.model_dump(mode="json"),
-            safety_flags=[{"decision": result.safety_decision}],
-        )
-        self.db.update_report(
-            report_id, user_id, {"status": ReportStatus.COMPLETED.value}
-        )
-        self.traces.finish(
-            trace,
-            task=completed_task,
-            safety_decision=result.safety_decision,
-        )
+        trace = self.traces.start(task, user_id=user_id, operation="report.confirm")
+        try:
+            # 先完成所有校验和检索，避免长时间持有写锁或留下部分修改。
+            result = self._interpret(confirmed)
+            with self.db.transaction():
+                if self._owned_report(report_id, user_id)["status"] != report["status"]:
+                    raise ReportStateError("报告状态已变化，请刷新后重试")
+                self.tasks.update(
+                    task.task_id, user_id, status=TaskStatus.PROCESSING, trace_id=trace.trace_id
+                )
+                for key, values in changes.items():
+                    if values is None:
+                        changed = self.db.delete_report_measurement(key, report_id)
+                    else:
+                        changed = self.db.update_report_measurement(key, report_id, values)
+                    if not changed:
+                        raise ReportStateError("指标已变化，请刷新后重试")
+                completed_task = self.tasks.update(
+                    task.task_id, user_id, status=TaskStatus.COMPLETED,
+                    result=result.model_dump(mode="json"),
+                    safety_flags=[{"decision": result.safety_decision}],
+                )
+                self.db.update_report(
+                    report_id, user_id, {"status": ReportStatus.COMPLETED.value, "analysis_error": None}
+                )
+        except Exception as exc:
+            self.traces.finish(trace, task=task, error=exc)
+            raise
+        self.traces.finish(trace, task=completed_task, safety_decision=result.safety_decision)
         return self.get(report_id, user_id)
 
     async def retry(self, report_id: str, user_id: str) -> ReportResponse:
@@ -470,9 +480,7 @@ class ReportService:
 
     def delete(self, report_id: str, user_id: str) -> None:
         report = self._owned_report(report_id, user_id)
-        self.db.delete_report(report_id, user_id)
-        self.uploads.delete(report["upload_filename"], user_id)
-        self.tasks.delete(report["task_id"], user_id)
+        self.tasks.delete(report["task_id"], user_id, uploads=self.uploads)
 
     def cancel(self, report_id: str, user_id: str) -> ReportResponse:
         report = self._owned_report(report_id, user_id)
@@ -483,16 +491,7 @@ class ReportService:
             TaskStatus.CANCELLED,
         }:
             raise ReportStateError("当前报告任务不能取消")
-        trace = self.traces.start(task, user_id=user_id, operation="report.cancel")
-        task = set_task_trace(self.tasks, task, user_id, trace.trace_id)
-        cancelled = self.tasks.cancel(task.task_id, user_id)
-        self.db.update_report(
-            report_id,
-            user_id,
-            {"status": ReportStatus.CANCELLED.value, "analysis_error": "任务已取消"},
-        )
-        self.uploads.delete(report["upload_filename"], user_id)
-        self.traces.finish(trace, task=cancelled, error_code="cancelled")
+        self.tasks.cancel(task.task_id, user_id, uploads=self.uploads)
         return self.get(report_id, user_id)
 
     def recover_stale(self) -> int:

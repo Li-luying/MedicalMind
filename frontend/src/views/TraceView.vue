@@ -7,6 +7,13 @@
       <!-- Error -->
       <div v-else-if="error" class="text-center py-12">
         <p class="text-red-500 mb-3">{{ error }}</p>
+        <button
+          v-if="selectedTraceId"
+          class="mr-3 text-sm text-slate-600"
+          @click="selectedTraceId = null"
+        >
+          返回列表
+        </button>
         <button @click="refresh" class="text-sm text-blue-500 hover:underline">重试</button>
       </div>
 
@@ -388,8 +395,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, reactive, computed, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   getTraces,
   getTraceWaterfall,
@@ -436,7 +443,15 @@ const llmStats = ref<LLMStats>({
 })
 const slowTraces = ref<SlowTraceItem[]>([])
 
-const selectedTraceId = ref<string | null>(null)
+const route = useRoute()
+const router = useRouter()
+const selectedTraceId = computed({
+  get: () => (typeof route.params.traceId === 'string' ? route.params.traceId : null),
+  set: (traceId: string | null) => {
+    void router.push(traceId ? { name: 'TraceDetail', params: { traceId } } : { name: 'Traces' })
+  },
+})
+let requestId = 0
 const waterfallSpans = ref<WaterfallSpan[]>([])
 const waterfallTotalMs = ref(0)
 const waterfallFirstTokenMs = ref<number | null>(null)
@@ -486,25 +501,25 @@ function errorMessage(value: unknown): string {
   return value instanceof Error ? value.message : '加载失败'
 }
 
-async function fetchTraceList() {
-  const traceList = await getTraces(pageSize, offset.value, filterParams())
-  traces.value = traceList.traces
-  totalTraces.value = traceList.total
-}
-
 async function loadFilteredList() {
+  const id = ++requestId
   listLoading.value = true
   error.value = null
   try {
-    await fetchTraceList()
+    const traceList = await getTraces(pageSize, offset.value, filterParams())
+    if (id !== requestId) return
+    traces.value = traceList.traces
+    totalTraces.value = traceList.total
   } catch (value: unknown) {
-    error.value = errorMessage(value)
+    if (id === requestId) error.value = errorMessage(value)
   } finally {
-    listLoading.value = false
+    if (id === requestId) listLoading.value = false
   }
 }
 
 async function loadList() {
+  const id = ++requestId
+  listLoading.value = false
   loading.value = true
   error.value = null
   try {
@@ -515,6 +530,7 @@ async function loadList() {
       getLLMStats(7),
       getSlowTraces(30000, 10),
     ])
+    if (id !== requestId) return
     traces.value = traceList.traces
     totalTraces.value = traceList.total
     agentStats.value = agents || {}
@@ -522,9 +538,9 @@ async function loadList() {
     llmStats.value = llm || llmStats.value
     slowTraces.value = slow || []
   } catch (value: unknown) {
-    error.value = errorMessage(value)
+    if (id === requestId) error.value = errorMessage(value)
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -549,19 +565,21 @@ async function changePage(page: number) {
 }
 
 async function loadDetail(traceId: string) {
+  const id = ++requestId
+  listLoading.value = false
   loading.value = true
   error.value = null
   try {
     const waterfall = await getTraceWaterfall(traceId)
+    if (id !== requestId) return
     waterfallSpans.value = waterfall.spans
     waterfallTotalMs.value = waterfall.total_duration_ms
     waterfallFirstTokenMs.value = waterfall.first_token_time_ms
     spanNavStack.value = []
   } catch (value: unknown) {
-    error.value = errorMessage(value)
-    selectedTraceId.value = null
+    if (id === requestId) error.value = errorMessage(value)
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -572,10 +590,6 @@ function refresh() {
     loadList()
   }
 }
-
-watch(selectedTraceId, (newId) => {
-  if (newId) loadDetail(newId)
-})
 
 function modeLabel(mode: string): string {
   const map: Record<string, string> = {
@@ -645,14 +659,5 @@ function formatTime(isoStr: string): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-const route = useRoute()
-
-onMounted(() => {
-  const tid = route.params.traceId as string | undefined
-  if (tid) {
-    selectedTraceId.value = tid
-  } else {
-    loadList()
-  }
-})
+watch(selectedTraceId, refresh, { immediate: true })
 </script>

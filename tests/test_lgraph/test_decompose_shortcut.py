@@ -48,11 +48,14 @@ def _make_coordinator():
     return coordinator
 
 
-async def _run_decompose(question: str, events: list):
+async def _run_decompose(question: str, events: list, *, redis: bool = False):
     """只跑到 assess_decompose 节点，取其返回的 subtasks。"""
     from mediZJ.lgraph import supervisor_graph as sg
 
     coordinator = _make_coordinator()
+    if redis:
+        coordinator.short_term_memory.storage_type = "redis"
+        coordinator.short_term_memory.clear_session = MagicMock()
     captured = {}
 
     original = sg.build_agent_subgraph
@@ -86,6 +89,14 @@ async def _run_decompose(question: str, events: list):
 
 class TestDecomposeShortcut:
     @pytest.mark.asyncio
+    async def test_redis_single_agent_uses_async_append_for_both_messages(self):
+        out = await _run_decompose("那要吃多久", [], redis=True)
+        memory = out["coordinator"].short_term_memory
+        assert memory.add_message.await_count == 2
+        memory.add_message.assert_awaited_with("d1", "assistant", "回答")
+        memory.clear_session.assert_called_once_with("d1:consultation_agent:rule")
+
+    @pytest.mark.asyncio
     async def test_rule_hit_skips_lead_agent(self):
         events = []
         out = await _run_decompose("那要吃多久", events)
@@ -111,3 +122,41 @@ class TestDecomposeShortcut:
         events = []
         out = await _run_decompose("我现在胸痛怎么办", events)
         out["coordinator"].lead_agent.assess_and_decompose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_parallel_tasks_of_same_agent_keep_both_results_and_citations(monkeypatch):
+    from mediZJ.lgraph import supervisor_graph as sg
+
+    coordinator = _make_coordinator()
+    memory = coordinator.short_term_memory
+    memory.clear_session = MagicMock()
+    coordinator.lead_agent.assess_and_decompose.return_value = {
+        "subtasks": [
+            {"assigned_agent": "consultation_agent", "id": "same", "description": text}
+            for text in ("甲", "乙")
+        ],
+    }
+    summaries = []
+
+    async def synthesize(**kwargs):
+        summaries.extend(item.result["answer"] for item in kwargs["shared_context"].get_contributions())
+        return " ".join(summaries)
+
+    coordinator.lead_agent.synthesize_results = synthesize
+    async def invoke(state):
+        label = state["subtask_description"]
+        return {"final_answer": label + "[1]", "references": [{"index": 1, "doc_id": label}],
+                "usage": {"total_tokens": 3}, "message_count": 1}
+
+    graph = MagicMock()
+    graph.ainvoke = invoke
+    monkeypatch.setattr(sg, "build_agent_subgraph", lambda **kw: graph)
+    supervisor = sg.build_supervisor_graph(coordinator, tool_registry=None)
+    question = "胸痛且呼吸困难怎么办？"
+    result = await supervisor.ainvoke({"question": question, "session_id": "parallel"})
+    assert sorted(summaries) == ["乙[2]", "甲[1]"]
+    assert len(result["swarm_subtasks_status"]) == 2
+    assert result["usage"]["total_tokens"] == 6
+    assert len(memory.clear_session.call_args_list) == 2
+    assert [call.kwargs["role"] for call in memory.add_message.await_args_list] == ["user", "assistant"]

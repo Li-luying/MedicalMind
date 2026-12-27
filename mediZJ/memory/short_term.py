@@ -11,14 +11,22 @@ Redis 后端数据模型（分离存储）：
 - wm:{session_id}      → List    LPUSH 工作记忆（JSON 消息，最新在前）
 - summary:{session_id} → String  压缩会话摘要（增量追加，行分隔 JSON 消息）
 """
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any
 import asyncio
 import json
 import os
 import time
+from contextvars import Context
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any, Coroutine, Dict, List, Optional, cast
+from uuid import uuid4
+
 from loguru import logger
+
+from .redis_scripts import _CLEAR_LUA, _COMPRESS_LUA, _RELEASE_LUA, _RENEW_LUA, _WRITE_LUA
+
+if TYPE_CHECKING:
+    from redis import Redis
 
 # Harness Engineering: 熵管理
 try:
@@ -30,39 +38,7 @@ except ImportError:
     logger.warning("EntropyManager not found, running without entropy management")
     ENTROPY_ENABLED = False
 
-# Redis 压缩 Lua 脚本：原子地追加摘要 + 裁剪 List
-_COMPRESS_LUA = """
-local wm_key = KEYS[1]
-local summary_key = KEYS[2]
-local keep_recent = tonumber(ARGV[1])
-local ttl = tonumber(ARGV[2])
-local new_summaries_json = ARGV[3]
-
-local wm_len = redis.call('LLEN', wm_key)
-if wm_len <= keep_recent + 1 then
-    return {err = 'not_enough_messages'}
-end
-
--- 读取旧摘要（可能为空）
-local old_summaries = redis.call('GET', summary_key) or ''
-
--- 拼接新摘要
-local new_summaries
-if old_summaries == '' then
-    new_summaries = new_summaries_json
-else
-    new_summaries = old_summaries .. '\\n' .. new_summaries_json
-end
-
--- 写入摘要并设置 TTL
-redis.call('SETEX', summary_key, ttl, new_summaries)
-
--- 裁剪工作记忆，只保留最近 keep_recent 条
-redis.call('LTRIM', wm_key, 0, keep_recent - 1)
-redis.call('EXPIRE', wm_key, ttl)
-
-return {ok = 'compressed'}
-"""
+_KEEP_RECENT = 5
 
 
 @dataclass
@@ -149,13 +125,21 @@ class ShortTermMemory:
     ):
         """初始化短期记忆管理器"""
         # 防止重复初始化
-        if hasattr(self, '_initialized'):
+        if hasattr(self, "_initialized"):
+            # 历史查询或 SQLite 回填可能先于 SwarmCoordinator 创建单例。
+            if (
+                self.storage_type == "redis"
+                and llm_client is not None
+                and self.entropy_manager
+                and self.entropy_manager.llm_client is None
+            ):
+                self.entropy_manager.llm_client = llm_client
             return
 
         configured_storage = storage_type or os.getenv(
             "SHORT_TERM_MEMORY_STORAGE", "memory"
         )
-        self.storage_type = configured_storage.strip().lower()
+        self.storage_type: str = (configured_storage or "").strip().lower()
         if self.storage_type not in {"memory", "redis"}:
             raise ValueError(
                 "SHORT_TERM_MEMORY_STORAGE must be 'memory' or 'redis'"
@@ -166,16 +150,26 @@ class ShortTermMemory:
         if ttl_seconds <= 0:
             raise ValueError("SHORT_TERM_MEMORY_TTL must be greater than 0")
         self.ttl_seconds = ttl_seconds
+        if self.storage_type == "redis":
+            self._lock_ttl_ms = self._env_int("SHORT_TERM_COMPRESS_LOCK_TTL_MS", 30000)
+            interval = self._env_int("SHORT_TERM_COMPRESS_RENEW_INTERVAL_MS", 10000)
+            self._compression_timeout = self._env_int("SHORT_TERM_COMPRESS_TIMEOUT_SECONDS", 120)
+            if not 0 < interval < self._lock_ttl_ms <= 2147483647:
+                raise ValueError("Redis compression requires 0 < renew interval < lock TTL (ms)")
+            if self._compression_timeout <= 0 or ttl_seconds > 2147483647:
+                raise ValueError("Invalid Redis compression timeout or memory TTL")
+            self._renew_interval = interval / 1000
+
         self.sessions: Dict[str, ConversationHistory] = {}
-        # per-session 写锁：防止同会话并发 add_message 与增量压缩交错导致消息丢失
+        # 同进程写入与回填串行化，锁外执行压缩。
         self._session_locks: Dict[str, asyncio.Lock] = {}
         # per-session 压缩防重入标志：避免同一会话的多个压缩任务并发执行
-        self._compressing: Dict[str, bool] = {}
+        self._compressing: Dict[str, asyncio.Task[None]] = {}
         # 全量过期清理的节流时间戳（monotonic），避免每次写入都 O(n) 全扫
         self._last_evict_at: float = 0.0
-        self.redis_client = None
-        self._compress_script = None  # Redis Lua 脚本（惰性注册）
-        self._initialized = True
+        self._compression_tasks: set[asyncio.Task[None]] = set()
+        self.redis_client: Optional["Redis"] = None
+        self.entropy_manager: Optional[MemoryEntropyManager] = None
 
         # Harness Engineering: 熵管理器
         if ENTROPY_ENABLED:
@@ -184,35 +178,37 @@ class ShortTermMemory:
                 embedding_client=embedding_client, llm_client=llm_client
             )
             logger.debug("✅ Entropy management enabled for short-term memory")
-        else:
-            self.entropy_manager = None
-
         if self.storage_type == "redis":
             try:
-                import redis
-                config = redis_config or self._redis_config_from_env()
-                self.redis_client = redis.Redis(
-                    host=config.get("host", "localhost"),
-                    port=config.get("port", 6379),
-                    db=config.get("db", 0),
-                    password=config.get("password"),
-                    decode_responses=True
-                )
-                # 测试连接
+                self.redis_client = self._new_redis_client(redis_config)
                 self.redis_client.ping()
-                # 注册 Lua 压缩脚本
                 self._compress_script = self.redis_client.register_script(_COMPRESS_LUA)
-                logger.info(
-                    "ShortTermMemory initialized with Redis "
-                    f"({config.get('host', 'localhost')}:{config.get('port', 6379)} "
-                    f"db={config.get('db', 0)})"
-                )
-            except Exception as e:
-                logger.error(f"Failed to connect to Redis: {e}. Falling back to memory storage.")
+                self._renew_script = self.redis_client.register_script(_RENEW_LUA)
+                self._release_script = self.redis_client.register_script(_RELEASE_LUA)
+                self._write_script = self.redis_client.register_script(_WRITE_LUA)
+                logger.info("ShortTermMemory initialized with Redis")
+            except Exception as exc:
+                logger.error("Redis initialization failed ({}), using memory", type(exc).__name__)
                 self.storage_type = "memory"
                 self.redis_client = None
         else:
             logger.info("ShortTermMemory initialized with in-memory storage")
+        self._initialized = True
+
+    @classmethod
+    def _new_redis_client(cls, config: Optional[Dict[str, Any]] = None) -> "Redis":
+        import redis
+
+        config = config or cls._redis_config_from_env()
+        return redis.Redis(
+            host=config.get("host", "localhost"),
+            port=config.get("port", 6379),
+            db=config.get("db", 0),
+            password=config.get("password"),
+            socket_connect_timeout=5,
+            socket_timeout=5,
+            decode_responses=True,
+        )
 
     @staticmethod
     def _env_int(name: str, default: int) -> int:
@@ -242,6 +238,10 @@ class ShortTermMemory:
     @staticmethod
     def _summary_key(session_id: str) -> str:
         return f"summary:{session_id}"
+
+    @classmethod
+    def _redis_keys(cls, session_id: str) -> list[str]:
+        return [cls._wm_key(session_id), cls._summary_key(session_id), f"compress_lock:{session_id}"]
 
     # ===== Session 生命周期 =====
 
@@ -299,66 +299,49 @@ class ShortTermMemory:
 
             history.add_message(role, content)
 
-            # fire-and-forget 增量压缩：快照必要数据后释放锁，后台执行
-            should_compress = (
-                self.entropy_manager
-                and not self._compressing.get(session_id)
-            )
-            if should_compress:
-                # 快照压缩所需的区间数据（持锁时完成，避免与后续 add_message 竞争）
-                messages_snapshot = list(history.messages)
-                start_snapshot = history._uncompressed_start
-                self._compressing[session_id] = True
-            else:
-                messages_snapshot = None
-                start_snapshot = 0
-
-        if messages_snapshot is not None:
-            asyncio.create_task(
-                self._compress_memory_async(
-                    session_id, history, messages_snapshot, start_snapshot,
-                )
-            )
+            # 持锁时拍快照和登记任务，压缩协程在让出事件循环后执行。
+            self._start_memory_compression(session_id, history)
 
         logger.debug(f"Added {role} message to session {session_id}")
 
-    async def _add_message_redis(self, session_id: str, role: str, content: str):
-        """Redis 模式：LPUSH 工作记忆，压缩异步执行不阻塞写入"""
+    def _write_redis(
+        self, session_id: str, messages: List[Dict[str, str]], *, restore: bool = False,
+    ) -> bool:
+        """共享追加、回填和合并入口，LPUSH 与 TTL 更新在同一脚本中执行。"""
+        # 续聊每轮都会尝试回填。命中时避免序列化和传输全部 SQLite 历史，
+        # 未命中时仍由 Lua 原子复查，不能依赖本次预检保证幂等。
+        if restore and self.redis_client and self.redis_client.exists(self._wm_key(session_id)):
+            return False
+        raw = [
+            json.dumps({
+                "role": msg.get("role", ""),
+                "content": msg.get("content", ""),
+                "timestamp": msg.get("timestamp", datetime.now().isoformat()),
+            }, ensure_ascii=False)
+            for msg in messages
+        ]
+        return bool(self._write_script(
+            keys=self._redis_keys(session_id),
+            args=[self.ttl_seconds, "restore" if restore else "append", *raw],
+        ))
+
+    async def _add_message_redis(self, session_id: str, role: str, content: str) -> None:
         async with self._get_session_lock(session_id):
-            msg = {
-                "role": role,
-                "content": content,
-                "timestamp": datetime.now().isoformat(),
-            }
-            msg_json = json.dumps(msg, ensure_ascii=False)
-
-            wm_key = self._wm_key(session_id)
-            summary_key = self._summary_key(session_id)
             await asyncio.to_thread(
-                lambda: (
-                    self.redis_client.lpush(wm_key, msg_json),
-                    self.redis_client.expire(wm_key, self.ttl_seconds),
-                    self.redis_client.expire(summary_key, self.ttl_seconds),
-                )
+                self._write_redis, session_id, [{"role": role, "content": content}],
             )
-
-            should_compress = (
-                self.entropy_manager
-                and not self._compressing.get(session_id)
-            )
-            if should_compress:
-                self._compressing[session_id] = True
-            else:
-                should_compress = False
-
-        if should_compress:
-            asyncio.create_task(
-                self._compress_redis_async(session_id)
-            )
-
-        logger.debug(f"Added {role} message to session {session_id}")
+        self._start_redis_compression(session_id)
 
     # ===== 异步后台压缩任务 =====
+
+    def _start_memory_compression(self, session_id: str, history: ConversationHistory) -> None:
+        if self.entropy_manager and session_id not in self._compressing:
+            self._track_compression(
+                session_id,
+                self._compress_memory_async(
+                    session_id, history, list(history.messages), history._uncompressed_start,
+                ),
+            )
 
     async def _compress_memory_async(
         self,
@@ -376,19 +359,37 @@ class ShortTermMemory:
             logger.warning(
                 f"后台压缩失败 (memory, session={session_id}): {e}"
             )
-        finally:
-            self._compressing.pop(session_id, None)
 
-    async def _compress_redis_async(self, session_id: str):
-        """后台执行 Redis 模式增量压缩（fire-and-forget 任务入口）"""
-        try:
-            await self._maybe_compress_incremental_redis(session_id)
-        except Exception as e:
-            logger.warning(
-                f"后台压缩失败 (redis, session={session_id}): {e}"
-            )
-        finally:
-            self._compressing.pop(session_id, None)
+    def _start_redis_compression(self, session_id: str) -> Optional[asyncio.Task[None]]:
+        """同一事件循环内合并重复触发。跨进程互斥仅依赖 Redis。"""
+        if not self.entropy_manager or self._compressing.get(session_id):
+            return None
+
+        return self._track_compression(session_id, self._compress_redis_async(session_id))
+
+    def _track_compression(
+        self, session_id: str, work: Coroutine[Any, Any, None],
+    ) -> asyncio.Task[None]:
+        def finished(task: asyncio.Task[None]) -> None:
+            # 即使任务尚未进入协程就被取消，done callback 也能回收标记。
+            self._compression_tasks.discard(task)
+            if self._compressing.get(session_id) is task:
+                self._compressing.pop(session_id, None)
+
+        # 后台模型调用不继承问诊 Trace，避免在请求结束后收集摘要或上游错误。
+        task = Context().run(asyncio.create_task, work)
+        self._compressing[session_id] = task
+        self._compression_tasks.add(task)
+        task.add_done_callback(finished, context=Context())
+        return task
+
+    async def shutdown(self) -> None:
+        """回收本循环的两种后台压缩任务，Redis 任务需完成比较解锁。"""
+        loop = asyncio.get_running_loop()
+        tasks = [task for task in self._compression_tasks if task.get_loop() is loop]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     # ===== 增量压缩（memory 模式）=====
 
@@ -405,11 +406,13 @@ class ShortTermMemory:
             messages: 消息快照（异步模式传入，避免持锁期间读可变列表）
             start: _uncompressed_start 快照
         """
+        if self.entropy_manager is None:
+            return
         if messages is None:
             messages = history.messages
         if start is None:
             start = history._uncompressed_start
-        keep_recent = 5  # 保留最近 5 条不动
+        keep_recent = _KEEP_RECENT
 
         # 可压缩区间: [start, len(messages) - keep_recent)
         compressible_end = len(messages) - keep_recent
@@ -434,13 +437,20 @@ class ShortTermMemory:
         # 执行压缩
         cleaned = await self._do_compress(compressible, entropy)
 
-        # 修正 role: system → assistant（兼容 get_history 过滤）
-        for msg in cleaned:
-            if msg.get("role") == "system":
-                msg["role"] = "assistant"
+        if not cleaned or any(
+            not isinstance(msg.get("content"), str) or not msg["content"].strip()
+            for msg in cleaned
+        ):
+            return
 
-        # 替换原区间，更新压缩边界
-        history.messages = messages[:start] + cleaned + messages[compressible_end:]
+        # 模型等待期间可能有新轮次写入。仅替换仍与快照一致的区间，
+        # 保留当前尾部，并丢弃压缩边界已变化的过期结果。
+        if history._uncompressed_start != start or history.messages[start:compressible_end] != compressible:
+            return
+        history.messages[start:compressible_end] = [
+            {**msg, "role": "assistant"} if msg.get("role") == "system" else msg
+            for msg in cleaned
+        ]
         history._uncompressed_start = start + len(cleaned)
 
         logger.info(
@@ -450,108 +460,134 @@ class ShortTermMemory:
 
     # ===== 增量压缩（Redis 模式）=====
 
-    async def _maybe_compress_incremental_redis(self, session_id: str):
-        """Redis 模式增量压缩：旧消息从 List 右端读取 → 压缩 → 追加摘要 → LTRIM
+    async def _maybe_compress_incremental_redis(self, session_id: str) -> None:
+        """直接触发时与自动入口共用同一套调度和互斥规则。"""
+        task = self._start_redis_compression(session_id)
+        if task is not None:
+            await task
 
-        策略：
-        - 保留最近 keep_recent 条消息在 List 中不动
-        - 对更旧的消息（List 右端）执行熵检查（high 时才压缩）
-        - 压缩摘要增量追加到 summary:String
-        - LTRIM 裁剪 List 只保留最近 keep_recent 条
-        """
-        wm_key = self._wm_key(session_id)
-        keep_recent = 5  # 保留最近 5 条不动
-
-        # 获取 List 长度
-        wm_len = await asyncio.to_thread(self.redis_client.llen, wm_key)
-        if wm_len <= keep_recent + 1:  # 至少需要 1 条可压缩消息
-            return
-
-        # 读取压缩窗口：List 右端（最旧）的消息
-        # LPUSH 使最新消息在 index=0，最旧在右端，所以 LRANGE keep_recent -1 取的是旧消息
-        compressible_raw = await asyncio.to_thread(
-            self.redis_client.lrange, wm_key, keep_recent, -1
-        )
-        # LRANGE 返回按 index 正序（0→-1），即最新→最旧。反转获得时间正序（旧→新）
-        compressible_raw.reverse()
-        compressible = [json.loads(m) for m in compressible_raw]
-
-        # 熵检查：仅当高熵时才触发压缩
-        entropy = await asyncio.to_thread(
-            self.entropy_manager.estimate_entropy, compressible
-        )
-        if entropy["entropy_level"] != "high":
-            return  # 不满足压缩条件，跳过
-
-        logger.info(
-            f"📊 会话 {session_id} 工作记忆熵等级: high "
-            f"(消息数: {entropy['total_messages']}, "
-            f"重复率: {entropy['duplicate_rate']:.1%})"
-        )
-
-        # 执行压缩（去重 + LLM 摘要）
-        cleaned = await self._do_compress(compressible, entropy)
-
-        # 修正 role: system → assistant
-        for msg in cleaned:
-            if msg.get("role") == "system":
-                msg["role"] = "assistant"
-
-        # 写入摘要（每行一个 JSON 消息）
-        new_summaries = "\n".join(
-            json.dumps(msg, ensure_ascii=False) for msg in cleaned
-        )
-
-        # 使用 Lua 脚本原子地执行：追加摘要 + 裁剪 List
-        summary_key = self._summary_key(session_id)
+    async def _acquire_redis_lock(self, key: str, owner: str) -> bool:
+        assert self.redis_client is not None
+        # 取消 asyncio.to_thread 不会终止已在线程中发出的 SET。
+        # 等它返回后再做比较解锁，避免先解锁、后加锁。
+        pending = asyncio.create_task(asyncio.to_thread(
+            self.redis_client.set, key, owner, nx=True, px=self._lock_ttl_ms,
+        ))
         try:
-            result = await asyncio.to_thread(
-                self._compress_script,
-                keys=[wm_key, summary_key],
-                args=[keep_recent, self.ttl_seconds, new_summaries],
-            )
-            if hasattr(result, 'get') and result.get('ok'):
-                logger.info(
-                    f"📦 增量压缩完成: {len(compressible)} 条 → {len(cleaned)} 条摘要 "
-                    f"(session={session_id})"
-                )
-        except Exception as e:
-            # Lua 脚本失败降级：手动执行追加 + 裁剪
-            logger.warning(f"Lua 压缩脚本执行失败，降级手动处理: {e}")
-            await self._compress_fallback_redis(
-                session_id, wm_key, summary_key, keep_recent, new_summaries,
-                len(compressible), len(cleaned)
-            )
+            return bool(await asyncio.shield(pending))
+        except asyncio.CancelledError:
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
 
-    async def _compress_fallback_redis(
-            self, session_id: str, wm_key: str, summary_key: str,
-            keep_recent: int, new_summaries_text: str,
-            old_count: int, new_count: int,
-    ):
-        """Redis 压缩降级路径：GET + SETEX + LTRIM"""
-        old_summaries = await asyncio.to_thread(
-            self.redis_client.get, summary_key
-        ) or ""
-        combined = (
-            old_summaries + "\n" + new_summaries_text
-            if old_summaries else new_summaries_text
-        )
-        await asyncio.to_thread(
-            lambda: (
-                self.redis_client.setex(summary_key, self.ttl_seconds, combined),
-                self.redis_client.ltrim(wm_key, 0, keep_recent - 1),
-                self.redis_client.expire(wm_key, self.ttl_seconds),
+    async def _watch_redis_lock(self, key: str, owner: str) -> None:
+        """返回即表示续期失败或已经失锁，调用方应放弃本批摘要。"""
+        while True:
+            await asyncio.sleep(self._renew_interval)
+            renewed = await asyncio.to_thread(
+                self._renew_script, keys=[key], args=[owner, self._lock_ttl_ms],
             )
-        )
-        logger.info(
-            f"📦 增量压缩完成(fallback): {old_count} 条 → {new_count} 条摘要 "
-            f"(session={session_id})"
-        )
+            if renewed != 1:
+                return
+
+    async def _release_redis_lock(self, key: str, owner: str) -> None:
+        try:
+            await asyncio.to_thread(self._release_script, keys=[key], args=[owner])
+        except Exception as exc:
+            logger.warning("Redis 压缩锁释放未确认，等待过期 ({})", type(exc).__name__)
+
+    async def _compress_redis_async(self, session_id: str) -> None:
+        keys = self._redis_keys(session_id)
+        lock = keys[2]
+        owner = str(uuid4())
+        # SET 或提交响应丢失时也只能按 UUID 尝试解锁，不重放提交。
+        release = True
+        try:
+            if not await self._acquire_redis_lock(lock, owner):
+                release = False
+                return
+            committed = await asyncio.wait_for(
+                self._compress_while_owned(keys, owner), timeout=self._compression_timeout,
+            )
+            release = not committed
+        except Exception as exc:
+            logger.warning("Redis 增量压缩结果未确认，不重试 ({})", type(exc).__name__)
+        finally:
+            if release:
+                await self._release_redis_lock(lock, owner)
+
+    async def _compress_while_owned(self, keys: list[str], owner: str) -> bool:
+        watchdog = asyncio.create_task(self._watch_redis_lock(keys[2], owner))
+        prepare = asyncio.create_task(self._prepare_redis_summary(keys, owner))
+        try:
+            done, _ = await asyncio.wait({watchdog, prepare}, return_when=asyncio.FIRST_COMPLETED)
+            if watchdog in done:
+                watchdog.result()  # 网络异常交由外层统一处理。
+                logger.warning("Redis 压缩锁已失效，丢弃本批结果")
+                return False
+
+            batch = prepare.result()
+            if batch is None:
+                return False
+            count, line, oldest, newest = batch
+            # compare-and-commit 是唯一写回路径。锁过期时即便续期任务仍在运行也无法提交。
+            status = await asyncio.to_thread(
+                self._compress_script,
+                keys=keys, args=[owner, count, _KEEP_RECENT, self.ttl_seconds, line, oldest, newest],
+            )
+            if isinstance(status, bytes):
+                status = status.decode("ascii")
+            if status not in {
+                "SUCCESS", "LOCK_LOST", "SESSION_NOT_FOUND", "SESSION_CHANGED", "INVALID_TTL",
+                "INVALID_MESSAGE_COUNT", "INVALID_KEY_TYPE", "INVALID_SUMMARY",
+            }:
+                status = "UNKNOWN"
+            if status != "SUCCESS":
+                logger.warning("Redis 压缩提交被拒绝 ({})", status)
+                return False
+            logger.info("Redis 增量压缩完成，已归纳 {} 条消息", count)
+            return True
+        finally:
+            watchdog.cancel()
+            prepare.cancel()
+            await asyncio.gather(watchdog, prepare, return_exceptions=True)
+
+    def _read_compressible(self, keys: list[str], owner: str) -> list[str]:
+        """加锁后若会话已重建，避免对新会话的历史执行旧任务。"""
+        assert self.redis_client is not None
+        pipe = self.redis_client.pipeline(transaction=True)
+        pipe.get(keys[2])
+        pipe.lrange(keys[0], _KEEP_RECENT, -1)
+        current_owner, raw = pipe.execute()
+        return raw if current_owner == owner else []
+
+    async def _prepare_redis_summary(
+        self, keys: list[str], owner: str,
+    ) -> Optional[tuple[int, str, str, str]]:
+        manager = self.entropy_manager
+        if manager is None or manager.llm_client is None:
+            return None
+
+        raw = await asyncio.to_thread(self._read_compressible, keys, owner)
+        count = len(raw)  # 必须取自同一次 LRANGE，且在反转、语义去重前记录。
+        if not count:
+            return None
+        messages = [json.loads(item) for item in reversed(raw)]
+        cleaned, entropy = await asyncio.to_thread(manager.prepare_incremental_summary, messages)
+        if entropy["entropy_level"] != "high":
+            return None
+
+        # Redis 只接受实际生成的语义摘要，不能用截断文本替代失败的 LLM 响应。
+        result = await manager._compress_with_llm(cleaned, entropy=entropy, require_summary=True)
+        if len(result) != 1:
+            return None
+        line = json.dumps({**result[0], "role": "assistant"}, ensure_ascii=False)
+        return count, line, raw[-1], raw[0]
 
     async def _do_compress(
             self, messages: List[Dict], entropy: Dict[str, Any]
     ) -> List[Dict]:
         """执行压缩流程：去重 + LLM摘要"""
+        assert self.entropy_manager is not None
         cleaned = messages
         # 去重（重复率 > 0.1 才执行）
         if entropy.get("duplicate_rate", 0) > 0.1:
@@ -637,14 +673,7 @@ class ShortTermMemory:
             history.messages = messages
             history.last_updated = datetime.now()
 
-            # 回填后异步触发压缩检查（不阻塞恢复流程）
-            if self.entropy_manager:
-                asyncio.create_task(
-                    self._compress_memory_async(
-                        session_id, history, list(history.messages),
-                        history._uncompressed_start,
-                    )
-                )
+            self._start_memory_compression(session_id, history)
 
         logger.info(
             f"[MemoryRestore] session={session_id} 回填 {len(messages)} 条消息"
@@ -654,35 +683,12 @@ class ShortTermMemory:
     async def _restore_session_redis(
             self, session_id: str, messages: List[Dict[str, str]],
     ) -> bool:
-        """Redis 模式：从 SQlite 回填消息到 Redis List"""
+        """回填和正常写入共用同一条 Redis 写路径，不持有本地锁等待 LLM。"""
         async with self._get_session_lock(session_id):
-            wm_key = self._wm_key(session_id)
-            summary_key = self._summary_key(session_id)
-            existing_len = await asyncio.to_thread(self.redis_client.llen, wm_key)
-            if existing_len > 0:
-                return False  # 已有消息，视为已恢复
-
-            # 按时间正序逐条 LPUSH，保持 Redis List 的约定：最新消息在左侧。
-            if messages:
-                pipe = self.redis_client.pipeline()
-                for msg in messages:
-                    pipe.lpush(wm_key, json.dumps({
-                        "role": msg.get("role", ""),
-                        "content": msg.get("content", ""),
-                        "timestamp": msg.get("timestamp", datetime.now().isoformat()),
-                    }, ensure_ascii=False))
-                pipe.expire(wm_key, self.ttl_seconds)
-                pipe.expire(summary_key, self.ttl_seconds)
-                await asyncio.to_thread(pipe.execute)
-
-            # 回填后执行压缩检查
-            if self.entropy_manager and existing_len == 0 and messages:
-                await self._maybe_compress_incremental_redis(session_id)
-
-        logger.info(
-            f"[MemoryRestore] session={session_id} 回填 {len(messages)} 条消息到 Redis"
-        )
-        return True
+            restored = await asyncio.to_thread(self._write_redis, session_id, messages, restore=True)
+        if restored:
+            self._start_redis_compression(session_id)
+        return restored
 
     # ===== 消息读取 =====
 
@@ -692,7 +698,10 @@ class ShortTermMemory:
             limit: Optional[int] = 50
     ) -> List[Dict[str, str]]:
         """获取最近的消息（读取时不做压缩，压缩已在写入时完成）"""
-        history = self.get_session(session_id)
+        if self.storage_type == "redis":
+            history = await asyncio.to_thread(self._load_from_redis, session_id)
+        else:
+            history = self.get_session(session_id)
         if history:
             return history.get_recent_messages(limit)
         return []
@@ -731,13 +740,20 @@ class ShortTermMemory:
             self._session_locks.pop(session_id, None)
             self._compressing.pop(session_id, None)
         elif self.storage_type == "redis" and self.redis_client:
-            keys = [
-                self._wm_key(session_id),
-                self._summary_key(session_id),
-            ]
-            self.redis_client.delete(*keys)
+            self.redis_client.eval(_CLEAR_LUA, 3, *self._redis_keys(session_id))
 
-        logger.debug(f"Cleared session: {session_id}")
+    @classmethod
+    def clear_deleted_session(cls, session_id: str) -> None:
+        """删除请求可能落在未初始化记忆的 Worker，避免为清理加载模型。"""
+        instance = cls._instance
+        if instance is not None:
+            instance.clear_session(session_id)
+            if instance.redis_client is not None:
+                return
+        # 本地降级到 memory 时也要尝试撤销其他 Worker 的 Redis 写回权限。
+        if os.getenv("SHORT_TERM_MEMORY_STORAGE", "memory").strip().lower() == "redis":
+            with cls._new_redis_client() as client:
+                client.eval(_CLEAR_LUA, 3, *cls._redis_keys(session_id))
 
     # ===== 子会话 =====
 
@@ -754,9 +770,9 @@ class ShortTermMemory:
             cursor = 0
             pattern = self._wm_key(prefix) + "*"
             while True:
-                cursor, keys = self.redis_client.scan(
+                cursor, keys = cast(tuple[int, list[str]], self.redis_client.scan(
                     cursor=cursor, match=pattern, count=100
-                )
+                ))
                 for key in keys:
                     sub_id = key[len("wm:"):]
                     history = self._load_from_redis(sub_id)
@@ -782,19 +798,13 @@ class ShortTermMemory:
             main_session.add_message(role, summary_text)
             self.clear_session(sub_session_id)
         elif self.storage_type == "redis" and self.redis_client:
-            msg = {
-                "role": role,
-                "content": summary_text,
-                "timestamp": datetime.now().isoformat(),
-            }
-            wm_key = self._wm_key(main_session_id)
-            summary_key = self._summary_key(main_session_id)
-            self.redis_client.lpush(wm_key, json.dumps(msg, ensure_ascii=False))
-            self.redis_client.expire(wm_key, self.ttl_seconds)
-            self.redis_client.expire(summary_key, self.ttl_seconds)
+            self._write_redis(main_session_id, [{"role": role, "content": summary_text}])
             self.clear_session(sub_session_id)
-
-        logger.debug(f"Merged sub-session {sub_session_id} into {main_session_id}")
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return  # 兼容无事件循环的同步调用方。
+            self._start_redis_compression(main_session_id)
 
     # ===== Redis 读写 =====
 
@@ -813,8 +823,8 @@ class ShortTermMemory:
             wm_key = self._wm_key(session_id)
             summary_key = self._summary_key(session_id)
 
-            # Pipeline 一次取回两个 key
-            pipe = self.redis_client.pipeline()
+            # MULTI/EXEC 保证跨 key 的原子视图，不与提交脚本交错。
+            pipe = self.redis_client.pipeline(transaction=True)
             pipe.lrange(wm_key, 0, -1)
             pipe.get(summary_key)
             working_raw, summaries_raw = pipe.execute()
@@ -832,7 +842,7 @@ class ShortTermMemory:
                         messages.append(json.loads(line))
                         summary_count += 1
                     except json.JSONDecodeError:
-                        logger.warning(f"Failed to parse summary line: {line[:50]}...")
+                        logger.warning("Skipping malformed Redis summary")
 
             # 工作记忆在后（反转 LPUSH 顺序获得时间正序）
             if working_raw:
@@ -840,7 +850,7 @@ class ShortTermMemory:
                     try:
                         messages.append(json.loads(raw))
                     except json.JSONDecodeError:
-                        logger.warning(f"Failed to parse working message: {raw[:50]}...")
+                        logger.warning("Skipping malformed Redis message")
 
             if not messages:
                 return None
@@ -851,5 +861,5 @@ class ShortTermMemory:
                 _uncompressed_start=summary_count,
             )
         except Exception as e:
-            logger.error(f"Failed to load from Redis: {e}")
+            logger.error("Redis 记忆读取失败 ({})", type(e).__name__)
             return None

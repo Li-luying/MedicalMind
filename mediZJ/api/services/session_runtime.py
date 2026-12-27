@@ -10,7 +10,8 @@ ainvoke(Command(resume=...)) 必须复用同一个图对象 + 同一个 checkpoi
 import time
 import asyncio
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional, Callable
+from datetime import datetime
+from typing import Dict, Any, Callable, Optional
 from loguru import logger
 
 from mediZJ.swarm.swarm_coordinator import SwarmCoordinator
@@ -29,6 +30,29 @@ class SessionRuntime:
     initial_state: Dict[str, Any]    # SupervisorState 初始状态
     build_time: float = field(default_factory=time.time)
     session_id: str = field(default="")
+
+    @classmethod
+    def create(
+        cls, coordinator: SwarmCoordinator, question: str, context: Dict[str, Any],
+        session_id: str, start_time: datetime, event_callback: Callable,
+        *, interactive: bool = True,
+    ) -> "SessionRuntime":
+        """由渠道管理生命周期。网页登记到 SSE 注册表，群聊只保留本人的内存断点。"""
+        task_id = context.get("task_id")
+        thread_id = f"{session_id}:task:{task_id}" if task_id else session_id
+        return cls(
+            coordinator=coordinator,
+            graph=coordinator.build_graph(event_callback=event_callback, hitl_enabled=interactive),
+            config={"configurable": {"thread_id": thread_id}},
+            initial_state=coordinator.build_initial_state(question, context, session_id, start_time),
+            session_id=session_id,
+        )
+
+    async def advance(self, answers: Optional[dict] = None) -> Dict[str, Any]:
+        """首轮运行或在同一个图上恢复问卷。空字典也是一次有效的恢复。"""
+        return await self.coordinator.run_graph(
+            self.graph, self.initial_state, self.config, resume=answers,
+        )
 
 
 class SessionRuntimeRegistry:
@@ -67,6 +91,7 @@ _runtimes_registry = SessionRuntimeRegistry()
 # interrupt 挂起期间，POST /api/chat/answer 将答案放入队列，
 # SSE 主循环消费后用 Command(resume=...) 驱动图恢复。
 _answer_queues: Dict[str, asyncio.Queue] = {}
+_pending_questions: Dict[str, str] = {}
 
 
 def get_runtime(session_id: str) -> Optional[SessionRuntime]:
@@ -88,25 +113,32 @@ def get_answer_queue(session_id: str) -> asyncio.Queue:
     """获取（或创建）会话的问卷答案信号队列"""
     queue = _answer_queues.get(session_id)
     if queue is None:
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=1)
         _answer_queues[session_id] = queue
     return queue
 
 
-def put_answer(session_id: str, answers: Dict[str, Any]) -> bool:
-    """将用户答案放入会话信号队列（由 POST /api/chat/answer 调用）
+def expect_answer(session_id: str, questionnaire_id: str) -> None:
+    """在问卷发给浏览器前绑定本轮 ID，允许立即回答。"""
+    if questionnaire_id:
+        _pending_questions[session_id] = questionnaire_id
 
-    Returns:
-        True 表示成功入队；False 表示会话无活动信号队列（可能已清理）
-    """
+
+def put_answer(
+    session_id: str, answers: Dict[str, Any], questionnaire_id: Optional[str] = None,
+) -> bool:
+    """一次只接收一份匹配当前问卷的回答，拒绝迟到或重复提交。"""
     queue = _answer_queues.get(session_id)
-    if queue is None:
-        logger.warning(f"无活动答案队列 (session={session_id})")
+    if queue is None or queue.full():
+        return False
+    if _pending_questions.get(session_id) != questionnaire_id:
         return False
     queue.put_nowait(answers)
+    _pending_questions.pop(session_id, None)
     return True
 
 
 def clear_answer_queue(session_id: str) -> None:
     """清理会话答案队列（SSE 流结束/断开时调用）"""
     _answer_queues.pop(session_id, None)
+    _pending_questions.pop(session_id, None)

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, watch, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import QuestionnaireCard from '../components/chat/QuestionnaireCard.vue'
 import EmergencyNotice from '../components/triage/EmergencyNotice.vue'
 import RiskResultCard from '../components/triage/RiskResultCard.vue'
 import TriageStartCard from '../components/triage/TriageStartCard.vue'
+import { stageContext } from '../utils/privateStorage'
 import { useTriageStore } from '../stores/triage'
 import type { QuestionnaireData } from '../types'
 
@@ -30,8 +31,8 @@ const questionnaire = computed<QuestionnaireData | null>(() => {
 })
 
 async function start(symptom: string) {
-  await store.start(symptom)
-  if (store.current) await router.replace(`/triage/${store.current.task.task_id}`)
+  const created = await store.start(symptom)
+  if (created) await router.replace(`/triage/${created.task.task_id}`)
 }
 
 async function restart() {
@@ -43,42 +44,35 @@ async function continueConsultation() {
   const current = store.current
   const result = current?.result
   if (!current || !result) return
-  const symptom = String(current.task.input_snapshot.symptom || '')
-  sessionStorage.setItem(
-    'medizj_chat_context',
-    JSON.stringify({
-      source: 'triage',
-      triage_task_id: current.task.task_id,
-      symptom,
-      assessment: {
-        risk_level: result.risk_level,
-        urgency: result.urgency,
-        key_findings: result.key_findings,
-        next_steps: result.next_steps,
-        limitations: result.limitations,
-      },
-    }),
-  )
+  stageContext({ triage_task_id: current.task.task_id })
   await router.push({
     name: 'Chat',
     query: { ask: '请结合刚才的症状分诊结果，说明接下来需要注意的护理事项。' },
   })
 }
 
-onMounted(async () => {
-  const taskId = route.params.taskId as string | undefined
-  if (!taskId && initialSymptom.value) {
-    store.reset()
-    return
-  }
-  await store.restore(taskId)
-})
+async function cancel() {
+  if (await store.cancel()) await router.replace('/triage')
+}
+
+watch(
+  [() => route.params.taskId, initialSymptom],
+  ([id, symptom]) => {
+    const taskId = typeof id === 'string' ? id : undefined
+    if (!taskId && symptom) return store.reset()
+    if (taskId && taskId === store.current?.task.task_id) return
+    void store.restore(taskId)
+  },
+  { immediate: true },
+)
+onBeforeUnmount(store.invalidate)
 </script>
 
 <template>
-  <div class="h-full overflow-y-auto bg-slate-50 pb-20 lg:pb-0">
+  <div class="h-full overflow-y-auto bg-slate-50">
     <TriageStartCard
       v-if="!store.current"
+      :key="initialSymptom"
       :loading="store.loading"
       :initial-symptom="initialSymptom"
       @start="start"
@@ -91,7 +85,7 @@ onMounted(async () => {
       {{ store.error }}
     </div>
     <div v-if="store.current" class="mx-auto max-w-3xl px-4 py-6 sm:px-6">
-      <div class="mb-4 flex items-center justify-between gap-3">
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <p class="text-sm text-slate-500">
           分诊记录 {{ new Date(store.current.task.created_at).toLocaleString('zh-CN') }}
         </p>
@@ -99,11 +93,16 @@ onMounted(async () => {
           <button
             v-if="store.current.task.status === 'collecting'"
             class="text-sm font-medium text-red-700 hover:text-red-900"
-            @click="store.cancel"
+            @click="cancel"
+            :disabled="store.loading"
           >
             放弃分诊
           </button>
-          <button class="text-sm font-medium text-blue-700 hover:text-blue-900" @click="restart">
+          <button
+            class="text-sm font-medium text-blue-700 hover:text-blue-900"
+            @click="restart"
+            :disabled="store.loading"
+          >
             重新评估
           </button>
         </div>
@@ -119,12 +118,20 @@ onMounted(async () => {
       />
       <QuestionnaireCard
         v-else-if="questionnaire"
+        :key="questionnaire.questionnaire_id"
         :questionnaire="questionnaire"
         :error="store.error || undefined"
         @submit="store.submitAnswers"
       />
       <div v-else class="py-16 text-center text-sm text-slate-500">
-        {{ store.loading ? '正在评估...' : '正在恢复任务...' }}
+        <p v-if="store.loading">正在评估...</p>
+        <p v-else-if="store.current.task.status === 'cancelled'">本次分诊已取消，可重新评估。</p>
+        <p v-else-if="store.current.task.status === 'failed'">
+          本次分诊已过期或未完成，请重新评估。
+        </p>
+        <button v-else class="text-blue-700" @click="store.restore(store.current.task.task_id)">
+          刷新分诊状态
+        </button>
       </div>
     </div>
   </div>

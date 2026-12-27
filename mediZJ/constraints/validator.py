@@ -105,7 +105,7 @@ class ConstraintValidator:
         )
         if max_length_constraint:
             max_length = max_length_constraint.get('max_response_length')
-            if len(output) > max_length:
+            if isinstance(max_length, int) and max_length >= 0 and len(output) > max_length:
                 violations.append(f"回答过长（{len(output)} > {max_length}字）")
 
         # 检查高危症状必须建议就医

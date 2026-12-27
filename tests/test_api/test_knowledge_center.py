@@ -13,6 +13,7 @@ from mediZJ.api.routers.tasks import get_task_service
 from mediZJ.api.services.knowledge_service import KnowledgeUnavailableError
 from mediZJ.api.services.task_service import TaskService
 from mediZJ.memory.session_db import SessionDB
+from tests.test_api.auth_helpers import login_payload
 
 
 @pytest.fixture
@@ -24,7 +25,7 @@ def knowledge_client(tmp_path, monkeypatch):
     app.dependency_overrides[get_task_service] = lambda: tasks
     _search_windows.clear()
     with TestClient(app) as client:
-        client.post("/api/auth/login", json={"username": "knowledge-user"})
+        client.post("/api/auth/login", json=login_payload("knowledge-user"))
         yield client, db, tasks
     app.dependency_overrides.clear()
     _search_windows.clear()

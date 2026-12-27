@@ -10,6 +10,14 @@ StreamTokenRouter: 流式 Token 路由状态机
 from dataclasses import dataclass, field
 from typing import List, Optional, Callable
 
+FINAL_MARKER = "<!--final-->"
+
+
+def strip_final_marker(text: str) -> str:
+    """仅移除正文首部的通道标记，用户正文中的同名字符串保持不变。"""
+    head = text.lstrip()
+    return head[len(FINAL_MARKER):].lstrip() if head.startswith(FINAL_MARKER) else text
+
 
 @dataclass
 class RouterState:
@@ -17,6 +25,10 @@ class RouterState:
     tools_detected: bool = False
     reasoning_active: bool = False
     content_buffer: List[str] = field(default_factory=list)
+    prefix: str = ""
+    final_confirmed: bool = False
+    content_started: bool = False
+    unmarked: bool = False
 
 
 class StreamTokenRouter:
@@ -33,9 +45,11 @@ class StreamTokenRouter:
         self,
         on_think: Optional[Callable[[str], None]] = None,
         on_content: Optional[Callable[[str], None]] = None,
+        require_final_marker: bool = False,
     ):
         self._on_think = on_think
         self._on_content = on_content
+        self._require_final_marker = require_final_marker
         self._state = RouterState()
 
     def reset(self):
@@ -50,21 +64,53 @@ class StreamTokenRouter:
     def reasoning_active(self) -> bool:
         return self._state.reasoning_active
 
+    @property
+    def content_started(self) -> bool:
+        return self._state.content_started
+
     def on_tools_detected(self):
         """流检测到 tool_calls"""
+        if self.content_started:
+            raise ValueError("Tool call after confirmed final answer")
         self._state.tools_detected = True
         self._state.content_buffer.clear()
+        self._state.prefix = ""
 
     def on_content_token(self, token: str):
         """处理 content token"""
         if self._state.tools_detected:
             if self._on_think:
                 self._on_think(token)
+        elif self._require_final_marker:
+            self._route_marked_content(token)
         elif self._state.reasoning_active:
             self._state.content_buffer.append(token)
         else:
             if self._on_content:
                 self._on_content(token)
+
+    def _route_marked_content(self, token: str) -> None:
+        """支持跨分片标记。无标记则等调用结束，由调用方发送已清理的最终正文。"""
+        state = self._state
+        if state.unmarked:
+            return
+        if not state.final_confirmed:
+            head = state.prefix + (token if state.prefix else token.lstrip())
+            if head.startswith(FINAL_MARKER):
+                state.final_confirmed = True
+                state.prefix = ""
+                token = head[len(FINAL_MARKER):]
+            elif FINAL_MARKER.startswith(head):
+                state.prefix = head
+                return
+            else:
+                state.unmarked = True
+                return
+        if not state.content_started:
+            token = token.lstrip()
+        if token and self._on_content:
+            state.content_started = True
+            self._on_content(token)
 
     def on_reasoning_token(self, token: str):
         """处理 reasoning token"""

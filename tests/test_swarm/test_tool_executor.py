@@ -83,3 +83,33 @@ class TestExtractToolCalls:
         assert calls[0].id == "c2"
         assert calls[0].name == "bar"
         assert calls[0].arguments == {"b": 2}
+
+
+@pytest.mark.asyncio
+async def test_multi_call_budget_keeps_all_tool_message_ids():
+    registry = MagicMock()
+    registry.execute = _make_normal_tool()
+    node = make_tool_execution_node(registry, max_tool_calls=1)
+    calls = [
+        {"id": key, "function": {"name": "search_knowledge", "arguments": {"query": key}}}
+        for key in ("first", "second")
+    ]
+    result = await node({"messages": [{"role": "assistant", "tool_calls": calls}]})
+    registry.execute.assert_awaited_once_with("search_knowledge", query="first")
+    assert result["tool_call_count"] == 1
+    assert [msg["tool_call_id"] for msg in result["messages"]] == ["first", "second"]
+    assert json.loads(result["messages"][1]["content"])["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_tool_visibility_applies_at_execution():
+    from mediZJ.lgraph.tool_registry import ToolRegistry
+
+    registry = ToolRegistry()
+    tool = _make_normal_tool()
+    registry.register_base_tool("question_for_user", tool, "问卷", allowed_agents=["lead_agent"])
+    node = make_tool_execution_node(registry)
+    call = {"id": "test", "function": {"name": "question_for_user", "arguments": "{}"}}
+    result = await node({"agent_id": "consultation_agent", "messages": [{"tool_calls": [call]}]})
+    assert json.loads(result["messages"][0]["content"])["success"] is False
+    tool.assert_not_awaited()

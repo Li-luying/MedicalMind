@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from loguru import logger
 import uuid
-import asyncio
 
 try:
     from qdrant_client import QdrantClient
@@ -78,7 +77,9 @@ class KnowledgeBase:
             try:
                 logger.info(f"Loading embedding model: {embedding_model}")
                 self.embedding_model = SentenceTransformer(embedding_model)
-                self.vector_size = self.embedding_model.get_sentence_embedding_dimension()
+                self.vector_size = self.embedding_model.get_sentence_embedding_dimension() or 0
+                if not self.vector_size:
+                    raise ValueError("无法确定嵌入模型维度")
                 logger.info(f"Embedding model loaded (dimension={self.vector_size})")
             except Exception as e:
                 logger.error(f"Failed to load embedding model: {e}")
@@ -251,10 +252,13 @@ class KnowledgeBase:
 
                 documents = []
                 for hit in search_result:
+                    payload = hit.payload or {}
+                    if not payload.get("content"):
+                        continue
                     doc = Document(
-                        id=hit.id,
-                        content=hit.payload.get("content", ""),
-                        metadata=hit.payload.get("metadata", {}),
+                        id=str(hit.id),
+                        content=payload["content"],
+                        metadata=payload.get("metadata") or {},
                         score=hit.score
                     )
                     documents.append(doc)

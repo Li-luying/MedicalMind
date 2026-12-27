@@ -57,6 +57,8 @@ __all__ = [
     'Lesson',
     'PerformanceMetrics',
     'PersonalProfile',
+    'MedicalRecord',
+    'PendingItem',
     # SQLite + Milvus 会话持久化
     'SessionDB',
     'SessionVectorStore',

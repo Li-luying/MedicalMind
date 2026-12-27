@@ -1,7 +1,6 @@
-"""test_integration/test_memory.py — 记忆系统集成测试（需要真实 LLM + Mem0）"""
+"""test_integration/test_memory.py — 记忆系统集成测试（真实 LLM，隔离 Mem0）"""
 
 import pytest
-import os
 from mediZJ.swarm import SwarmCoordinator
 
 

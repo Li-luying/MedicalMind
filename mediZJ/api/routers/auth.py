@@ -6,10 +6,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from mediZJ.api.auth import (
     COOKIE_NAME,
+    AuthConfigurationError,
     AuthService,
     clear_auth_cookie,
     get_auth_service,
     get_current_user,
+    require_admin,
     set_auth_cookie,
 )
 from mediZJ.api.models.auth import LoginRequest, LogoutResponse, UserResponse
@@ -19,20 +21,22 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 @router.post("/login", response_model=UserResponse)
-async def login(
+def login(
     body: LoginRequest,
+    request: Request,
     response: Response,
     service: AuthService = Depends(get_auth_service),
 ):
-    """按用户名免密登录；不存在的普通用户名会自动创建。"""
+    """密码校验在线程池执行，避免阻塞流式对话。"""
 
     try:
-        user, token, expires_at = service.login(body.username)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        user, token, expires_at = service.login(body.username, body.password.get_secret_value())
+    except AuthConfigurationError as exc:
+        raise HTTPException(status_code=503, detail="登录服务暂不可用") from exc
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=401, detail="账号或密码错误") from exc
 
+    service.logout(request.cookies.get(COOKIE_NAME))
     set_auth_cookie(response, token, expires_at)
     return UserResponse(
         user_id=user["user_id"],
@@ -61,3 +65,9 @@ async def me(
     """返回当前登录用户。"""
 
     return UserResponse(**user)
+
+
+@router.get("/admin-check", status_code=204, include_in_schema=False)
+async def admin_asset_check(_user: dict = Depends(require_admin)) -> Response:
+    """供反向代理验证管理端模块下载权限，接口本身仍各自验证角色。"""
+    return Response(status_code=204)

@@ -1,11 +1,8 @@
 # test/conftest.py - 共享 fixtures、markers、pytest 配置
 
-import asyncio
-import os
 import tempfile
-import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -27,18 +24,6 @@ def setup_env(request, monkeypatch):
     monkeypatch.setenv("LLM_MAX_TOKENS", "100")
     monkeypatch.setenv("MEM0_API_KEY", "test-mem0-key")
     monkeypatch.setenv("EMBEDDING_MODEL_NAME", "BAAI/bge-small-zh-v1.5")
-
-
-# ============================================================
-# Event Loop
-# ============================================================
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Session 级别 event loop，pytest-asyncio 自动识别。"""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
 
 
 # ============================================================

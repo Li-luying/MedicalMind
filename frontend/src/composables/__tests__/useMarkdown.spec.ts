@@ -38,6 +38,28 @@ describe('useMarkdown', () => {
     expect(html).not.toContain('<script>')
   })
 
+  it('不从回答自动加载外部图片，保留普通链接', () => {
+    const html = render(
+      '![插图](https://example.test/preview.png) [说明](https://example.test/note)',
+    )
+    expect(html).not.toContain('<img')
+    expect(html).not.toContain(' src=')
+    expect(html).toContain('href="https://example.test/note"')
+  })
+
+  it('保留过大或不合法的范围为文字', () => {
+    for (const citation of [
+      '[1-500]',
+      '[3-1]',
+      '[1-50,51]',
+      '[999999999999999999-999999999999999999]',
+    ]) {
+      const html = render(citation)
+      expect(html).not.toContain('citation-ref')
+      expect(html).toContain(citation)
+    }
+  })
+
   it('空字符串应正常返回', () => {
     const html = render('')
     expect(html).toBeDefined()

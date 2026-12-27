@@ -11,7 +11,6 @@
 """
 
 import os
-import sys
 import sqlite3
 
 # 项目根目录

@@ -38,6 +38,7 @@ export default tseslint.config(
         KeyboardEvent: "readonly",
         Event: "readonly",
         DragEvent: "readonly",
+        ClipboardEvent: "readonly",
         Node: "readonly",
         confirm: "readonly",
         fetch: "readonly",

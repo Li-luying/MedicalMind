@@ -20,6 +20,7 @@ from mediZJ.api.services.image_upload_service import ImageUploadService
 from mediZJ.api.services.report_service import ReportService
 from mediZJ.api.services.task_service import TaskService
 from mediZJ.memory.session_db import SessionDB
+from tests.test_api.auth_helpers import login_payload
 
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"test-report-content"
@@ -83,7 +84,7 @@ def report_client(tmp_path, monkeypatch):
     )
     app.dependency_overrides[get_report_service] = lambda: service
     with TestClient(app) as client:
-        client.post("/api/auth/login", json={"username": "report-user"})
+        client.post("/api/auth/login", json=login_payload("report-user"))
         yield client, db, uploads
     app.dependency_overrides.clear()
     SessionDB.reset()
@@ -185,7 +186,7 @@ def test_report_is_private_and_response_has_no_server_path(report_client):
     assert "base64" not in str(uploaded).lower()
 
     client.post("/api/auth/logout")
-    client.post("/api/auth/login", json={"username": "other-report-user"})
+    client.post("/api/auth/login", json=login_payload("other-report-user"))
     assert client.get(f"/api/reports/{uploaded['report_id']}").status_code == 404
     assert client.delete(f"/api/reports/{uploaded['report_id']}").status_code == 404
 
@@ -351,3 +352,119 @@ async def test_image_analyzer_invalid_json_requires_manual_review(monkeypatch):
     assert draft.manual_review is True
     assert draft.measurements == []
     assert "结构化提取失败" in draft.warnings[0]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_late_analysis_cannot_replace_cancellation(report_client, failed):
+    client, db, _ = report_client
+    report_id = _upload(client)["report_id"]
+    service = app.dependency_overrides[get_report_service]()
+    user_id = db.get_report(report_id)["user_id"]
+
+    class CancelDuringAnalysis(FakeAnalyzer):
+        async def analyze_report(self, image_paths):
+            service.cancel(report_id, user_id)
+            if failed:
+                raise RuntimeError("late error")
+            return await super().analyze_report(image_paths)
+
+    service.analyzer = CancelDuringAnalysis()
+    response = client.post(f"/api/reports/{report_id}/analyze")
+    assert response.status_code == 200
+    assert response.json()["task"]["status"] == response.json()["status"] == "cancelled"
+    assert response.json()["measurements"] == []
+
+
+def test_task_history_cancel_also_cancels_report(report_client, monkeypatch):
+    client, db, uploads = report_client
+    monkeypatch.setattr("mediZJ.api.services.image_upload_service.UPLOAD_DIR", uploads.upload_dir)
+    report = _upload(client)
+    filename = Path(report["image_url"]).name
+    response = client.post(f"/api/tasks/{report['task']['task_id']}/cancel")
+    assert response.status_code == 200
+    assert db.get_report(report["report_id"])["status"] == "cancelled"
+    assert db.get_upload(filename) is None
+    assert not (uploads.upload_dir / filename).exists()
+
+
+@pytest.mark.parametrize("action", ["delete", "edit", "duplicate", "unconfirmed"])
+def test_failed_confirm_preserves_all_draft_rows(report_client, action):
+    client, _, _ = report_client
+    url = f"/api/reports/{_upload(client)['report_id']}"
+    draft = client.post(f"{url}/analyze").json()
+    first, second = [item.copy() for item in draft["measurements"]]
+    first.update(value="3.9", deleted=action == "delete", user_confirmed=action == "edit")
+    second.update(user_confirmed=action in {"edit", "delete"})
+    if action == "duplicate":
+        first["user_confirmed"] = True
+        second = dict(first, value="4.5")
+    response = client.put(f"{url}/measurements/confirm", json={"measurements": [first, second]})
+    assert response.status_code in {409, 422}
+    after = client.get(url).json()
+    assert after["measurements"] == draft["measurements"]
+    assert after["status"] == "waiting_confirmation"
+    assert after["task"]["status"] == "waiting_confirmation"
+
+
+def test_report_confirmation_failure_rolls_back_all_writes(report_client, monkeypatch):
+    client, db, _ = report_client
+    url = f"/api/reports/{_upload(client)['report_id']}"
+    draft = client.post(f"{url}/analyze").json()
+    item = dict(draft["measurements"][0], value="4.2", user_confirmed=True)
+    original = db.update_report
+
+    def fail_last_update(report_id, user_id, updates):
+        if updates.get("status") == "completed":
+            raise ValueError("test failure")
+        return original(report_id, user_id, updates)
+
+    monkeypatch.setattr(db, "update_report", fail_last_update)
+    response = client.put(f"{url}/measurements/confirm", json={"measurements": [item]})
+    assert response.status_code == 409
+    after = client.get(url).json()
+    assert after["measurements"] == draft["measurements"]
+    assert after["status"] == after["task"]["status"] == "waiting_confirmation"
+
+
+@pytest.mark.parametrize(("value", "reference", "flag"), [
+    ("<5", "4-6", "unknown"), ("≥4", "4-6", "unknown"), ("4", "6-4", "unknown"),
+    (">6", "4-6", "high"), ("<4", "4-6", "low"), ("4", "4-6", "normal"),
+])
+def test_range_comparison_preserves_inequalities(value, reference, flag):
+    assert ReportService._calculate_flag(value, reference).value == flag
+
+
+def test_image_read_checks_expiry_without_waiting_for_cleanup(report_client, monkeypatch):
+    client, db, uploads = report_client
+    monkeypatch.setattr("mediZJ.api.main._uploads_path", uploads.upload_dir)
+    report = _upload(client)
+    response = client.get(report["image_url"])
+    assert response.status_code == 200
+    assert "no-store" in response.headers["Cache-Control"]
+    filename = Path(report["image_url"]).name
+    expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db._execute(lambda conn: conn.execute(
+        "UPDATE uploads SET expires_at=? WHERE filename=?", (expires_at.isoformat(), filename)
+    ))
+    assert client.get(report["image_url"]).status_code == 404
+    assert client.post(f"/api/reports/{report['report_id']}/analyze").status_code == 409
+
+
+def test_timeout_respects_absolute_and_local_times(report_client):
+    _, db, _ = report_client
+    owner = db.get_or_create_user("example")["user_id"]
+    now = datetime.now(timezone.utc)
+    for offset, expired in [(-2, True), (2, False)]:
+        for zone in [timezone(timedelta(hours=-8)), timezone(timedelta(hours=8)), None]:
+            deadline = (now + timedelta(hours=offset)).astimezone(zone)
+            if zone is None:
+                deadline = deadline.replace(tzinfo=None)
+            db.create_health_task({
+                "task_id": str(deadline),
+                "task_type": "triage",
+                "status": "collecting",
+                "user_id": owner,
+                "expires_at": deadline.isoformat(),
+            })
+            ids = {item["task_id"] for item in db.list_expired_health_tasks(now.isoformat())}
+            assert (str(deadline) in ids) == expired

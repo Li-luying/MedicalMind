@@ -5,7 +5,7 @@ const md = new MarkdownIt({
   html: false,
   linkify: true,
   typographer: true,
-})
+}).disable('image') // 模型回复不得在用户打开对话时自动访问第三方图片
 
 // 正则匹配引用标注: [1], [1,2], [1-3], [1,2-4] 等
 // eslint-disable-next-line no-useless-escape
@@ -31,14 +31,24 @@ function injectCitationRefs(html: string): string {
     })
 
   protectedHtml = protectedHtml.replace(CITATION_RE, (_match, nums: string) => {
-    const refs = nums.split(',').flatMap((part) => {
+    if (nums.length > 128) return _match
+    const refs: string[] = []
+    for (const part of nums.split(',')) {
       if (part.includes('-')) {
         const [start, end] = part.split('-').map(Number)
-        if (isNaN(start) || isNaN(end) || start > end) return [part]
-        return Array.from({ length: end - start + 1 }, (_, i) => String(start + i))
+        if (
+          !Number.isSafeInteger(start) ||
+          !Number.isSafeInteger(end) ||
+          start > end ||
+          end - start >= 50
+        )
+          return _match
+        for (let n = start; n <= end; n++) refs.push(String(n))
+      } else {
+        refs.push(part)
       }
-      return [part]
-    })
+      if (refs.length > 50) return _match
+    }
     const refList = refs.join(',')
     return `<sup class="citation-ref" data-refs="${refList}" title="引用来源 ${nums}">[${nums}]</sup>`
   })
@@ -54,7 +64,11 @@ export function useMarkdown() {
   function render(content: string): string {
     const raw = md.render(content)
     const withCitations = injectCitationRefs(raw)
-    return DOMPurify.sanitize(withCitations)
+    return DOMPurify.sanitize(withCitations, {
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ['img', 'video', 'audio', 'iframe', 'form', 'style'],
+      FORBID_ATTR: ['style'],
+    })
   }
 
   return { render }

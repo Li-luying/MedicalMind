@@ -14,11 +14,13 @@ import asyncio
 import json
 import re
 import uuid
+from contextvars import Context
 from datetime import datetime
 from typing import Dict, Any, Optional, List, Callable
 from loguru import logger
 
 from mediZJ.core import LLMClient
+from mediZJ.core.llm_client import ReasoningEffort
 from mediZJ.core.prompt_loader import PromptLoader
 from mediZJ.swarm.lead_agent import LeadAgent
 from mediZJ.swarm.intent_classifier import IntentClassifier
@@ -30,6 +32,50 @@ from mediZJ.memory import (
     LongTermMemory,
     PersonalProfile,
 )
+
+# 流式请求在摘要生成前就可能结束。保留任务到完成，服务停机时统一收尾。
+_pending_memory_saves: set[asyncio.Task[None]] = set()
+
+# 群问诊的工具白名单。仅使用本地医学知识与规则，不访问历史案例或把问题交给外部搜索。
+_PUBLIC_SKILLS = frozenset({
+    "search-knowledge", "analyze-symptoms", "assess-risk",
+    "clinical-guideline", "disease-code", "recommend-lifestyle",
+})
+
+
+async def shutdown_memory_saves(grace_seconds: float = 5.0) -> None:
+    """允许已提交的长期记忆评估限时完成，然后取消并回收剩余请求。"""
+    loop = asyncio.get_running_loop()
+    tasks = [task for task in _pending_memory_saves if task.get_loop() is loop]
+    if not tasks:
+        return
+    try:
+        if grace_seconds > 0:
+            await asyncio.wait(tasks, timeout=grace_seconds)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _memory_rows(rows: Any, *required: str) -> list[dict[str, str]]:
+    """逐项校验模型给出的多组字段，避免一条坏记录影响整轮记忆。"""
+    if not isinstance(rows, list):
+        return []
+    cleaned = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item = {
+            key: " ".join(str(value).splitlines()).strip()
+            for key, value in row.items()
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool)
+        }
+        if all(item.get(field) for field in required):
+            cleaned.append(item)
+    return cleaned
+
 
 # 追问建议标记块：模型在正文末尾输出 <!--followups: 问题A|问题B|问题C-->
 # 由 parse_followups 解析并从正文剥离，流式链路由 split_marker_stream 逐 token 过滤
@@ -110,14 +156,6 @@ def filter_used_citations(text: str, citations: List[Dict]) -> List[Dict]:
     return [c for c in citations if c.get("index") in used]
 
 
-# Trace 惰性导入
-try:
-    from mediZJ.trace.context import traced_span
-    from mediZJ.trace.models import SpanType, AgentAttributes
-    _TRACE = True
-except ImportError:
-    _TRACE = False
-
 # LangGraph 依赖
 try:
     from mediZJ.lgraph.tool_registry import ToolRegistry
@@ -149,39 +187,62 @@ class SwarmCoordinator:
         llm_client: Optional[LLMClient] = None,
         event_callback: Optional[Any] = None,
         questionnaire_manager: Optional[Any] = None,
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        *,
+        defer_medical: bool = False,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        experience_reader: Optional[Callable[[], Dict[str, Any]]] = None,
+        temporary_history: Optional[tuple[dict[str, str], ...]] = None,
     ):
-        self.llm_client = llm_client or LLMClient()
+        base_client = llm_client or LLMClient()
+        self.llm_client = (
+            base_client.with_reasoning_effort(reasoning_effort) if reasoning_effort else base_client
+        )
         self.event_callback = event_callback
         self.questionnaire_manager = questionnaire_manager
         self.user_id = user_id or "default"
+        # 仅接受服务器构造的临时医疗上下文，绝不从客户端 context 推断权限。
+        # 空元组是临时问诊的第一轮，不能回退到网站的单例或 default 用户。
+        self.temporary_history = temporary_history
+        self.experience_reader = experience_reader if temporary_history is None else None
 
-        # 初始化 LeadAgent 与三个 Worker
+        # 闲聊仅使用 LeadAgent 和短期历史。API 在医疗路由确定后再装配专科能力。
         self.lead_agent = LeadAgent(
             llm_client=self.llm_client,
             questionnaire_manager=self.questionnaire_manager,
         )
-        self._workers: Dict[str, Worker] = {
+        # 压缩任务使用共享默认客户端，不沿用某个用户的选择。
+        if temporary_history is None:
+            self.short_term_memory = ShortTermMemory(llm_client=base_client)
+        else:
+            self.lead_agent.channel_instructions = "\n\n" + PromptLoader.load("swarm/qq_consultation.j2")
+        self.intent_classifier = IntentClassifier(llm_client=self.llm_client)
+        self._workers: Dict[str, Worker] = {}
+        self._tool_registry: Optional["ToolRegistry"] = ToolRegistry() if _LANGGRAPH_AVAILABLE else None
+        if not defer_medical:
+            self.prepare_medical()
+
+    def prepare_medical(self) -> None:
+        """在单次请求的主图分支上初始化一次，先于检索与并行 Worker。"""
+        if self._workers:
+            return
+        self._workers = {
             "consultation_agent": create_worker("consultation_agent", self.llm_client),
             "diagnostic_agent": create_worker("diagnostic_agent", self.llm_client),
             "research_agent": create_worker("research_agent", self.llm_client),
         }
 
+        if self.temporary_history is not None:
+            self._init_langgraph_registry()
+            for worker in self._workers.values():
+                worker.allowed_skills = _PUBLIC_SKILLS
+                worker.channel_instructions = self.lead_agent.channel_instructions
+            return
+
         # 记忆管理器
         self.session_manager = SessionSummaryManager()
-        # ShortTermMemory reads SHORT_TERM_MEMORY_STORAGE and Redis settings
-        # from the environment. This keeps the API history endpoint and the
-        # coordinator on the same singleton-backed storage mode.
-        self.short_term_memory = ShortTermMemory(llm_client=self.llm_client)
-        self.long_term_memory = LongTermMemory(user_id=user_id or "default")
-        self.personal_profile = PersonalProfile(user_id=user_id or "default")
-        self.ltm_save_task = None
-
-        # 意图识别（用于门控 Mem0 长期记忆检索）
-        self.intent_classifier = IntentClassifier(llm_client=self.llm_client)
-
-        # LangGraph ToolRegistry
-        self._tool_registry = None
+        self.long_term_memory = LongTermMemory(user_id=self.user_id)
+        self.personal_profile = PersonalProfile(user_id=self.user_id)
         self._init_langgraph_registry()
 
         # 将短期记忆和用户档案注入到所有 Worker
@@ -214,24 +275,27 @@ class SwarmCoordinator:
         project_root = project_root.resolve()
 
         discovered = discover_skills(project_root)
+        if self.temporary_history is not None:
+            discovered = [skill for skill in discovered if skill["name"] in _PUBLIC_SKILLS]
         if not discovered:
             logger.warning("未发现任何 Skill，LangGraph 模式将只有基础工具")
-            return
 
-        self._tool_registry = ToolRegistry()
-        self._tool_registry.register_from_skills(discovered)
+        registry = self._tool_registry
+        if registry is None:
+            return
+        registry.register_from_skills(discovered)
 
         # 注册基础工具：activate_skill
         async def _activate_skill(name: str) -> Dict[str, Any]:
             """激活指定 Skill，使其工具对 LLM 可见"""
-            skill_names = self._tool_registry.get_skill_names()
+            skill_names = registry.get_skill_names()
             if name not in skill_names:
                 return {
                     "success": False,
                     "error": f"未知 Skill: {name}。可用 Skills: {', '.join(skill_names)}",
                 }
-            instructions = self._tool_registry.get_skill_instructions(name)
-            tool_names = self._tool_registry.get_skill_tool_names(name)
+            instructions = registry.get_skill_instructions(name)
+            tool_names = registry.get_skill_tool_names(name)
             return {
                 "success": True,
                 "active_skill": name,
@@ -240,7 +304,7 @@ class SwarmCoordinator:
                 "available_tools": tool_names,
             }
 
-        self._tool_registry.register_base_tool(
+        registry.register_base_tool(
             name="activate_skill",
             func=_activate_skill,
             description="激活指定 Skill。激活后可以使用该 Skill 的工具。同一时间只能有一个 Skill 处于激活状态。",
@@ -253,7 +317,7 @@ class SwarmCoordinator:
             return self.questionnaire_manager
 
         q_func = create_question_for_user_tool(_get_manager)
-        self._tool_registry.register_base_tool(
+        registry.register_base_tool(
             name="question_for_user",
             func=q_func,
             description="向用户发送结构化问卷，收集诊断所需信息。",
@@ -262,8 +326,8 @@ class SwarmCoordinator:
 
         logger.info(
             f"[LangGraph] ToolRegistry initialized: "
-            f"{len(self._tool_registry)} tools, "
-            f"{len(self._tool_registry.get_skill_names())} skills"
+            f"{len(registry)} tools, "
+            f"{len(registry.get_skill_names())} skills"
         )
 
     async def process(
@@ -279,7 +343,7 @@ class SwarmCoordinator:
         """
         if not _LANGGRAPH_AVAILABLE or self._tool_registry is None:
             raise RuntimeError(
-                "LangGraph 模块不可用（缺少 langgraph 依赖或 Skill 未发现），无法处理请求"
+                "LangGraph 模块不可用，无法处理请求"
             )
 
         start_time = datetime.now()
@@ -336,6 +400,8 @@ class SwarmCoordinator:
             hitl_enabled: 是否启用 HITL 问卷（流式路径 True，非流式 False）
         """
         from mediZJ.lgraph.supervisor_graph import build_supervisor_graph
+        if self._tool_registry is None:
+            raise RuntimeError("LangGraph 工具注册中心尚未初始化")
         return build_supervisor_graph(
             self,
             self._tool_registry,
@@ -449,8 +515,10 @@ class SwarmCoordinator:
         }
 
         # LTM fire-and-forget（闲聊模式跳过：寒暄无记忆价值，且省一次 LLM 评估）
-        if not result_state.get("chat_mode"):
-            result["_ltm_save_task"] = asyncio.ensure_future(
+        if getattr(self, "temporary_history", None) is None and not result_state.get("chat_mode"):
+            # 独立上下文避免在请求 Trace 关闭后追加记忆评估内容。
+            task = Context().run(
+                asyncio.create_task,
                 self._save_long_term_memory(
                     session_id=session_id,
                     question=question,
@@ -461,8 +529,11 @@ class SwarmCoordinator:
                         "total_time": result["total_time"],
                         "total_tokens": result["usage"].get("total_tokens", 0),
                     },
-                )
+                ),
             )
+            _pending_memory_saves.add(task)
+            task.add_done_callback(_pending_memory_saves.discard, context=Context())
+            result["_ltm_save_task"] = task
 
         logger.info(
             f"[LangGraph] 处理完成: mode={result['mode']}, "
@@ -475,6 +546,8 @@ class SwarmCoordinator:
 
     def _init_trace(self, trace_id: str):
         """惰性初始化 Trace 收集器"""
+        if self.temporary_history is not None:
+            return None
         try:
             from mediZJ.trace.collector import TraceCollector
             from mediZJ.trace.storage import TraceSqliteStorage
@@ -605,26 +678,34 @@ class SwarmCoordinator:
             logger.warning(f"Memory eval LLM timeout (60s), session={session_id}")
             return None
         except Exception as e:
-            logger.warning(f"Memory eval LLM failed: {e}, session={session_id}")
+            logger.warning("Memory eval LLM failed ({})", type(e).__name__)
             return None
 
-        # 4. 解析 JSON（response_format 已保证合法 JSON 输出）
+        # 4. JSON 合法不保证字段类型正确。
         try:
             result = json.loads(response)
-        except json.JSONDecodeError as e:
-            logger.warning(f"Memory eval JSON parse failed: {e}, session={session_id}")
+        except (TypeError, json.JSONDecodeError):
+            logger.warning("Memory eval did not return JSON")
+            return None
+        if not isinstance(result, dict):
             return None
 
-        # 5. 兼容旧格式（只有 facts / personal_info 字段）
-        if "reusable_facts" not in result and "facts" in result:
-            result["reusable_facts"] = result.pop("facts")
-        # 旧字段名 personal_info → stable_info
-        if "stable_info" not in result and "personal_info" in result:
-            result["stable_info"] = result.pop("personal_info")
-        if "stable_info" not in result:
-            result["stable_info"] = []
-        if "medical_records" not in result:
-            result["medical_records"] = []
+        # 5. 兼容旧字段名，空值和无效评分不能通过质量门槛。
+        score = result.get("score")
+        if isinstance(score, str) and re.fullmatch(r"[0-9]{1,2}", score.strip()):
+            score = int(score)
+        if not isinstance(score, (int, float)) or isinstance(score, bool) or not 0 <= score <= 10:
+            score = 0
+        result["score"] = score
+        result["reusable_facts"] = _memory_rows(
+            result.get("reusable_facts", result.get("facts")), "fact",
+        )
+        result["stable_info"] = _memory_rows(
+            result.get("stable_info", result.get("personal_info")), "key", "value",
+        )
+        result["medical_records"] = _memory_rows(
+            result.get("medical_records"), "date", "description",
+        )
 
         # 6. 将新可复用事实追加到 session metadata
         new_facts = result.get("reusable_facts", [])
@@ -649,20 +730,15 @@ class SwarmCoordinator:
                 # 稳定信息 → 暂存区（score >= 3 才写入，过滤寒暄）
                 if stable_info and score >= 3:
                     self.personal_profile.add_pending(stable_info)
-                    for item in stable_info:
-                        logger.info(f"  [Pending-Info] {item['key']}：{item['value']}")
 
                 # 病史记录 → 暂存区（所有提取到的病史都进暂存区）
                 if medical_records:
                     self.personal_profile.add_pending_records(medical_records)
-                    for rec in medical_records:
-                        logger.info(f"  [Pending-Record] [{rec.get('date', '')}] {rec.get('description', '')}")
 
                 # Mem0 门控
                 if score < 5:
                     logger.info(
-                        f"Memory gate: SKIP Mem0 (score={score}) "
-                        f"reason={eval_result.get('reason', '')} session={session_id}"
+                        f"Memory gate: SKIP Mem0 (score={score}) session={session_id}"
                     )
                     # 打印本轮存储摘要
                     session = self.short_term_memory.get_session(session_id)
@@ -677,8 +753,6 @@ class SwarmCoordinator:
                 reusable_facts = eval_result.get("reusable_facts", [])
                 if reusable_facts:
                     memory_text = "; ".join(f["fact"] for f in reusable_facts)
-                    for f in reusable_facts:
-                        logger.info(f"  [Mem0] [{f.get('category', '')}] {f['fact']}")
                 else:
                     memory_text = f"Q: {question[:200]} A: {answer[:300]}"
                 logger.info(
@@ -688,7 +762,6 @@ class SwarmCoordinator:
             else:
                 memory_text = f"Q: {question[:200]} A: {answer[:300]}"
                 logger.info(f"Memory gate: FALLBACK (LLM eval unavailable) session={session_id}")
-                logger.info(f"  [Mem0] (raw) {memory_text[:100]}...")
 
             await self.long_term_memory.add_session_summary(
                 session_id=session_id,
@@ -715,7 +788,7 @@ class SwarmCoordinator:
                 f"mem0={'PASS' if eval_result else 'FALLBACK'}"
             )
         except Exception as e:
-            logger.error(f"LTM save failed (session={session_id}): {e}")
+            logger.error("LTM save failed ({})", type(e).__name__)
 
     # ===== 会话摘要 =====
 
@@ -724,6 +797,8 @@ class SwarmCoordinator:
         start_time, usage, message_count,
     ):
         """保存单 Agent / Fallback 模式的 SessionSummary"""
+        if self.temporary_history is not None:
+            return
         try:
             end_time = datetime.now()
             summary = SessionSummary.from_single_agent(

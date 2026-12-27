@@ -12,7 +12,7 @@ LangGraph 工具注册中心
 import inspect
 import asyncio
 from typing import Dict, Any, List, Callable, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from loguru import logger
 
 from mediZJ.core.skill_registry import SkillParameter
@@ -40,7 +40,7 @@ class VisibleTool:
         required = []
 
         for param in self.parameters:
-            prop = {
+            prop: Dict[str, Any] = {
                 'type': param.type,
                 'description': param.description
             }
@@ -154,6 +154,12 @@ class ToolRegistry:
 
     # ===== 可见性过滤 =====
 
+    def is_visible(self, tool_name: str, active_skill: Optional[str], agent_id: Optional[str]) -> bool:
+        tool = self._tools.get(tool_name)
+        if not tool or (tool.allowed_agents is not None and agent_id not in tool.allowed_agents):
+            return False
+        return "*" in tool.visible_in or bool(active_skill and active_skill in tool.visible_in)
+
     def get_visible_tools(self, active_skill: Optional[str] = None,
                           agent_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """
@@ -173,11 +179,7 @@ class ToolRegistry:
         """
         visible = []
         for tool in self._tools.values():
-            if "*" in tool.visible_in:
-                if (tool.allowed_agents is None
-                        or agent_id in tool.allowed_agents):
-                    visible.append(tool.to_openai_schema())
-            elif active_skill and active_skill in tool.visible_in:
+            if self.is_visible(tool.name, active_skill, agent_id):
                 visible.append(tool.to_openai_schema())
 
         logger.debug(
@@ -230,19 +232,18 @@ class ToolRegistry:
             return {"success": False, "error": error_msg}
 
         try:
-            logger.debug(f"[ToolRegistry] executing: {tool_name}({kwargs})")
+            logger.debug(f"[ToolRegistry] executing: {tool_name}")
 
             if inspect.iscoroutinefunction(tool.func):
                 result = await tool.func(**kwargs)
             else:
-                loop = asyncio.get_event_loop()
-                result = await loop.run_in_executor(None, lambda: tool.func(**kwargs))
+                result = await asyncio.to_thread(tool.func, **kwargs)
 
             logger.debug(f"[ToolRegistry] {tool_name} completed")
             return result
 
         except Exception as e:
-            error_msg = f"Tool execution failed: {tool_name} - {str(e)}"
+            error_msg = f"Tool execution failed: {tool_name} ({type(e).__name__})"
             logger.error(f"[ToolRegistry] {error_msg}")
             return {"success": False, "error": error_msg, "tool": tool_name}
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useChatStore } from '../stores/chat'
@@ -11,6 +11,7 @@ import {
   updateMedicalRecords,
 } from '../api/personal'
 import type { PersonalInfoItem, PendingItem, MedicalRecord } from '../api/personal'
+import { requestMessage } from '../composables/useLatestRequest'
 import TaskHistory from '../components/tasks/TaskHistory.vue'
 
 const auth = useAuthStore()
@@ -18,7 +19,7 @@ const chatStore = useChatStore()
 const router = useRouter()
 
 async function handleLogout() {
-  await auth.logout()
+  if (!(await auth.logout())) return
   chatStore.clearChat()
   items.value = []
   pendingItems.value = []
@@ -31,7 +32,15 @@ const items = ref<PersonalInfoItem[]>([])
 const pendingItems = ref<PendingItem[]>([])
 const medicalRecords = ref<MedicalRecord[]>([])
 const loading = ref(false)
+const ready = ref(false)
 const saving = ref(false)
+let savedTimer: ReturnType<typeof setTimeout> | undefined
+function markSaved() {
+  clearTimeout(savedTimer)
+  saved.value = true
+  savedTimer = setTimeout(() => (saved.value = false), 2000)
+}
+onBeforeUnmount(() => clearTimeout(savedTimer))
 const saved = ref(false)
 const error = ref<string | null>(null)
 
@@ -54,14 +63,16 @@ const pendingCount = computed(() => pendingItems.value.length)
 // ========== 加载数据 ==========
 async function loadInfo() {
   loading.value = true
+  ready.value = false
   error.value = null
   try {
     const data = await getPersonalInfo()
     items.value = data.items || []
     pendingItems.value = data.pending_items || []
     medicalRecords.value = data.medical_records || []
-  } catch (e: any) {
-    error.value = e?.response?.data?.detail || '加载失败'
+    ready.value = true
+  } catch (e: unknown) {
+    error.value = requestMessage(e, '加载失败')
     items.value = []
     pendingItems.value = []
     medicalRecords.value = []
@@ -72,6 +83,14 @@ async function loadInfo() {
 
 // ========== 个人信息编辑 ==========
 async function saveInfo() {
+  if (!ready.value || saving.value) return
+  if (newKey.value.trim() || newValue.value.trim()) {
+    if (!newKey.value.trim() || !newValue.value.trim()) {
+      error.value = '请补全新增字段的名称和值'
+      return
+    }
+    addItem()
+  }
   saving.value = true
   error.value = null
   saved.value = false
@@ -79,17 +98,16 @@ async function saveInfo() {
     const data = await updatePersonalInfo(items.value)
     items.value = data.items || []
     editing.value = false
-    saved.value = true
-    setTimeout(() => (saved.value = false), 2000)
-  } catch (e: any) {
-    error.value = e?.response?.data?.detail || '保存失败'
+    markSaved()
+  } catch (e: unknown) {
+    error.value = requestMessage(e, '保存失败')
   } finally {
     saving.value = false
   }
 }
 
 function addItem() {
-  if (!newKey.value.trim()) return
+  if (saving.value || !newKey.value.trim() || !newValue.value.trim()) return
   items.value.push({ key: newKey.value.trim(), value: newValue.value.trim() })
   newKey.value = ''
   newValue.value = ''
@@ -106,25 +124,23 @@ function startEdit() {
 
 function cancelEdit() {
   editing.value = false
-  loadInfo()
+  newKey.value = ''
+  newValue.value = ''
+  void loadInfo()
 }
 
 // ========== 待确认操作 ==========
-async function handleConfirm(item: PendingItem) {
+async function resolvePending(item: PendingItem, action: typeof confirmPending) {
+  if (!ready.value || saving.value || editing.value || editingRecords.value) return
+  saving.value = true
+  error.value = null
   try {
-    await confirmPending(item.key, item.value)
+    await action(item.key, item.value, item.record_date)
     await loadInfo()
-  } catch (e: any) {
-    error.value = e?.response?.data?.detail || '确认失败'
-  }
-}
-
-async function handleDismiss(item: PendingItem) {
-  try {
-    await dismissPending(item.key, item.value)
-    await loadInfo()
-  } catch (e: any) {
-    error.value = e?.response?.data?.detail || '丢弃失败'
+  } catch (e: unknown) {
+    error.value = requestMessage(e, '操作失败，请稍后重试')
+  } finally {
+    saving.value = false
   }
 }
 
@@ -139,6 +155,10 @@ function addRecord() {
     medication: newRecordMedication.value.trim(),
     outcome: newRecordOutcome.value.trim(),
   })
+  clearRecordDraft()
+}
+
+function clearRecordDraft() {
   newRecordDate.value = ''
   newRecordDesc.value = ''
   newRecordSymptoms.value = ''
@@ -157,19 +177,36 @@ function startEditRecords() {
 
 function cancelEditRecords() {
   editingRecords.value = false
-  loadInfo()
+  clearRecordDraft()
+  void loadInfo()
 }
 
 async function saveRecords() {
+  if (!ready.value || saving.value) return
+  if (
+    [
+      newRecordDate,
+      newRecordDesc,
+      newRecordSymptoms,
+      newRecordDuration,
+      newRecordMedication,
+      newRecordOutcome,
+    ].some((field) => field.value.trim())
+  ) {
+    if (!newRecordDate.value.trim() || !newRecordDesc.value.trim()) {
+      error.value = '请补全新增病史的日期和描述'
+      return
+    }
+    addRecord()
+  }
   saving.value = true
   error.value = null
   try {
     await updateMedicalRecords(medicalRecords.value)
     editingRecords.value = false
-    saved.value = true
-    setTimeout(() => (saved.value = false), 2000)
-  } catch (e: any) {
-    error.value = e?.response?.data?.detail || '保存失败'
+    markSaved()
+  } catch (e: unknown) {
+    error.value = requestMessage(e, '保存失败')
   } finally {
     saving.value = false
   }
@@ -207,12 +244,14 @@ onMounted(async () => {
             </div>
           </div>
           <button
+            :disabled="auth.loading"
             @click="handleLogout"
             class="px-3 py-1.5 text-sm text-slate-600 bg-slate-100 rounded-lg hover:bg-slate-200 transition"
           >
             退出登录
           </button>
         </section>
+        <p v-if="auth.error" role="alert" class="mt-2 text-xs text-red-700">{{ auth.error }}</p>
         <!-- 错误提示 -->
         <TaskHistory />
 
@@ -222,6 +261,9 @@ onMounted(async () => {
           class="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700"
         >
           {{ error }}
+          <button v-if="!editing && !editingRecords" @click="loadInfo" class="ml-2 underline">
+            刷新档案
+          </button>
         </div>
         <!-- 保存成功 -->
         <div
@@ -234,7 +276,7 @@ onMounted(async () => {
         <!-- 加载中 -->
         <div v-if="loading" class="text-center py-16 text-slate-400 text-sm">加载中...</div>
 
-        <template v-else>
+        <template v-else-if="ready">
           <!-- ========== 区域 1：个人信息 ========== -->
           <section>
             <div class="mb-4 flex items-start justify-between gap-3">
@@ -247,6 +289,7 @@ onMounted(async () => {
               <div class="flex gap-2">
                 <button
                   v-if="!editing"
+                  :disabled="saving || editingRecords"
                   @click="startEdit"
                   class="shrink-0 whitespace-nowrap px-4 py-2 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition"
                 >
@@ -261,6 +304,7 @@ onMounted(async () => {
                     {{ saving ? '保存中...' : '保存' }}
                   </button>
                   <button
+                    :disabled="saving"
                     @click="cancelEdit"
                     class="px-4 py-2 text-sm bg-slate-200 text-slate-600 rounded-lg hover:bg-slate-300 transition"
                   >
@@ -281,10 +325,10 @@ onMounted(async () => {
                 class="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100"
               >
                 <div v-for="item in items" :key="item.key" class="flex items-center px-5 py-3.5">
-                  <span class="w-24 text-sm font-medium text-slate-600 shrink-0">{{
+                  <span class="w-24 break-all text-sm font-medium text-slate-600 shrink-0">{{
                     item.key
                   }}</span>
-                  <span class="text-sm text-slate-800">{{ item.value }}</span>
+                  <span class="min-w-0 break-all text-sm text-slate-800">{{ item.value }}</span>
                 </div>
               </div>
             </div>
@@ -297,16 +341,19 @@ onMounted(async () => {
                 class="flex items-center gap-3 bg-white border border-slate-200 rounded-lg px-4 py-3"
               >
                 <input
+                  :disabled="saving"
                   v-model="item.key"
                   placeholder="字段名（如：年龄）"
-                  class="w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  class="min-w-0 w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
                 <input
+                  :disabled="saving"
                   v-model="item.value"
                   placeholder="值（如：28岁）"
-                  class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
                 <button
+                  :disabled="saving"
                   @click="removeItem(index)"
                   class="p-1.5 text-slate-400 hover:text-red-500 transition"
                   title="删除"
@@ -325,20 +372,22 @@ onMounted(async () => {
                 class="flex items-center gap-3 bg-slate-50 border border-dashed border-slate-300 rounded-lg px-4 py-3"
               >
                 <input
+                  :disabled="saving"
                   v-model="newKey"
                   placeholder="字段名（如：过敏史）"
-                  class="w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  class="min-w-0 w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   @keydown.enter="addItem"
                 />
                 <input
+                  :disabled="saving"
                   v-model="newValue"
                   placeholder="值（如：青霉素过敏）"
-                  class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   @keydown.enter="addItem"
                 />
                 <button
                   @click="addItem"
-                  :disabled="!newKey.trim()"
+                  :disabled="saving || !newKey.trim() || !newValue.trim()"
                   class="p-1.5 text-blue-500 hover:text-blue-700 disabled:text-slate-300 transition"
                   title="添加"
                 >
@@ -369,7 +418,7 @@ onMounted(async () => {
             <div class="space-y-2">
               <div
                 v-for="item in pendingItems"
-                :key="`${item.key}-${item.value}`"
+                :key="`${item.key}-${item.value}-${item.record_date}`"
                 class="bg-white border border-slate-200 rounded-lg px-4 py-3"
               >
                 <!-- 病史类型 -->
@@ -399,13 +448,15 @@ onMounted(async () => {
                   </div>
                   <div class="flex gap-2 ml-3 shrink-0">
                     <button
-                      @click="handleConfirm(item)"
+                      :disabled="saving || editing || editingRecords"
+                      @click="resolvePending(item, confirmPending)"
                       class="px-3 py-1.5 text-xs bg-green-500 text-white rounded-lg hover:bg-green-600 transition"
                     >
                       确认
                     </button>
                     <button
-                      @click="handleDismiss(item)"
+                      :disabled="saving || editing || editingRecords"
+                      @click="resolvePending(item, dismissPending)"
                       class="px-3 py-1.5 text-xs bg-slate-200 text-slate-600 rounded-lg hover:bg-slate-300 transition"
                     >
                       丢弃
@@ -417,7 +468,7 @@ onMounted(async () => {
                   <div class="flex-1">
                     <div class="flex items-center gap-2">
                       <span class="text-sm font-medium text-slate-600">{{ item.key }}：</span>
-                      <span class="text-sm text-slate-800">{{ item.value }}</span>
+                      <span class="min-w-0 break-all text-sm text-slate-800">{{ item.value }}</span>
                       <span
                         :class="['px-1.5 py-0.5 text-xs rounded', confidenceClass(item.confidence)]"
                       >
@@ -428,13 +479,15 @@ onMounted(async () => {
                   </div>
                   <div class="flex gap-2 ml-3">
                     <button
-                      @click="handleConfirm(item)"
+                      :disabled="saving || editing || editingRecords"
+                      @click="resolvePending(item, confirmPending)"
                       class="px-3 py-1.5 text-xs bg-green-500 text-white rounded-lg hover:bg-green-600 transition"
                     >
                       确认
                     </button>
                     <button
-                      @click="handleDismiss(item)"
+                      :disabled="saving || editing || editingRecords"
+                      @click="resolvePending(item, dismissPending)"
                       class="px-3 py-1.5 text-xs bg-slate-200 text-slate-600 rounded-lg hover:bg-slate-300 transition"
                     >
                       丢弃
@@ -455,6 +508,7 @@ onMounted(async () => {
               <div class="flex gap-2">
                 <button
                   v-if="!editingRecords"
+                  :disabled="saving || editing"
                   @click="startEditRecords"
                   class="shrink-0 whitespace-nowrap px-4 py-2 text-sm bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition"
                 >
@@ -469,6 +523,7 @@ onMounted(async () => {
                     {{ saving ? '保存中...' : '保存' }}
                   </button>
                   <button
+                    :disabled="saving"
                     @click="cancelEditRecords"
                     class="px-4 py-2 text-sm bg-slate-200 text-slate-600 rounded-lg hover:bg-slate-300 transition"
                   >
@@ -527,16 +582,19 @@ onMounted(async () => {
               >
                 <div class="flex items-center gap-2">
                   <input
+                    :disabled="saving"
                     v-model="record.date"
                     placeholder="年月（如：2025-05）"
-                    class="w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <input
+                    :disabled="saving"
                     v-model="record.description"
                     placeholder="病名（如：感冒）"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <button
+                    :disabled="saving"
                     @click="removeRecord(index)"
                     class="p-1.5 text-slate-400 hover:text-red-500 transition"
                     title="删除"
@@ -553,25 +611,28 @@ onMounted(async () => {
                 </div>
                 <div class="flex items-center gap-2">
                   <input
+                    :disabled="saving"
                     v-model="record.symptoms"
                     placeholder="症状"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <input
+                    :disabled="saving"
                     v-model="record.medication"
                     placeholder="用药"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
                 <div class="flex items-center gap-2">
                   <input
+                    :disabled="saving"
                     v-model="record.duration"
                     placeholder="持续时间"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <select
                     v-model="record.outcome"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   >
                     <option value="">转归状态</option>
                     <option value="已康复">已康复</option>
@@ -588,19 +649,21 @@ onMounted(async () => {
               >
                 <div class="flex items-center gap-2">
                   <input
+                    :disabled="saving"
                     v-model="newRecordDate"
                     placeholder="年月（如：2025-05）"
-                    class="w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 w-28 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <input
+                    :disabled="saving"
                     v-model="newRecordDesc"
                     placeholder="病名（如：感冒）"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                     @keydown.enter="addRecord"
                   />
                   <button
                     @click="addRecord"
-                    :disabled="!newRecordDate.trim() || !newRecordDesc.trim()"
+                    :disabled="saving || !newRecordDate.trim() || !newRecordDesc.trim()"
                     class="p-1.5 text-blue-500 hover:text-blue-700 disabled:text-slate-300 transition"
                     title="添加"
                   >
@@ -616,14 +679,30 @@ onMounted(async () => {
                 </div>
                 <div class="flex items-center gap-2">
                   <input
+                    :disabled="saving"
                     v-model="newRecordSymptoms"
                     placeholder="症状"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <input
+                    :disabled="saving"
                     v-model="newRecordMedication"
                     placeholder="用药"
-                    class="flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    class="min-w-0 flex-1 px-2 py-1.5 text-sm border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+                <div class="flex items-center gap-2">
+                  <input
+                    :disabled="saving"
+                    v-model="newRecordDuration"
+                    placeholder="持续时间"
+                    class="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1.5 text-sm"
+                  />
+                  <input
+                    :disabled="saving"
+                    v-model="newRecordOutcome"
+                    placeholder="转归"
+                    class="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1.5 text-sm"
                   />
                 </div>
               </div>

@@ -28,6 +28,9 @@ class _FakeClient:
     def __init__(self, hits):
         self._hits = hits
 
+    def query(self, **kwargs):
+        return [{"id": 1}]
+
     def hybrid_search(self, **kwargs):
         return [self._hits]
 
@@ -90,6 +93,31 @@ class TestRRFNormalization:
         assert [d["metadata"]["doc_id"] for d in docs] == ["high", "low"]
 
 
+def test_empty_category_skips_embedding_and_hybrid_search(monkeypatch):
+    kb = _make_kb([], QV)
+
+    def no_matches(**kwargs):
+        assert kwargs["filter"] == 'doc_type == "missing"'
+        assert kwargs["limit"] == 1
+        return []
+
+    monkeypatch.setattr(kb.milvus_client, "query", no_matches)
+    monkeypatch.setattr(kb.embedding_model, "encode", lambda *a, **kw: pytest.fail("encoded"))
+    assert kb.search("q", filter_type="missing") == []
+
+
+def test_query_error_does_not_look_like_empty_collection(monkeypatch):
+    kb = _make_kb([], QV)
+
+    def unavailable(**kwargs):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(kb.milvus_client, "query", unavailable)
+    with pytest.raises(RuntimeError, match="知识库检索暂不可用") as exc:
+        kb.search("q")
+    assert isinstance(exc.value.__cause__, OSError)
+
+
 class TestRelevanceGate:
     def test_irrelevant_doc_filtered_out(self):
         hits = [_make_hit("rheumatoid", 0.0164, IRRELEVANT)]
@@ -124,3 +152,40 @@ class TestRelevanceGate:
         monkeypatch.setattr(kb_mod, "_DEFAULT_MIN_RELEVANCE", 0.95)
         hits = [_make_hit("d1", 0.0164, RELEVANT)]  # cos 0.90 < 0.95
         assert _make_kb(hits, QV).search("q", top_k=1) == []
+
+
+@pytest.mark.parametrize("size,overlap", [(0, 0), (3, 3), (4, 6), (10, -1)])
+def test_chunk_progress_is_required(size, overlap):
+    with pytest.raises(ValueError):
+        MedicalKnowledgeBase._chunk_text("内容", size, overlap)
+
+
+def test_last_chunk_must_include_new_content():
+    assert MedicalKnowledgeBase._chunk_text("abcdefghij", 6, 2) == ["abcdef", "efghij"]
+    assert MedicalKnowledgeBase._chunk_text("abcdefg", 6, 2) == ["abcdef", "efg"]
+
+
+def test_append_indexes_full_document_including_tail():
+    from unittest.mock import MagicMock
+
+    kb = _make_kb([], QV)
+    kb.milvus_client = MagicMock()
+    kb.milvus_client.insert.return_value = {"ids": [11, 12]}
+    kb.entity_index = MagicMock()
+    kb.embedding_model = MagicMock()
+    kb.embedding_model.encode.side_effect = lambda texts, **kw: np.ones((len(texts), 3))
+    text = "1" * 128 + "只在末段出现的术语"
+    assert kb.add_documents([{"id": "sample", "content": text}], chunk_size=128) == 2
+    kb.entity_index.add_document.assert_called_once_with("sample", text)
+    entries = kb.milvus_client.insert.call_args[0][1]
+    assert all(row["total_chunks"] == 2 for row in entries)
+    assert entries[-1]["text"].endswith("只在末段出现的术语")
+
+
+def test_unavailable_kb_does_not_masquerade_as_no_matches(monkeypatch):
+    from unittest.mock import Mock
+
+    kb = _make_kb([], QV)
+    monkeypatch.setattr(kb, "_hybrid_search", Mock(side_effect=RuntimeError("offline")))
+    with pytest.raises(RuntimeError, match="暂不可用"):
+        kb.search("测试")

@@ -5,8 +5,8 @@ import { useSSE } from '../useSSE'
  * 模拟 useSSE 的核心流解析逻辑（不涉及 fetch）
  * 验证换行分隔 JSON 解析的正确性
  */
-function parseSSEBuffer(buffer: string): Array<{ event: string; data: any }> {
-  const results: Array<{ event: string; data: any }> = []
+function parseSSEBuffer(buffer: string): Array<{ event: string; data: Record<string, unknown> }> {
+  const results: Array<{ event: string; data: Record<string, unknown> }> = []
   const lines = buffer.split('\n')
   for (const line of lines) {
     const trimmed = line.trim()

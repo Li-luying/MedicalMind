@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { uploadImage, validateImage } from '../../api/image'
+
+import { effortOptions, type ReasoningEffort } from '../../utils/reasoningEffort'
+
+const effort = defineModel<ReasoningEffort>('effort', { default: 'high' })
+const effortHint = computed(() => effortOptions.find((item) => item.value === effort.value)?.hint)
 
 const emit = defineEmits<{
   send: [question: string, images?: string[]]
@@ -31,7 +36,13 @@ const imageInputRef = ref<HTMLInputElement | null>(null)
 const dragOver = ref(false)
 
 const hasImages = computed(() => selectedImages.value.length > 0)
-const anyImagesReady = computed(() => selectedImages.value.some((img) => img.url && !img.uploading))
+const canSend = computed(
+  () =>
+    !props.disabled &&
+    (!!input.value.trim() || hasImages.value) &&
+    selectedImages.value.every((img) => img.url && !img.uploading && !img.error),
+)
+const imageError = computed(() => selectedImages.value.find((image) => image.error)?.error)
 
 function triggerImageSelect() {
   imageInputRef.value?.click()
@@ -45,9 +56,8 @@ function handleImageSelect(e: Event) {
   }
 }
 
-function handlePaste(e: Event) {
-  const clipboardData = Reflect.get(e, 'clipboardData') as
-    { items?: ArrayLike<{ type: string; getAsFile: () => File | null }> } | undefined
+function handlePaste(e: ClipboardEvent) {
+  const clipboardData = e.clipboardData
   const items = clipboardData?.items
   if (!items) return
   const imageFiles: File[] = []
@@ -73,6 +83,7 @@ function handleDrop(e: DragEvent) {
 }
 
 function addImages(files: File[]) {
+  if (props.disabled) return
   for (const file of files) {
     // 限制最多 5 张
     if (selectedImages.value.length >= 5) break
@@ -104,26 +115,31 @@ function removeImage(index: number) {
   selectedImages.value.splice(index, 1)
 }
 
-function handleSend() {
-  const q = input.value.trim()
-  if (!q && !hasImages.value) return
-  // 全部上传中都阻塞
-  if (hasImages.value && !anyImagesReady.value) return
-
-  // 只发送成功上传的图片，过滤失败和上传中的
-  const urls = selectedImages.value
-    .filter((img) => img.url && !img.uploading)
-    .map((img) => img.url!)
-  emit('send', q || '请帮我分析这张图片', urls.length > 0 ? urls : undefined)
-
-  input.value = ''
-  for (const img of selectedImages.value) {
-    URL.revokeObjectURL(img.preview)
-  }
+function clearImages() {
+  for (const img of selectedImages.value) URL.revokeObjectURL(img.preview)
   selectedImages.value = []
 }
 
+onBeforeUnmount(clearImages)
+
+function reset() {
+  input.value = ''
+  clearImages()
+}
+
+defineExpose({ reset })
+
+function handleSend() {
+  if (!canSend.value) return
+  const q = input.value.trim()
+  const urls = selectedImages.value.map((item) => item.url!)
+  emit('send', q || '请帮我分析这张图片', urls.length > 0 ? urls : undefined)
+
+  reset()
+}
+
 function handleKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     handleSend()
@@ -133,17 +149,20 @@ function handleKeydown(e: KeyboardEvent) {
 
 <template>
   <div
-    class="relative rounded-t-2xl border border-slate-200/80 bg-white p-3 shadow-design-md sm:p-4"
+    class="composer relative min-w-0 rounded-t-2xl border border-slate-200/80 bg-white px-3 py-2.5 shadow-design-md lg:p-4"
     @dragover.prevent="dragOver = true"
     @dragleave.prevent="dragOver = false"
     @drop.prevent="handleDrop"
   >
+    <p v-if="imageError" class="mx-auto mb-1 max-w-3xl text-xs text-red-700" role="alert">
+      {{ imageError }}，请移除失败的图片后重试。
+    </p>
     <!-- 图片预览区 -->
-    <div v-if="hasImages" class="mb-3 flex max-w-3xl flex-wrap gap-2 mx-auto">
+    <div v-if="hasImages" class="mb-2 flex max-w-3xl overflow-x-auto gap-2 mx-auto lg:mb-3">
       <div
         v-for="(img, idx) in selectedImages"
-        :key="idx"
-        class="relative w-16 h-16 rounded-lg border border-slate-200 overflow-hidden shrink-0 group"
+        :key="img.preview"
+        class="image-preview relative size-16 rounded-lg border border-slate-200 overflow-hidden shrink-0"
       >
         <img :src="img.preview" class="w-full h-full object-cover" alt="预览" />
         <!-- 上传中遮罩 -->
@@ -178,10 +197,10 @@ function handleKeydown(e: KeyboardEvent) {
         <!-- 删除按钮 -->
         <button
           @click="removeImage(idx)"
-          class="absolute top-0.5 right-0.5 hidden h-4 w-4 items-center justify-center rounded-full bg-black/50 text-white group-hover:flex focus:flex hover:bg-black/70 transition"
+          class="absolute top-0.5 right-0.5 flex size-7 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/80 transition"
           title="移除图片"
         >
-          <svg class="w-2.5 h-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="size-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -193,13 +212,57 @@ function handleKeydown(e: KeyboardEvent) {
       </div>
     </div>
 
+    <div class="effort-bar mx-auto mb-2 flex max-w-3xl items-center gap-2">
+      <label
+        class="relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-blue-100 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 focus-within:ring-2 focus-within:ring-blue-400"
+      >
+        <svg
+          aria-hidden="true"
+          class="size-4"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+          stroke-linecap="round"
+        >
+          <path d="M3 7h4m4 0h10M3 17h10m4 0h4" />
+          <circle cx="9" cy="7" r="2.5" />
+          <circle cx="15" cy="17" r="2.5" />
+        </svg>
+        <span>推理强度</span>
+        <span class="font-semibold">{{
+          effortOptions.find((item) => item.value === effort)?.label
+        }}</span>
+        <svg
+          aria-hidden="true"
+          class="size-3"
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+        >
+          <path d="m2 4 4 4 4-4" />
+        </svg>
+        <select
+          v-model="effort"
+          aria-label="推理强度"
+          :disabled="disabled"
+          class="absolute inset-0 h-full w-full cursor-pointer text-base opacity-0 disabled:cursor-not-allowed"
+        >
+          <option v-for="item in effortOptions" :key="item.value" :value="item.value">
+            {{ item.label }}{{ item.value === 'high' ? '（默认）' : '' }}
+          </option>
+        </select>
+      </label>
+      <span class="min-w-0 truncate text-xs text-slate-500">{{ effortHint }}</span>
+    </div>
     <!-- 输入区域 -->
-    <div class="flex max-w-3xl items-end gap-2.5 mx-auto sm:gap-3">
+    <div class="flex min-w-0 max-w-3xl items-end gap-2 mx-auto sm:gap-3">
       <!-- 图片选择按钮 -->
       <button
         @click="triggerImageSelect"
         :disabled="disabled"
-        class="shrink-0 w-10 h-10 rounded-xl border border-slate-300 text-slate-500 flex items-center justify-center hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600 disabled:opacity-50 transition"
+        class="shrink-0 size-11 rounded-xl border border-slate-300 text-slate-500 flex items-center justify-center hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600 disabled:opacity-50 transition"
         title="添加图片"
       >
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -226,15 +289,17 @@ function handleKeydown(e: KeyboardEvent) {
         @keydown="handleKeydown"
         @paste="handlePaste"
         :disabled="disabled"
-        placeholder="咨询健康知识、用药或生活方式...（支持粘贴图片）"
+        aria-label="咨询内容"
+        placeholder="请输入健康问题…"
+        enterkeyhint="send"
         rows="1"
-        class="min-h-[44px] max-h-32 flex-1 resize-none rounded-xl border border-slate-300 px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-slate-100 disabled:cursor-not-allowed"
+        class="min-w-0 min-h-11 max-h-28 flex-1 field-sizing-content resize-none rounded-xl border border-slate-300 px-3 py-2 text-base leading-6 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-slate-100 disabled:cursor-not-allowed"
       />
 
       <button
         @click="handleSend"
-        :disabled="disabled || (!input.trim() && !hasImages) || (hasImages && !anyImagesReady)"
-        class="shrink-0 w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-blue-500 text-white flex items-center justify-center shadow-design-sm hover:from-blue-500 hover:to-blue-400 hover:shadow-design-md disabled:from-slate-300 disabled:to-slate-300 disabled:shadow-none disabled:cursor-not-allowed transition-all"
+        :disabled="!canSend"
+        class="shrink-0 size-11 rounded-xl bg-gradient-to-br from-blue-600 to-blue-500 text-white flex items-center justify-center shadow-design-sm hover:from-blue-500 hover:to-blue-400 hover:shadow-design-md disabled:from-slate-300 disabled:to-slate-300 disabled:shadow-none disabled:cursor-not-allowed transition-all"
         title="发送"
       >
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -257,3 +322,22 @@ function handleKeydown(e: KeyboardEvent) {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 横屏键盘弹出后，预览和多行草稿也要给发送按钮留出空间。 */
+@container conversation (max-height: 230px) {
+  .composer {
+    padding-block: 4px;
+  }
+  .effort-bar {
+    margin-bottom: 2px;
+  }
+  .image-preview {
+    width: 40px;
+    height: 40px;
+  }
+  textarea {
+    max-height: clamp(44px, 100cqh - 118px, 68px);
+  }
+}
+</style>

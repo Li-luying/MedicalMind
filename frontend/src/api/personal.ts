@@ -44,13 +44,13 @@ export async function updatePersonalInfo(items: PersonalInfoItem[]): Promise<Per
   return data
 }
 
-export async function confirmPending(key: string, value: string) {
-  const { data } = await api.post('/personal/pending/confirm', { key, value })
+export async function confirmPending(key: string, value: string, record_date = '') {
+  const { data } = await api.post('/personal/pending/confirm', { key, value, record_date })
   return data
 }
 
-export async function dismissPending(key: string, value: string) {
-  const { data } = await api.post('/personal/pending/dismiss', { key, value })
+export async function dismissPending(key: string, value: string, record_date = '') {
+  const { data } = await api.post('/personal/pending/dismiss', { key, value, record_date })
   return data
 }
 

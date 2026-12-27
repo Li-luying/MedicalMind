@@ -16,7 +16,7 @@ if ! docker compose version >/dev/null 2>&1; then
 fi
 
 if [[ ! -f .env ]]; then
-  echo "未找到 .env，请先执行：cp .env.example .env，并填写 LLM_API_KEY。" >&2
+  echo "未找到 .env，请复制 .env.example 并按 README 配置模型和登录账号。" >&2
   exit 1
 fi
 
@@ -46,6 +46,6 @@ backend_port="$(host_port backend 8000)"
 echo
 echo "MedicalMind 正在启动："
 echo "  Web:    http://localhost:${frontend_port}"
-echo "  API:    http://localhost:${backend_port}/docs"
+echo "  API:    http://localhost:${backend_port}"
 echo "  状态:   docker compose ps"
 echo "  日志:   docker compose logs -f backend frontend"

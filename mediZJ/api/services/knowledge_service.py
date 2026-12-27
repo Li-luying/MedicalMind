@@ -2,10 +2,10 @@
 import hashlib
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 from loguru import logger
 
-from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
+from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase, join_document_chunks
 from mediZJ.api.models.knowledge import (
     KnowledgeItem, KnowledgeTypeInfo,
     DocumentSummary, DocumentListResponse,
@@ -97,7 +97,7 @@ def search_knowledge(
             for r in results
         ]
     except Exception as e:
-        logger.error(f"Knowledge search error: {e}")
+        logger.error("Knowledge search error ({})", type(e).__name__)
         raise KnowledgeUnavailableError("知识库暂时不可用，请稍后重试") from e
 
 
@@ -179,17 +179,13 @@ def search_knowledge_for_user(
 
 
 def get_document_preview(doc_id: str) -> KnowledgeDocumentPreview:
-    chunks = get_document_chunks(doc_id)
-    if not chunks.chunks:
-        raise LookupError(doc_id)
-    metadata: Dict[str, Any] = {}
     try:
-        kb = MedicalKnowledgeBase()
-        raw_chunks = kb.get_document_chunks(doc_id)
-        if raw_chunks:
-            metadata = raw_chunks[0].get("metadata", {})
+        raw_chunks = MedicalKnowledgeBase().get_document_chunks(doc_id)
     except Exception as exc:
         raise KnowledgeUnavailableError("知识库暂时不可用，请稍后重试") from exc
+    if not raw_chunks:
+        raise LookupError(doc_id)
+    metadata = raw_chunks[0].get("metadata", {})
     return KnowledgeDocumentPreview(
         doc_id=doc_id,
         title=metadata.get("filename") or metadata.get("disease") or doc_id,
@@ -200,7 +196,7 @@ def get_document_preview(doc_id: str) -> KnowledgeDocumentPreview:
         published_at=metadata.get("published_at"),
         reviewed_at=metadata.get("reviewed_at"),
         applicable_population=metadata.get("applicable_population"),
-        content="\n".join(chunk.content for chunk in chunks.chunks),
+        content=join_document_chunks(raw_chunks),
     )
 
 
@@ -214,13 +210,13 @@ def get_consumer_knowledge_categories() -> List[KnowledgeTypeInfo]:
     return CONSUMER_KNOWLEDGE_CATEGORIES
 
 
-def get_knowledge_base_size() -> int:
-    """获取知识库文档数量"""
+def get_knowledge_base_size() -> Optional[int]:
+    """离线时返回空值，区别于正常的空库。"""
     try:
-        kb = MedicalKnowledgeBase()
-        return kb.count_documents()
+        return MedicalKnowledgeBase().count_documents()
     except Exception:
-        return 0
+        logger.warning("Knowledge base size temporarily unavailable")
+        return None
 
 
 def list_all_documents() -> DocumentListResponse:
@@ -236,7 +232,7 @@ def get_document_chunks(doc_id: str) -> DocumentChunksResponse:
     kb = MedicalKnowledgeBase()
     chunks = kb.get_document_chunks(doc_id)
     details = [ChunkDetail(**c) for c in chunks]
-    return DocumentChunksResponse(doc_id=doc_id, chunks=details, total=len(details))
+    return DocumentChunksResponse(doc_id=doc_id, chunks=details, content=join_document_chunks(chunks), total=len(details))
 
 
 def delete_document(doc_id: str) -> DocumentDeleteResponse:
@@ -264,8 +260,8 @@ def upload_document(
 
     kb = MedicalKnowledgeBase()
 
-    if kb.document_exists_by_hash(content_hash):
-        raise ValueError(f"内容相同的文档已存在: {filename}")
+    if len(doc_id.encode("utf-8")) > 256 or len(doc_type.encode("utf-8")) > 64:
+        raise ValueError("文件名或文档类型过长，请缩短后重试")
 
     metadata = {
         "type": doc_type,
@@ -279,7 +275,7 @@ def upload_document(
         "applicable_population": applicable_population or "",
     }
     doc = {"id": doc_id, "content": content, "metadata": metadata}
-    chunks_added = kb.add_documents([doc])
+    chunks_added = kb.add_unique_document(doc)
 
     return DocumentUploadResponse(
         doc_id=doc_id,
@@ -305,20 +301,14 @@ def update_document(
 
     existing = kb.get_document_chunks(doc_id)
     if not existing:
-        raise ValueError(f"Document not found: {doc_id}")
-
-    # 从已有 chunk 获取原始元数据
-    old_meta_row = kb.milvus_client.query(
-        collection_name=kb.collection_name,
-        filter=f'doc_id == "{doc_id}"',
-        output_fields=["doc_type", "disease", "source", "filename", "version",
-                       "published_at", "reviewed_at", "applicable_population"],
-        limit=1
-    )
-    old_meta = old_meta_row[0] if old_meta_row else {}
+        raise LookupError(doc_id)
+    if not content.strip():
+        raise ValueError("文档内容不能为空")
+    old_meta = existing[0]["metadata"]
 
     metadata = {
-        "type": doc_type or old_meta.get("doc_type", "general"),
+        "type": doc_type or old_meta.get("type", "general"),
+        "content_hash": hashlib.md5(content.encode("utf-8")).hexdigest(),
         "disease": disease or old_meta.get("disease", ""),
         "source": source or old_meta.get("source", "用户上传"),
         "filename": old_meta.get("filename", ""),

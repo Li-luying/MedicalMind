@@ -18,6 +18,7 @@ from mediZJ.api.models.task import (
 from mediZJ.api.routers.tasks import get_task_service
 from mediZJ.api.services.task_service import TaskService
 from mediZJ.memory.session_db import SessionDB
+from tests.test_api.auth_helpers import login_payload
 
 
 @pytest.fixture
@@ -68,19 +69,19 @@ def test_task_api_isolates_users(task_db, monkeypatch):
     app.dependency_overrides[get_task_service] = lambda: service
 
     with TestClient(app) as alice:
-        alice.post("/api/auth/login", json={"username": "alice-task"})
+        alice.post("/api/auth/login", json=login_payload("alice-task"))
         created = alice.post("/api/tasks", json={"task_type": "triage"})
         assert created.status_code == 201
         task_id = created.json()["task_id"]
 
         alice.post("/api/auth/logout")
-        alice.post("/api/auth/login", json={"username": "bob-task"})
+        alice.post("/api/auth/login", json=login_payload("bob-task"))
         assert alice.get(f"/api/tasks/{task_id}").status_code == 404
         assert alice.post(f"/api/tasks/{task_id}/cancel").status_code == 404
         assert alice.delete(f"/api/tasks/{task_id}").status_code == 404
 
         alice.post("/api/auth/logout")
-        alice.post("/api/auth/login", json={"username": "alice-task"})
+        alice.post("/api/auth/login", json=login_payload("alice-task"))
         assert alice.post(f"/api/tasks/{task_id}/cancel").status_code == 200
         assert alice.delete(f"/api/tasks/{task_id}").json() == {"deleted": True}
 
@@ -102,7 +103,7 @@ def test_task_feedback_is_owned_and_contains_no_health_snapshot(task_db, monkeyp
     app.dependency_overrides[get_task_service] = lambda: service
 
     with TestClient(app) as client:
-        client.post("/api/auth/login", json={"username": "feedback-owner"})
+        client.post("/api/auth/login", json=login_payload("feedback-owner"))
         created = client.post(
             "/api/tasks",
             json={
@@ -118,7 +119,7 @@ def test_task_feedback_is_owned_and_contains_no_health_snapshot(task_db, monkeyp
         assert response.status_code == 200
 
         client.post("/api/auth/logout")
-        client.post("/api/auth/login", json={"username": "feedback-other"})
+        client.post("/api/auth/login", json=login_payload("feedback-other"))
         assert (
             client.post(
                 f"/api/tasks/{task_id}/feedback",
@@ -150,7 +151,7 @@ def test_health_feedback_sends_only_deidentified_signal(task_db, monkeypatch):
     app.dependency_overrides[get_task_service] = lambda: service
 
     with TestClient(app) as client:
-        client.post("/api/auth/login", json={"username": "signal-owner"})
+        client.post("/api/auth/login", json=login_payload("signal-owner"))
         created = client.post(
             "/api/tasks",
             json={

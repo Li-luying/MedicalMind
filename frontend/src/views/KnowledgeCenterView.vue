@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import KnowledgeResultCard from '../components/knowledge/KnowledgeResultCard.vue'
 import KnowledgeSearchBar from '../components/knowledge/KnowledgeSearchBar.vue'
 import SourcePanel from '../components/knowledge/SourcePanel.vue'
+import { stageContext } from '../utils/privateStorage'
 import { useKnowledgeCenterStore } from '../stores/knowledgeCenter'
 
 const store = useKnowledgeCenterStore()
@@ -29,19 +30,29 @@ async function closePreview() {
 async function continueChat(docId: string) {
   const value = await store.continueChat(docId)
   if (!value) return
-  sessionStorage.setItem('medizj_chat_context', JSON.stringify(value.context))
-  await router.push({ name: 'Chat', query: { ask: store.query } })
+  stageContext({
+    knowledge_search_id: value.context.knowledge_search_id,
+    citations: [{ doc_id: docId }],
+  })
+  await router.push({ name: 'Chat', query: { ask: String(value.context.query || store.query) } })
 }
 
-onMounted(async () => {
-  await store.loadCategories()
-  const taskId = route.query.task_id
-  if (typeof taskId === 'string') await store.restore(taskId)
+onMounted(store.loadCategories)
+watch(
+  () => route.query.task_id,
+  (taskId) => {
+    if (typeof taskId === 'string') void store.restore(taskId)
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => {
+  store.invalidate()
+  store.preview = null
 })
 </script>
 
 <template>
-  <div class="h-full overflow-y-auto bg-slate-50 pb-20 lg:pb-0">
+  <div class="h-full overflow-y-auto bg-slate-50">
     <KnowledgeSearchBar
       :query="store.query"
       :category="store.category"
@@ -59,7 +70,7 @@ onMounted(async () => {
       >
         {{ store.error }}
       </div>
-      <div v-else-if="store.loading" class="py-16 text-center text-sm text-slate-500">
+      <div v-if="store.loading" class="py-16 text-center text-sm text-slate-500">
         正在检索可靠来源...
       </div>
       <div v-else-if="store.results.length" class="space-y-3 px-4 sm:px-0">
@@ -72,7 +83,7 @@ onMounted(async () => {
         />
       </div>
       <div
-        v-else
+        v-else-if="!store.error"
         class="mx-4 rounded-2xl border border-dashed border-slate-300 bg-white px-4 py-16 text-center sm:mx-0"
       >
         <span

@@ -45,6 +45,7 @@ class MemoryEntropyManager:
         self,
         items: List[Dict[str, Any]],
         contents: List[str],
+        sim_matrix: Optional[np.ndarray] = None,
     ) -> List[Dict[str, Any]]:
         """
         基于向量相似度的贪心去重。
@@ -61,11 +62,11 @@ class MemoryEntropyManager:
         if not items:
             return []
 
-        vectors = self._encode_contents(contents)
-        sim_matrix = batch_cosine_similarity(vectors)
+        if sim_matrix is None:
+            sim_matrix = batch_cosine_similarity(self._encode_contents(contents))
 
         unique_items = []
-        kept_indices = []
+        kept_indices: list[int] = []
 
         for i, item in enumerate(items):
             is_duplicate = False
@@ -73,9 +74,6 @@ class MemoryEntropyManager:
                 sim = float(sim_matrix[i, j])
                 if sim > self.deduplication_threshold:
                     is_duplicate = True
-                    logger.debug(
-                        f"🗑️ Deduplicated (sim={sim:.2f}): {contents[i][:30]}..."
-                    )
                     break
 
             if not is_duplicate:
@@ -231,11 +229,12 @@ class MemoryEntropyManager:
             try:
                 return await self._compress_with_llm(messages, entropy=entropy)
             except Exception as e:
-                logger.warning(f"LLM 压缩失败，降级为截断模式: {e}")
+                logger.warning("LLM 压缩失败，降级为截断模式 ({})", type(e).__name__)
         return self._compress_by_truncation(messages)
 
     async def _compress_with_llm(
-        self, messages: List[Dict], entropy: Optional[Dict[str, Any]] = None
+        self, messages: List[Dict], entropy: Optional[Dict[str, Any]] = None,
+        *, require_summary: bool = False,
     ) -> List[Dict]:
         """
         使用 LLM 生成语义摘要
@@ -259,7 +258,7 @@ class MemoryEntropyManager:
             # 跳过 system/tool 消息
 
         if not dialogue_lines:
-            return self._compress_by_truncation(messages)
+            return [] if require_summary else self._compress_by_truncation(messages)
 
         dialogue_text = "\n".join(dialogue_lines)
 
@@ -305,7 +304,10 @@ class MemoryEntropyManager:
             max_tokens=max_tokens,
         )
 
-        logger.debug(f"📝 LLM 生成摘要: {summary_text[:80]}...")
+        if not isinstance(summary_text, str) or not summary_text.strip():
+            if require_summary:
+                return []
+            return self._compress_by_truncation(messages)
 
         return [{"role": "system", "content": f"[语义摘要] {summary_text}"}]
 
@@ -359,7 +361,23 @@ class MemoryEntropyManager:
 
         return compressed
 
-    def estimate_entropy(self, messages: List[Dict]) -> Dict[str, Any]:
+    def prepare_incremental_summary(self, messages: List[Dict]) -> tuple[List[Dict], Dict[str, Any]]:
+        """复用本批相似度矩阵，避免重复编码或跨会话缓存。"""
+        contents = [msg["content"] for msg in messages]
+        matrix = None
+        if len(contents) > 1:
+            vectors = self._encode_contents(contents)
+            if vectors.ndim != 2 or len(vectors) != len(contents) or not np.isfinite(vectors).all():
+                raise ValueError("Invalid embedding batch")
+            matrix = batch_cosine_similarity(vectors)
+        entropy = self.estimate_entropy(messages, sim_matrix=matrix)
+        if entropy["entropy_level"] == "high" and entropy["duplicate_rate"] > 0.1:
+            messages = self._greedy_dedup(messages, contents, matrix)
+        return messages, entropy
+
+    def estimate_entropy(
+        self, messages: List[Dict], *, sim_matrix: Optional[np.ndarray] = None
+    ) -> Dict[str, Any]:
         """
         估算消息历史的熵（复杂度）
 
@@ -393,7 +411,7 @@ class MemoryEntropyManager:
 
         # 估算重复率（基于向量语义相似度）
         contents = [msg.get("content", "") for msg in messages]
-        duplicate_rate = self._estimate_duplicate_rate(contents)
+        duplicate_rate = self._estimate_duplicate_rate(contents, sim_matrix)
 
         unique_count = int(total_messages * (1 - duplicate_rate))
         estimated_duplicates = total_messages - unique_count
@@ -424,7 +442,9 @@ class MemoryEntropyManager:
             "recommendations": recommendations
         }
 
-    def _estimate_duplicate_rate(self, contents: List[str]) -> float:
+    def _estimate_duplicate_rate(
+        self, contents: List[str], sim_matrix: Optional[np.ndarray] = None
+    ) -> float:
         """
         基于向量相似度估算重复率。
 
@@ -440,8 +460,8 @@ class MemoryEntropyManager:
         if n <= 1:
             return 0.0
 
-        vectors = self._encode_contents(contents)
-        sim_matrix = batch_cosine_similarity(vectors)
+        if sim_matrix is None:
+            sim_matrix = batch_cosine_similarity(self._encode_contents(contents))
 
         # 统计上三角中 > threshold 的对数（排除对角线）
         total_pairs = n * (n - 1) / 2

@@ -43,31 +43,26 @@ def list_sessions(
     .md 文件不再混入分页结果，避免破坏 offset 语义。
     如需兼容旧数据，应先迁移至 SQLite。
     """
-    try:
-        db_sessions = _db.list_sessions(limit, offset, user_id=user_id)
-        return [
-            SessionListItem(
-                session_id=s["session_id"],
-                first_question=s.get("first_question", "")[:80],
-                created_at=s.get("created_at", ""),
-                message_count=s.get("message_count", 0),
-                mode=s.get("mode", "single"),
-                total_tokens=s.get("total_tokens", 0),
-            )
-            for s in db_sessions
-        ]
-    except Exception as e:
-        logger.warning(f"Failed to list sessions from SQLite: {e}")
-        return []
+    db_sessions = _db.list_sessions(limit, offset, user_id=user_id)
+    return [
+        SessionListItem(
+            session_id=row["session_id"],
+            first_question=(row.get("first_question") or "")[:80],
+            created_at=row.get("created_at") or "",
+            message_count=row.get("message_count") or 0,
+            mode=row.get("mode") or "single",
+            total_tokens=row.get("total_tokens") or 0,
+            parallel_efficiency=row.get("parallel_efficiency") or 0,
+            information_coverage=row.get("information_coverage") or 0,
+            redundancy=row.get("redundancy") or 0,
+        )
+        for row in db_sessions
+    ]
 
 
 def count_sessions(user_id: Optional[str] = None) -> int:
     """获取会话总数"""
-    try:
-        return _db.count_sessions(user_id=user_id)
-    except Exception as e:
-        logger.warning(f"Failed to count sessions: {e}")
-        return 0
+    return _db.count_sessions(user_id=user_id)
 
 
 def get_session_detail(
@@ -88,7 +83,7 @@ def get_session_detail(
         return None
 
     for filepath in _iter_summary_files():
-        if session_id in filepath and filepath.endswith(".md"):
+        if os.path.basename(filepath) == f"{session_id}.md":
             detail = _parse_detail_file(filepath, session_id)
             if detail:
                 _merge_events_json(filepath, detail)
@@ -117,6 +112,15 @@ def delete_session(session_id: str, user_id: Optional[str] = None) -> bool:
     if deletion is None:
         return False
 
+    # 归属校验和 SQLite 删除成功后，立即撤销旧会话的 Redis 写回权限。
+    from mediZJ.memory.short_term import ShortTermMemory
+
+    try:
+        ShortTermMemory.clear_deleted_session(session_id)
+    except Exception as exc:
+        logger.warning("Redis 短期记忆清理失败 ({})", type(exc).__name__)
+        cleanup_errors.append("Redis 短期记忆清理失败")
+
     # 2. 删除 Milvus 向量记录
     try:
         _get_session_vectors().delete_session(session_id)
@@ -126,7 +130,7 @@ def delete_session(session_id: str, user_id: Optional[str] = None) -> bool:
 
     # 3. 删除旧版 .md 文件
     for filepath in _iter_summary_files():
-        if session_id in filepath and filepath.endswith(".md"):
+        if os.path.basename(filepath) == f"{session_id}.md":
             try:
                 os.remove(filepath)
             except OSError as e:
@@ -175,6 +179,7 @@ def _build_detail_from_db(session_data: Dict[str, Any]) -> SessionDetail:
                     "role": "user",
                     "content": msg.get("content", ""),
                     "timestamp": msg.get("timestamp", ""),
+                    "images": msg["images"] if isinstance(msg.get("images"), list) else [],
                 },
                 "assistant_message": {},
             }

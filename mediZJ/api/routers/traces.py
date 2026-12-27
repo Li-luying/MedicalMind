@@ -5,9 +5,9 @@ from typing import Optional
 from mediZJ.trace.analysis import TraceAnalyzer
 from mediZJ.trace.storage import TraceSqliteStorage
 from mediZJ.api.models.trace import TraceListResponse, WaterfallResponse
-from mediZJ.api.auth import get_current_user, require_admin
+from mediZJ.api.auth import require_admin
 
-router = APIRouter(prefix="/api", tags=["traces"])
+router = APIRouter(prefix="/api", tags=["traces"], dependencies=[Depends(require_admin)])
 
 _storage = TraceSqliteStorage()
 _analyzer = TraceAnalyzer()
@@ -18,7 +18,6 @@ _analyzer = TraceAnalyzer()
 @router.get("/traces/stats/agents")
 async def get_agent_stats(
     days: int = Query(default=7, ge=1, le=90),
-    _admin: dict = Depends(require_admin),
 ):
     """per-agent 统计"""
     return {"period_days": days, "stats": _analyzer.get_agent_stats(days)}
@@ -27,7 +26,6 @@ async def get_agent_stats(
 @router.get("/traces/stats/tools")
 async def get_tool_stats(
     days: int = Query(default=7, ge=1, le=90),
-    _admin: dict = Depends(require_admin),
 ):
     """per-tool 统计"""
     return {"period_days": days, "stats": _analyzer.get_tool_stats(days)}
@@ -36,7 +34,6 @@ async def get_tool_stats(
 @router.get("/traces/stats/llm")
 async def get_llm_stats(
     days: int = Query(default=7, ge=1, le=90),
-    _admin: dict = Depends(require_admin),
 ):
     """LLM 调用统计"""
     return {"period_days": days, "stats": _analyzer.get_llm_stats(days)}
@@ -46,7 +43,6 @@ async def get_llm_stats(
 async def get_slow_traces(
     threshold_ms: float = Query(default=30000, ge=1000),
     limit: int = Query(default=10, ge=1, le=100),
-    _admin: dict = Depends(require_admin),
 ):
     """慢 trace 查询"""
     return {"threshold_ms": threshold_ms, "traces": _analyzer.get_slow_traces(threshold_ms, limit)}
@@ -56,7 +52,6 @@ async def get_slow_traces(
 async def get_error_traces(
     days: int = Query(default=7, ge=1, le=90),
     limit: int = Query(default=20, ge=1, le=100),
-    _admin: dict = Depends(require_admin),
 ):
     """错误 trace 查询"""
     return {"period_days": days, "traces": _analyzer.get_error_traces(days, limit)}
@@ -73,15 +68,12 @@ async def list_traces(
     task_status: Optional[str] = None,
     safety_decision: Optional[str] = None,
     error_code: Optional[str] = None,
-    user: dict = Depends(get_current_user),
 ):
     """最近 trace 列表"""
-    user_id = None if user["role"] == "admin" else user["user_id"]
     traces = _storage.list_traces(
         limit=limit,
         offset=offset,
         session_id=session_id,
-        user_id=user_id,
         task_type=task_type,
         task_status=task_status,
         safety_decision=safety_decision,
@@ -89,7 +81,6 @@ async def list_traces(
     )
     total = _storage.count_traces(
         session_id=session_id,
-        user_id=user_id,
         task_type=task_type,
         task_status=task_status,
         safety_decision=safety_decision,
@@ -103,11 +94,9 @@ async def list_traces(
 @router.get("/traces/{trace_id}")
 async def get_trace(
     trace_id: str,
-    user: dict = Depends(get_current_user),
 ):
     """完整 trace 树（嵌套 span）"""
-    user_id = None if user["role"] == "admin" else user["user_id"]
-    tree = _storage.get_trace(trace_id, user_id=user_id)
+    tree = _storage.get_trace(trace_id)
     if tree is None:
         return {"error": "Trace not found", "trace_id": trace_id}
     return tree
@@ -116,40 +105,35 @@ async def get_trace(
 @router.get("/traces/{trace_id}/spans")
 async def get_trace_spans(
     trace_id: str,
-    user: dict = Depends(get_current_user),
 ):
     """扁平 span 列表"""
-    user_id = None if user["role"] == "admin" else user["user_id"]
-    spans = _storage.get_flat_spans(trace_id, user_id=user_id)
+    spans = _storage.get_flat_spans(trace_id)
     return {"trace_id": trace_id, "spans": spans, "count": len(spans)}
 
 
 @router.get("/traces/{trace_id}/waterfall", response_model=WaterfallResponse)
 async def get_trace_waterfall(
     trace_id: str,
-    user: dict = Depends(get_current_user),
 ):
     """Waterfall 视图数据（含 offset 和 depth）"""
-    _ensure_trace_access(trace_id, user)
+    _ensure_trace_exists(trace_id)
     return _analyzer.get_waterfall(trace_id)
 
 
 @router.get("/traces/{trace_id}/stages")
 async def get_trace_stages(
     trace_id: str,
-    user: dict = Depends(get_current_user),
 ):
     """阶段耗时分布"""
-    _ensure_trace_access(trace_id, user)
+    _ensure_trace_exists(trace_id)
     return {
         "trace_id": trace_id,
         "stages": _analyzer.get_stage_breakdown(trace_id),
     }
 
 
-def _ensure_trace_access(trace_id: str, user: dict) -> None:
-    """校验当前用户能否访问指定 Trace。"""
+def _ensure_trace_exists(trace_id: str) -> None:
+    """检查待分析的轨迹是否存在。"""
 
-    user_id = None if user["role"] == "admin" else user["user_id"]
-    if _storage.get_trace(trace_id, user_id=user_id) is None:
+    if _storage.get_trace(trace_id) is None:
         raise HTTPException(status_code=404, detail="Trace not found")

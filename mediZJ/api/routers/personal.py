@@ -1,6 +1,7 @@
 """个人信息路由（三层架构：个人中心 + 待确认 + 病史记录）"""
+from datetime import date
 from typing import Dict, List
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from mediZJ.memory.personal_profile import PersonalProfile
@@ -57,6 +58,7 @@ class PersonalInfoUpdate(BaseModel):
 class PendingConfirmRequest(BaseModel):
     key: str
     value: str
+    record_date: str = ""
 
 
 class MedicalRecordsUpdate(BaseModel):
@@ -116,7 +118,15 @@ async def update_personal_info(
 ):
     """更新个人信息（全量替换已确认信息）"""
     profile_manager = _get_profile(user)
-    info_dict = {item.key: item.value for item in body.items if item.key.strip()}
+    info_dict = {}
+    for item in body.items:
+        key = item.key.strip()
+        value = item.value.strip()
+        if not key or not value or "：" in key or len(key.splitlines()) > 1 or len(value.splitlines()) > 1:
+            raise HTTPException(status_code=400, detail="请填写完整的单行档案，字段名不能含全角冒号")
+        if key in info_dict:
+            raise HTTPException(status_code=400, detail="档案字段名不能重复")
+        info_dict[key] = value
     profile_manager.save(info_dict)
 
     items = [PersonalInfoItem(key=k, value=v) for k, v in info_dict.items()]
@@ -162,9 +172,9 @@ async def confirm_pending_item(
 ):
     """确认待确认条目：从暂存区移入已确认信息"""
     # confirm_pending 内部会同时：从 PENDING.md 删除 + 写入 CONFIRMED.md
-    success = _get_profile(user).confirm_pending(body.key, body.value)
+    success = _get_profile(user).confirm_pending(body.key, body.value, body.record_date)
     if not success:
-        return {"status": "not_found", "key": body.key, "value": body.value}
+        raise HTTPException(status_code=409, detail="待确认条目已变化，请刷新档案")
     return {"status": "ok", "key": body.key, "value": body.value}
 
 
@@ -174,7 +184,8 @@ async def dismiss_pending_item(
     user: dict = Depends(get_current_user),
 ):
     """丢弃待确认条目"""
-    _get_profile(user).dismiss_pending(body.key, body.value)
+    if not _get_profile(user).dismiss_pending(body.key, body.value, body.record_date):
+        raise HTTPException(status_code=409, detail="待确认条目已变化，请刷新档案")
     return {"status": "ok", "key": body.key, "value": body.value}
 
 
@@ -208,6 +219,17 @@ async def update_medical_records(
 ):
     """更新病史记录（全量替换）"""
     from mediZJ.memory.personal_profile import MedicalRecord
+    for item in body.records:
+        item.date = item.date.strip()
+        item.description = item.description.strip()
+        try:
+            parsed = date.fromisoformat(item.date + "-01" if len(item.date) == 7 else item.date)
+            if item.date not in (parsed.isoformat(), parsed.isoformat()[:7]):
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="日期请填写有效的 YYYY-MM 或 YYYY-MM-DD") from exc
+        if not item.description:
+            raise HTTPException(status_code=400, detail="请填写病史描述")
     records = [
         MedicalRecord(
             date=r.date, description=r.description,

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 
 from mediZJ.api.models.dashboard import DashboardStats, HealthResponse
 from mediZJ.api.services.dashboard_service import get_dashboard_stats
-from mediZJ.api.auth import get_current_user
+from mediZJ.api.auth import require_admin
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
 
@@ -13,14 +13,13 @@ _start_time = time.time()
 
 
 @router.get("/dashboard/stats", response_model=DashboardStats)
-async def get_stats(user: dict = Depends(get_current_user)):
+def get_stats(_admin: dict = Depends(require_admin)):
     """获取仪表盘统计数据"""
-    user_id = None if user["role"] == "admin" else user["user_id"]
-    return get_dashboard_stats(user_id=user_id)
+    return get_dashboard_stats()
 
 
 @router.get("/health", response_model=HealthResponse)
-async def health_check():
+def health_check(_admin: dict = Depends(require_admin)):
     """健康检查"""
     import os
 
@@ -32,7 +31,7 @@ async def health_check():
     try:
         from mediZJ.knowledge.milvus_kb import MedicalKnowledgeBase
         kb = MedicalKnowledgeBase()
-        knowledge_base_ready = kb.milvus_client.has_collection(kb.collection_name)
+        knowledge_base_ready = kb.is_ready()
     except Exception:
         pass
 

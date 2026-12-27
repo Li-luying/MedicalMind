@@ -4,16 +4,26 @@
 提供统一的模型加载和余弦相似度计算，
 供 entropy_manager、session_vector_store 等模块复用。
 """
+
+from __future__ import annotations
+
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from loguru import logger
-from sentence_transformers import SentenceTransformer
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
+
+    from .onnx_embedding import BgeOnnxEncoder
 
 
 _DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
+_LOAD_LOCK = threading.Lock()
 
 
 def _get_local_cache_path(model_name: str) -> Path | None:
@@ -38,8 +48,9 @@ def _get_local_cache_path(model_name: str) -> Path | None:
     return None
 
 
-@lru_cache(maxsize=4)
-def load_embedding_model(model_name: str | None = None) -> SentenceTransformer:
+def load_embedding_model(
+    model_name: str | None = None,
+) -> SentenceTransformer | BgeOnnxEncoder:
     """
     加载 embedding 模型，优先使用本地 HuggingFace 缓存。
 
@@ -53,18 +64,35 @@ def load_embedding_model(model_name: str | None = None) -> SentenceTransformer:
         model_name: 模型名称或路径（可选）
 
     Returns:
-        SentenceTransformer 实例
+        共享编码器。配置 BGE_ONNX_DIR 后，默认 BGE 模型使用本地 ONNX 推理。
     """
     model_name = model_name or os.getenv("EMBEDDING_MODEL_NAME") or _DEFAULT_MODEL
+    onnx_dir = (
+        (os.getenv("BGE_ONNX_DIR") or None) if model_name == _DEFAULT_MODEL else None
+    )
+    # 缓存键统一使用实际模型名，避免省略参数与显式传入默认名各加载一份。
+    # lru_cache 不会串行化首次未命中时的并发构造。
+    with _LOAD_LOCK:
+        return _load_model(model_name, onnx_dir)
 
-    local_path = _get_local_cache_path(model_name)
-    model_path = str(local_path) if local_path else model_name
 
-    if local_path:
-        logger.info(f"Loading embedding model from local cache: {model_path}")
-
+@lru_cache(maxsize=4)
+def _load_model(
+    model_name: str, onnx_dir: str | None
+) -> SentenceTransformer | BgeOnnxEncoder:
     try:
-        model = SentenceTransformer(model_path, device="cpu")
+        if onnx_dir:
+            from .onnx_embedding import BgeOnnxEncoder
+
+            model: SentenceTransformer | BgeOnnxEncoder = BgeOnnxEncoder(Path(onnx_dir))
+        else:
+            from sentence_transformers import SentenceTransformer
+
+            local_path = _get_local_cache_path(model_name)
+            model_path = str(local_path) if local_path else model_name
+            if local_path:
+                logger.info(f"Loading embedding model from local cache: {model_path}")
+            model = SentenceTransformer(model_path, device="cpu")
         dim = model.get_sentence_embedding_dimension()
         logger.info(f"Embedding model loaded: {model_name} (dim={dim})")
         return model

@@ -61,7 +61,10 @@ class SessionVectorStore:
 
         # 初始化 Milvus Lite
         logger.info(f"Connecting to session vector store: {db_path}")
-        self.milvus_client = MilvusClient(db_path)
+        # 与知识库一致，空闲期间不向 Milvus Lite 发送 gRPC 探活包。
+        self.milvus_client = MilvusClient(
+            db_path, grpc_options={"grpc.keepalive_permit_without_calls": False}
+        )
 
         # 创建 collection（如不存在）
         if not self.milvus_client.has_collection(self.collection_name):

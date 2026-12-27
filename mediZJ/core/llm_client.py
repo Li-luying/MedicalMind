@@ -7,10 +7,15 @@ import os
 import re
 import asyncio
 import json
-from typing import List, Dict, Any, Optional
+from copy import copy
+from inspect import isawaitable
+from typing import List, Dict, Any, Literal, Optional
 from dataclasses import dataclass
 from openai import AsyncOpenAI
 from loguru import logger
+
+
+ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
 
 
 @dataclass
@@ -33,7 +38,7 @@ def _get_shared_openai_client(api_key: str, base_url: str) -> AsyncOpenAI:
     """获取（或创建）共享的 AsyncOpenAI 客户端"""
     key = (base_url, api_key)
     client = _shared_openai_clients.get(key)
-    if client is None:
+    if client is None or client.is_closed is True:
         client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
@@ -42,6 +47,19 @@ def _get_shared_openai_client(api_key: str, base_url: str) -> AsyncOpenAI:
         )
         _shared_openai_clients[key] = client
     return client
+
+
+async def close_shared_llm_clients() -> None:
+    """在所有使用模型的后台任务停止后释放连接池及绑定事件循环的限流器。"""
+    global _llm_semaphore
+    clients = list(_shared_openai_clients.values())
+    _shared_openai_clients.clear()
+    _llm_semaphore = None
+    for client in clients:
+        try:
+            await client.close()
+        except Exception as exc:
+            logger.warning("LLM connection cleanup failed ({})", type(exc).__name__)
 
 
 def _get_llm_semaphore() -> asyncio.Semaphore:
@@ -71,7 +89,12 @@ class LLMResponse:
 class LLMClient:
     """统一的LLM客户端，支持多种模型"""
 
-    def __init__(self, model_type: str = "openai_compatible"):
+    def __init__(
+        self, model_type: str = "openai_compatible", *,
+        model_name: Optional[str] = None, api_key: Optional[str] = None,
+        base_url: Optional[str] = None, temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ):
         """
         初始化LLM客户端
 
@@ -82,19 +105,25 @@ class LLMClient:
 
         if model_type == "openai_compatible":
             # 使用 OpenAI 兼容的 API（通过 .env 环境变量配置）
-            api_key = os.getenv("LLM_API_KEY")
-            base_url = os.getenv("LLM_BASE_URL")
+            api_key = api_key or os.getenv("LLM_API_KEY")
+            base_url = base_url or os.getenv("LLM_BASE_URL")
             if not api_key or not base_url:
                 raise ValueError("LLM_API_KEY 或 LLM_BASE_URL 未设置，请在 .env 文件中配置")
 
             self.client = _get_shared_openai_client(api_key, base_url)
-            self.model_name = os.getenv("LLM_MODEL_NAME", "gpt-4o")
-            self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.7"))
-            self.max_tokens = int(os.getenv("LLM_MAX_TOKENS", "8192"))
+            self.model_name = model_name or os.getenv("LLM_MODEL_NAME") or "gpt-4o"
+            self.temperature = temperature if temperature is not None else float(os.getenv("LLM_TEMPERATURE", "0.7"))
+            self.max_tokens = max_tokens if max_tokens is not None else int(os.getenv("LLM_MAX_TOKENS", "8192"))
             # OpenAI-compatible gateways may support disabling or reducing native reasoning.
             self.reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "").strip() or None
         else:
             raise ValueError(f"Unknown model type: {model_type}")
+
+    def with_reasoning_effort(self, level: ReasoningEffort) -> "LLMClient":
+        """共享底层 HTTP 连接池，单轮参数不修改默认客户端或进程环境。"""
+        scoped = copy(self)
+        scoped.reasoning_effort = level
+        return scoped
 
     async def chat(
         self,
@@ -134,14 +163,14 @@ class LLMClient:
         Returns:
             模型返回的文本
         """
-        for attempt in range(max_retries):
+        # 保持原有的总尝试次数。关闭重试时仍发送一次请求。
+        for attempt in range(max_retries - 1):
             try:
                 return await self.chat(messages, **kwargs)
-            except Exception as e:
-                if attempt == max_retries - 1:
-                    raise
-                logger.warning(f"Retry {attempt + 1}/{max_retries} after error: {e}")
-                await asyncio.sleep(2 ** attempt)  # 指数退避
+            except Exception as exc:
+                logger.warning("Retry {}/{} after {}", attempt + 1, max_retries, type(exc).__name__)
+                await asyncio.sleep(2 ** attempt)
+        return await self.chat(messages, **kwargs)
 
     def create_message(self, role: str, content: str) -> Dict[str, str]:
         """
@@ -238,12 +267,13 @@ class LLMClient:
         try:
             from mediZJ.trace.context import traced_span
             from mediZJ.trace.models import SpanType, LLMAttributes as LLMAttrs
+            trace_available = True
         except ImportError:
-            traced_span = None
+            trace_available = False
 
         try:
-            temperature = temperature or self.temperature
-            max_tokens = max_tokens or self.max_tokens
+            temperature = self.temperature if temperature is None else temperature
+            max_tokens = self.max_tokens if max_tokens is None else max_tokens
 
             logger.debug(f"Calling LLM with {len(tools) if tools else 0} tools")
 
@@ -264,7 +294,7 @@ class LLMClient:
                 if tool_choice != "auto":
                     request_params["tool_choice"] = tool_choice
 
-            if traced_span:
+            if trace_available:
                 with traced_span(SpanType.LLM, name="chat_with_tools") as span:
                     span.llm_attrs = LLMAttrs(model=self.model_name)
                     async with _get_llm_semaphore():
@@ -283,7 +313,8 @@ class LLMClient:
                 return self._parse_response(response)
 
         except Exception as e:
-            logger.error(f"LLM call with tools failed: {e}")
+            # 上游错误可能回显请求内容或鉴权信息。
+            logger.error("LLM call with tools failed ({})", type(e).__name__)
             raise
 
     async def chat_with_tools_retry(
@@ -307,7 +338,7 @@ class LLMClient:
             max_retries: 最大重试次数（含首次，共 max_retries 次尝试）
             base_delay: 基础退避延迟（秒）
         """
-        last_error = None
+        max_retries = max(1, max_retries)
         for attempt in range(max_retries):
             try:
                 return await self.chat_with_tools(
@@ -319,21 +350,20 @@ class LLMClient:
                     **kwargs
                 )
             except Exception as e:
-                last_error = e
                 if not _is_retryable(e):
                     raise
                 if attempt == max_retries - 1:
                     logger.error(
-                        f"LLM call failed after {max_retries} retries: {e}"
+                        f"LLM call failed after {max_retries} attempts ({type(e).__name__})"
                     )
                     raise
                 delay = base_delay * (2 ** attempt)
                 logger.warning(
                     f"LLM call retry {attempt + 1}/{max_retries - 1} "
-                    f"after {delay:.1f}s: {e}"
+                    f"after {delay:.1f}s ({type(e).__name__})"
                 )
                 await asyncio.sleep(delay)
-        raise last_error  # type: ignore[misc]
+        raise RuntimeError("LLM 请求未完成")
 
     async def chat_with_tools_stream(
         self,
@@ -364,12 +394,13 @@ class LLMClient:
         try:
             from mediZJ.trace.context import traced_span
             from mediZJ.trace.models import SpanType, LLMAttributes as LLMAttrs
+            trace_available = True
         except ImportError:
-            traced_span = None
+            trace_available = False
 
         try:
-            temperature = temperature or self.temperature
-            max_tokens = max_tokens or self.max_tokens
+            temperature = self.temperature if temperature is None else temperature
+            max_tokens = self.max_tokens if max_tokens is None else max_tokens
 
             request_params = {
                 "model": self.model_name,
@@ -388,7 +419,7 @@ class LLMClient:
                 if tool_choice != "auto":
                     request_params["tool_choice"] = tool_choice
 
-            if traced_span:
+            if trace_available:
                 async with traced_span(SpanType.LLM, name="chat_with_tools_stream") as span:
                     span.llm_attrs = LLMAttrs(model=self.model_name)
                     # 流式期间持续持有信号量（一条流占用一个上游连接）
@@ -410,7 +441,7 @@ class LLMClient:
                     )
 
         except Exception as e:
-            logger.error(f"Streaming LLM call failed: {e}")
+            logger.error("Streaming LLM call failed ({})", type(e).__name__)
             raise
 
     async def _stream_chunks(
@@ -419,7 +450,25 @@ class LLMClient:
     ) -> LLMResponse:
         """流式读取 + 解析 chunks"""
         stream = await self.client.chat.completions.create(**request_params)
+        try:
+            return await self._consume_stream(
+                stream, on_content_token, on_reasoning_token, on_tools_detected
+            )
+        finally:
+            # 断开连接或回调抛错也需要归还 HTTP 连接。
+            close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+            if close is not None:
+                try:
+                    result = close()
+                    if isawaitable(result):
+                        await result
+                except Exception as exc:
+                    logger.warning("LLM stream cleanup failed ({})", type(exc).__name__)
 
+    @staticmethod
+    async def _consume_stream(
+        stream: Any, on_content_token=None, on_reasoning_token=None, on_tools_detected=None
+    ) -> LLMResponse:
         content_parts: List[str] = []
         reasoning_parts: List[str] = []
         tool_call_accum: Dict[int, Dict[str, Any]] = {}

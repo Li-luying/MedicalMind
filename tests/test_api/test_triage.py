@@ -15,6 +15,7 @@ from mediZJ.api.services.triage_parser import parse_risk_assessment
 from mediZJ.api.services.triage_service import TriageService
 from mediZJ.api.services.triage_rules import RED_FLAG_RULES
 from mediZJ.memory.session_db import SessionDB
+from tests.test_api.auth_helpers import login_payload
 
 
 async def _low_risk_skill(_symptoms: str):
@@ -40,7 +41,7 @@ def client_and_db(tmp_path, monkeypatch):
     )
     app.dependency_overrides[get_triage_service] = lambda: service
     with TestClient(app) as client:
-        client.post("/api/auth/login", json={"username": "triage-user"})
+        client.post("/api/auth/login", json=login_payload("triage-user"))
         yield client, db
     app.dependency_overrides.clear()
     SessionDB.reset()
@@ -133,7 +134,7 @@ def test_cross_user_triage_returns_not_found(client_and_db):
         "task_id"
     ]
     client.post("/api/auth/logout")
-    client.post("/api/auth/login", json={"username": "another-user"})
+    client.post("/api/auth/login", json=login_payload("another-user"))
     assert client.get(f"/api/triage/tasks/{task_id}").status_code == 404
     assert client.delete(f"/api/triage/tasks/{task_id}").status_code == 404
 

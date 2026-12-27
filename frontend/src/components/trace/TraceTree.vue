@@ -33,10 +33,19 @@ interface FlatNode {
   depth: number
 }
 
-const props = defineProps<{ treeData: any }>()
-defineEmits<{ 'select-node': [node: any] }>()
+interface TraceNode {
+  id: string
+  span_type: string
+  name?: string
+  status?: string
+  timing?: { duration_ms?: number | null }
+  children?: TraceNode[]
+}
 
-function flatten(node: any, depth: number): FlatNode[] {
+const props = defineProps<{ treeData: TraceNode | null }>()
+defineEmits<{ 'select-node': [node: FlatNode] }>()
+
+function flatten(node: TraceNode, depth: number): FlatNode[] {
   if (!node) return []
   const items: FlatNode[] = [
     {

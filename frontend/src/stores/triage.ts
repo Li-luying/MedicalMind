@@ -3,88 +3,81 @@ import { ref } from 'vue'
 import type { TriageTaskResponse } from '../types'
 import { answerTriage, createTriage, deleteTriage, getTriage } from '../api/triage'
 import { cancelHealthTask } from '../api/tasks'
-
-const STORAGE_KEY = 'medizj_active_triage'
+import { useLatestRequest } from '../composables/useLatestRequest'
+import { localTask } from '../utils/privateStorage'
 
 export const useTriageStore = defineStore('triage', () => {
   const current = ref<TriageTaskResponse | null>(null)
-  const loading = ref(false)
-  const error = ref<string | null>(null)
+  const { loading, error, run, invalidate } = useLatestRequest('分诊操作失败，请重试')
 
-  function messageFrom(errorValue: unknown) {
-    const detail = (errorValue as { response?: { data?: { detail?: string } } }).response?.data
-      ?.detail
-    return detail || (errorValue instanceof Error ? errorValue.message : '操作失败，请重试')
+  function show(value: TriageTaskResponse, automatic = false) {
+    const ended = ['failed', 'cancelled'].includes(value.task.status)
+    current.value = ended && automatic ? null : value
+    if (!ended) localTask(value.task.task_id)
+    else if (localTask() === value.task.task_id) localTask(null)
   }
 
-  async function start(symptom: string) {
-    loading.value = true
-    error.value = null
-    try {
-      current.value = await createTriage(symptom)
-      localStorage.setItem(STORAGE_KEY, current.value.task.task_id)
-    } catch (err) {
-      error.value = messageFrom(err)
-    } finally {
-      loading.value = false
-    }
+  function start(symptom: string) {
+    if (loading.value) return
+    return run(() => createTriage(symptom), show)
   }
 
-  async function restore(taskId?: string) {
-    const id = taskId || localStorage.getItem(STORAGE_KEY)
-    if (!id) return
-    loading.value = true
-    error.value = null
-    try {
-      current.value = await getTriage(id)
-      localStorage.setItem(STORAGE_KEY, id)
-    } catch (err) {
-      error.value = messageFrom(err)
-      if (!taskId) localStorage.removeItem(STORAGE_KEY)
-    } finally {
-      loading.value = false
-    }
+  function restore(taskId?: string) {
+    const id = taskId || localTask()
+    current.value = null
+    if (!id) return invalidate()
+    return run(
+      async () => {
+        try {
+          return await getTriage(id)
+        } catch (reason) {
+          if (
+            (reason as { response?: { status: number } })?.response?.status === 404 &&
+            localTask() === id
+          ) {
+            localTask(null)
+          }
+          throw reason
+        }
+      },
+      (value) => show(value, !taskId),
+    )
   }
 
-  async function submitAnswers(answers: Record<string, unknown>) {
+  function submitAnswers(answers: Record<string, unknown>) {
     const questionnaire = current.value?.questionnaire
     const taskId = current.value?.task.task_id
-    if (!questionnaire || !taskId) return
-    loading.value = true
-    error.value = null
-    try {
-      current.value = await answerTriage(taskId, questionnaire.questionnaire_id, answers)
-    } catch (err) {
-      error.value = messageFrom(err)
-    } finally {
-      loading.value = false
-    }
+    if (!questionnaire || !taskId || loading.value) return
+    return run(() => answerTriage(taskId, questionnaire.questionnaire_id, answers), show)
   }
 
-  async function remove() {
-    if (current.value) await deleteTriage(current.value.task.task_id)
-    reset()
-  }
-
-  async function cancel() {
-    if (!current.value) return
-    loading.value = true
-    error.value = null
-    try {
-      await cancelHealthTask(current.value.task.task_id)
-      reset()
-    } catch (err) {
-      error.value = messageFrom(err)
-    } finally {
-      loading.value = false
-    }
+  async function finish(action: (taskId: string) => Promise<unknown>) {
+    const id = current.value?.task.task_id
+    if (!id || loading.value) return false
+    const done = await run(async () => {
+      await action(id)
+      return true
+    })
+    if (done) reset()
+    return !!done
   }
 
   function reset() {
+    invalidate()
     current.value = null
-    error.value = null
-    localStorage.removeItem(STORAGE_KEY)
+    localTask(null)
   }
 
-  return { current, loading, error, start, restore, submitAnswers, remove, cancel, reset }
+  return {
+    current,
+    loading,
+    error,
+    start,
+    restore,
+    submitAnswers,
+    remove: () => finish(deleteTriage),
+    cancel: () => finish(cancelHealthTask),
+    reset,
+    invalidate,
+  }
 })

@@ -271,12 +271,15 @@ def test_session_deletion_retires_experience_without_sources(evolution):
     assert experience["average_score"] == 0
 
 
+@pytest.mark.parametrize("redis_failure", [False, True])
 def test_session_service_completes_external_cleanup_audit(
     evolution,
     monkeypatch,
     tmp_path,
+    redis_failure,
 ):
     from mediZJ.api.services import session_service
+    from mediZJ.memory.short_term import ShortTermMemory
 
     session_db, storage, _service = evolution
     _save_answer(session_db)
@@ -287,20 +290,31 @@ def test_session_service_completes_external_cleanup_audit(
         def delete_session(self, session_id):
             self.deleted_session_id = session_id
 
+    cleared = []
+
+    def clear_memory(session_id):
+        cleared.append(session_id)
+        if redis_failure:
+            raise TimeoutError("sensitive detail")
+
+    monkeypatch.setattr(ShortTermMemory, "clear_deleted_session", clear_memory)
     vectors = FakeVectors()
     monkeypatch.setattr(session_service, "_db", session_db)
     monkeypatch.setattr(session_service, "_vectors", vectors)
     monkeypatch.setattr(session_service, "SUMMARY_DIR", str(tmp_path))
 
+    assert session_service.delete_session("session-1", "another-user") is False
+    assert not cleared
     assert session_service.delete_session("session-1", "patient") is True
+    assert cleared == ["session-1"]
 
     assert vectors.deleted_session_id == "session-1"
     audit = storage._get_conn().execute(
         "SELECT cleanup_status, cleanup_errors "
         "FROM session_deletion_audits"
     ).fetchone()
-    assert audit["cleanup_status"] == "completed"
-    assert json.loads(audit["cleanup_errors"]) == []
+    assert audit["cleanup_status"] == ("partial" if redis_failure else "completed")
+    assert json.loads(audit["cleanup_errors"]) == (["Redis 短期记忆清理失败"] if redis_failure else [])
 
 
 @pytest.mark.asyncio
@@ -854,8 +868,7 @@ def test_concurrent_workers_only_claim_job_once(evolution):
     def claim():
         barrier.wait()
         job = storage.claim_job()
-        storage._get_conn().close()
-        storage._local.conn = None
+        storage.close()
         return job
 
     with ThreadPoolExecutor(max_workers=2) as executor:

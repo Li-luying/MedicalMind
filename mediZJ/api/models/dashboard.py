@@ -12,7 +12,7 @@ class DashboardStats(BaseModel):
     single_sessions: int = 0
     avg_response_time: float = 0.0
     agents_usage: Dict[str, int] = {}
-    knowledge_base_size: int = 0
+    knowledge_base_size: int | None = 0
     recent_sessions: List[SessionListItem] = []
     total_tokens: int = 0
     avg_parallel_efficiency: float = 0.0

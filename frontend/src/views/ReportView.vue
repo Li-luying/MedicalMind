@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import ReportUploader from '../components/reports/ReportUploader.vue'
 import { useReportStore } from '../stores/report'
@@ -41,10 +41,11 @@ async function upload(file: File, type: 'lab_report' | 'physical_exam' | 'other'
 }
 
 onMounted(store.loadList)
+onBeforeUnmount(store.invalidate)
 </script>
 
 <template>
-  <div class="h-full overflow-y-auto bg-slate-50 px-4 py-6 pb-24 sm:px-6 lg:pb-6">
+  <div class="h-full overflow-y-auto bg-slate-50 px-4 py-6 sm:px-6">
     <div class="mx-auto max-w-5xl space-y-7">
       <ReportUploader :loading="store.loading" @upload="upload" />
       <div
@@ -52,7 +53,7 @@ onMounted(store.loadList)
         role="alert"
         class="border border-red-200 bg-red-50 p-3 text-sm text-red-800"
       >
-        {{ store.error }}
+        {{ store.error }} <button class="ml-2 underline" @click="store.loadList">刷新列表</button>
       </div>
       <section>
         <div class="flex items-end justify-between gap-3">

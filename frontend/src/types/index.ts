@@ -336,6 +336,9 @@ export interface ChatMessage {
   suggestions?: string[]
   agentEvents?: AgentEvent[]
   thinkingBlocks?: ThinkingBlock[]
+  thinkingSteps?: string[]
+  interrupted?: boolean
+  isGeneral?: boolean
   delegations?: TaskDelegation[]
   questionnaire?: QuestionnaireData
   questionnaireError?: string
@@ -483,7 +486,7 @@ export interface DashboardStats {
   single_sessions: number
   avg_response_time: number
   agents_usage: Record<string, number>
-  knowledge_base_size: number
+  knowledge_base_size: number | null
   recent_sessions: SessionItem[]
   total_tokens: number
   avg_parallel_efficiency: number

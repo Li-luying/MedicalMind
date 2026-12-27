@@ -10,7 +10,7 @@ LangGraph 工具执行节点
 - 按当前逻辑计入/不计入 tool_call_count
 """
 import json
-import time
+from contextlib import nullcontext
 from typing import Dict, Any, List, Optional, Callable
 from loguru import logger
 
@@ -19,7 +19,7 @@ from mediZJ.lgraph.tool_registry import ToolRegistry
 
 # 约束验证（可选）
 try:
-    from mediZJ.constraints import ConstraintValidator
+    from mediZJ.constraints.validator import get_shared_validator
     CONSTRAINTS_ENABLED = True
 except ImportError:
     CONSTRAINTS_ENABLED = False
@@ -27,7 +27,7 @@ except ImportError:
 # Trace
 try:
     from mediZJ.trace.context import traced_span
-    from mediZJ.trace.models import SpanType, ToolAttributes
+    from mediZJ.trace.models import SpanType
     TRACE_AVAILABLE = True
 except ImportError:
     TRACE_AVAILABLE = False
@@ -79,9 +79,10 @@ def _extract_tool_calls(last_message) -> List[_ToolCall]:
         func_data = tc.get("function", {})
         name = func_data.get("name", "")
         try:
-            args = json.loads(func_data.get("arguments", "{}"))
+            raw_args = func_data.get("arguments", "{}")
+            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
         except json.JSONDecodeError:
-            args = {}
+            args = None
 
         result.append(_ToolCall(
             id=tc.get("id", ""),
@@ -97,6 +98,7 @@ def make_tool_execution_node(
     tool_registry: ToolRegistry,
     validator: Optional[Any] = None,
     on_tool_step: Optional[Callable] = None,
+    max_tool_calls: Optional[int] = None,
 ):
     """
     创建工具执行节点函数
@@ -118,7 +120,6 @@ def make_tool_execution_node(
     """
     _validator = validator
     if _validator is None and CONSTRAINTS_ENABLED:
-        from mediZJ.constraints.validator import get_shared_validator
         _validator = get_shared_validator()
 
     async def tool_execution_node(state: AgentState) -> dict:
@@ -141,6 +142,8 @@ def make_tool_execution_node(
         active_skill = state.get("active_skill")
         tool_results = []
 
+        limit = max_tool_calls if max_tool_calls is not None else state.get("max_tool_calls")
+
         for tc in tool_calls:
             # 约束验证
             if _validator:
@@ -148,24 +151,30 @@ def make_tool_execution_node(
                 if not validation.get("valid"):
                     logger.warning(f"约束警告 [{tc.name}]: {validation.get('reason')}")
 
-            # Trace: TOOL span
-            _tool_ctx = traced_span(SpanType.TOOL, name=tc.name) if TRACE_AVAILABLE else None
-            if _tool_ctx:
-                _tool_ctx.__enter__()
-
-            # 执行工具
-            try:
-                result = await tool_registry.execute(tc.name, **tc.arguments)
-            except Exception as e:
-                logger.error(f"工具执行异常 [{tc.name}]: {e}")
-                result = {"success": False, "error": str(e), "tool": tc.name}
-
-            if _tool_ctx:
-                _tool_ctx.__exit__(None, None, None)
+            # 模型可能在同一条回复中发起多个调用。未执行的调用也要配对返回。
+            result: Any
+            counted = tc.name not in _NON_COUNTED_TOOLS
+            if counted and limit is not None and tool_call_count >= limit:
+                result = {"success": False, "error": "本轮工具调用已达上限"}
+            elif not isinstance(tc.arguments, dict):
+                result = {"success": False, "error": "工具参数格式错误"}
+            elif not tool_registry.is_visible(tc.name, active_skill, agent_id):
+                result = {"success": False, "error": "当前工具不可用"}
+            else:
+                if counted:
+                    tool_call_count += 1
+                try:
+                    with (traced_span(SpanType.TOOL, name=tc.name) if TRACE_AVAILABLE else nullcontext()):
+                        result = await tool_registry.execute(tc.name, **tc.arguments)
+                except Exception as exc:
+                    logger.error("工具执行异常 [{}] ({})", tc.name, type(exc).__name__)
+                    result = {"success": False, "error": "工具执行失败", "tool": tc.name}
 
             # 收集知识库引用
             if isinstance(result, dict) and "references" in result:
-                for ref in result.get("references", []):
+                for ref in result.get("references") or []:
+                    if not isinstance(ref, dict):
+                        continue
                     doc_id = ref.get("doc_id", "")
                     if doc_id and doc_id not in collected_refs:
                         collected_refs[doc_id] = ref
@@ -189,19 +198,21 @@ def make_tool_execution_node(
                     )
 
                     logger.info(f"Skill 激活: {skill_name} → {len(tool_names)} 个工具可见")
-            elif tc.name not in _NON_COUNTED_TOOLS:
-                # activate_skill 不计入 tool_call_count
-                tool_call_count += 1
 
             # 工具步骤回调（流式事件）
             if on_tool_step:
                 result_str = str(result)
+                metrics = {}
+                if tc.name == "search_knowledge" and isinstance(result, dict):
+                    if isinstance(result.get("references"), list):
+                        metrics["hit_count"] = len(result["references"])
                 on_tool_step(
                     tool_name=tc.name,
-                    arguments=tc.arguments,
+                    arguments=tc.arguments if isinstance(tc.arguments, dict) else {},
                     result=result_str[:500],
+                    **metrics,
                     iteration=state.get("iteration", 0),
-                    success=("error" not in result_str.lower()),
+                    success=not isinstance(result, dict) or (result.get("success") is not False and not result.get("error")),
                 )
 
             # 生成与 assistant.tool_calls 配对的 tool 消息

@@ -1,4 +1,5 @@
 """知识库路由"""
+import asyncio
 import threading
 import time
 from collections import defaultdict, deque
@@ -56,7 +57,8 @@ async def search(
     """搜索知识库"""
     _check_search_rate(user["user_id"])
     try:
-        results, search_id = search_knowledge_for_user(
+        results, search_id = await asyncio.to_thread(
+            search_knowledge_for_user,
             user_id=user["user_id"],
             query=request.query.strip(),
             top_k=request.top_k,
@@ -91,13 +93,13 @@ async def get_categories():
 @router.get("/documents", response_model=DocumentListResponse)
 async def get_documents(_admin: dict = Depends(require_admin)):
     """获取知识库文档列表"""
-    return list_all_documents()
+    return await asyncio.to_thread(list_all_documents)
 
 
 @router.get("/documents/{doc_id:path}/chunks", response_model=DocumentChunksResponse)
 async def get_chunks(doc_id: str, _admin: dict = Depends(require_admin)):
     """获取文档的所有分块"""
-    result = get_document_chunks(doc_id)
+    result = await asyncio.to_thread(get_document_chunks, doc_id)
     if result.total == 0:
         raise HTTPException(status_code=404, detail="Document not found")
     return result
@@ -110,7 +112,7 @@ async def get_chunks(doc_id: str, _admin: dict = Depends(require_admin)):
 async def preview_document(doc_id: str):
     """Read-only source preview for consumer search results."""
     try:
-        return get_document_preview(doc_id)
+        return await asyncio.to_thread(get_document_preview, doc_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Document not found") from exc
     except KnowledgeUnavailableError as exc:
@@ -157,7 +159,7 @@ async def remove_document(
     _admin: dict = Depends(require_admin),
 ):
     """删除文档"""
-    result = delete_document(doc_id)
+    result = await asyncio.to_thread(delete_document, doc_id)
     if result.chunks_deleted == 0:
         raise HTTPException(status_code=404, detail="Document not found")
     return result
@@ -186,7 +188,7 @@ async def upload_file(
 
     try:
         raw = await file.read()
-        content = raw.decode("utf-8")
+        content = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="文件必须为 UTF-8 编码")
 
@@ -194,7 +196,8 @@ async def upload_file(
         raise HTTPException(status_code=400, detail="文件内容为空")
 
     try:
-        return upload_document(
+        return await asyncio.to_thread(
+            upload_document,
             filename=file.filename,
             content=content,
             doc_type=doc_type,
@@ -217,7 +220,8 @@ async def update_doc(
 ):
     """更新文档内容"""
     try:
-        return update_document(
+        return await asyncio.to_thread(
+            update_document,
             doc_id=doc_id,
             content=request.content,
             doc_type=request.type,
@@ -228,5 +232,7 @@ async def update_doc(
             reviewed_at=request.reviewed_at,
             applicable_population=request.applicable_population,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="文档不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

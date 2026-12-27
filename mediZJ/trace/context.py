@@ -43,7 +43,6 @@ class traced_span:
         self.span: Optional[Span] = None
 
     def __enter__(self):
-        from .collector import TraceCollector
 
         parent_id = get_current_span_id()
         trace_id = get_current_trace_id() or ""

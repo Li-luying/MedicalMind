@@ -16,21 +16,13 @@ from mediZJ.core.llm_client import LLMClient
 from mediZJ.core.prompt_loader import PromptLoader
 from mediZJ.core.skill_loader import discover_skills
 
-# Skill 工具加载（全部 Skill 共用一个进程级缓存）
-try:
-    from mediZJ.core.skill_loader import _discovered_cache as _SKILL_CACHE
-except ImportError:  # pragma: no cover
-    _SKILL_CACHE = None
-
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _build_skill_index() -> Dict[str, Any]:
     """一次性构建 Skill 工具索引：{tool_name: {"func": ..., "skill_name": ...}}"""
-    if _SKILL_CACHE is not None and _SKILL_CACHE:
-        discovered = list(_SKILL_CACHE.values())
-    else:
-        discovered = discover_skills(_PROJECT_ROOT)
+    # discover_skills 按项目目录缓存列表，避免复制或读取过期的模块引用。
+    discovered = discover_skills(_PROJECT_ROOT)
     index: Dict[str, Any] = {}
     for skill_info in discovered:
         skill_name = skill_info["name"]
@@ -80,6 +72,8 @@ class Worker:
         self._user_input_template = user_input_template
         # 首轮即可见的默认 Skill：省掉一次纯 activate_skill 的 LLM 往返
         self.default_skill = default_skill
+        self.allowed_skills: Optional[frozenset[str]] = None
+        self.channel_instructions = ""
         self.config = {
             "temperature": 0.7,
             "max_iterations": 5,
@@ -125,14 +119,16 @@ class Worker:
                 )
             else:
                 base += "使用 activate_skill(name=\"xxx\") 激活技能后方可使用其工具。"
-        return base
+        return base + self.channel_instructions
 
     def _format_skills_catalog(self) -> str:
         """所有 Skill 的格式化描述（按 Skill 聚合，工具数 + 首行 docstring）"""
         if not _SKILL_INDEX:
             return ""
-        skill_names = {}
+        skill_names: Dict[str, list[Callable]] = {}
         for info in _SKILL_INDEX.values():
+            if self.allowed_skills is not None and info["skill_name"] not in self.allowed_skills:
+                continue
             skill_names.setdefault(info["skill_name"], []).append(info["func"])
         lines = []
         for name in sorted(skill_names):
@@ -232,7 +228,7 @@ class Worker:
         import asyncio
 
         info = _SKILL_INDEX.get(tool_name)
-        if info is None:
+        if info is None or (self.allowed_skills is not None and info["skill_name"] not in self.allowed_skills):
             logger.error(f"Tool not found: {tool_name}")
             return {"success": False, "error": f"Tool not found: {tool_name}"}
         try:

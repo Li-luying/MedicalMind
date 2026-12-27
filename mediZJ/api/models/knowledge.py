@@ -1,6 +1,6 @@
 """知识库接口的请求/响应模型"""
 from typing import Dict, Any, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class KnowledgeSearchRequest(BaseModel):
@@ -8,6 +8,14 @@ class KnowledgeSearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=5, ge=1, le=20)
     filter_type: Optional[str] = None  # lifestyle / symptoms / disease_classification / clinical_guideline
+
+
+    @field_validator("query")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("请输入检索内容")
+        return value.strip()
 
 
 class KnowledgeItem(BaseModel):
@@ -72,6 +80,7 @@ class DocumentChunksResponse(BaseModel):
     """文档块列表响应"""
     doc_id: str
     chunks: List[ChunkDetail] = []
+    content: str = ""
     total: int = 0
 
 

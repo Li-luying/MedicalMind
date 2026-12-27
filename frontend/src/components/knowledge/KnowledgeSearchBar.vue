@@ -40,7 +40,7 @@ const emit = defineEmits<{
             :value="query"
             maxlength="500"
             class="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 pl-11 pr-3 text-sm shadow-sm transition placeholder:text-slate-400 hover:border-slate-300 hover:bg-white focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-100/70"
-            placeholder="搜索疾病、症状、检查指标或生活方式"
+            placeholder="搜索疾病、症状或检查指标"
             @input="emit('update:query', ($event.target as HTMLInputElement).value)"
           />
         </div>

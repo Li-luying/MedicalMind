@@ -1,7 +1,5 @@
 """test_trace/test_models.py — Span, SpanTiming, 属性 dataclass 测试"""
 
-import pytest
-from datetime import datetime
 from mediZJ.trace.models import (
     Span, SpanType, SpanStatus, SpanTiming,
     TraceAttributes, AgentAttributes, LLMAttributes, ToolAttributes,

@@ -7,7 +7,6 @@ from pathlib import Path
 import importlib.util
 from typing import Callable, Dict, List, Optional
 import yaml
-import os
 from loguru import logger
 
 # Skill 发现缓存：避免每次 Agent 初始化都扫描磁盘 + 动态导入
@@ -15,7 +14,7 @@ _discovered_cache: Optional[List[Dict]] = None
 _discovered_cache_root: Optional[Path] = None
 
 
-def load_skill_function(skill_name: str, script_name: str, function_name: str, project_root: Path = None) -> Callable:
+def load_skill_function(skill_name: str, script_name: str, function_name: str, project_root: Optional[Path] = None) -> Callable:
     """
     动态加载 Skill 函数
 
@@ -43,6 +42,8 @@ def load_skill_function(skill_name: str, script_name: str, function_name: str, p
 
     # 动态加载模块
     spec = importlib.util.spec_from_file_location(f"skill_{skill_name.replace('-', '_')}", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load skill script: {module_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
@@ -53,7 +54,7 @@ def load_skill_function(skill_name: str, script_name: str, function_name: str, p
     return getattr(module, function_name)
 
 
-def load_functions_from_script(skill_name: str, function_names: List[str], project_root: Path = None) -> Dict[str, Callable]:
+def load_functions_from_script(skill_name: str, function_names: List[str], project_root: Optional[Path] = None) -> Dict[str, Callable]:
     """
     从 skill 的 script/ 目录中加载指定的多个函数
 
@@ -85,6 +86,8 @@ def load_functions_from_script(skill_name: str, function_names: List[str], proje
     for script_file in script_files:
         module_name = f"skill_{skill_name.replace('-', '_')}_{script_file.stem}"
         spec = importlib.util.spec_from_file_location(module_name, script_file)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load skill script: {script_file}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         modules.append(module)
@@ -153,7 +156,7 @@ def parse_skill_md(file_path: Path) -> Optional[Dict]:
         return None
 
 
-def discover_skills(project_root: Path = None) -> List[Dict]:
+def discover_skills(project_root: Optional[Path] = None) -> List[Dict]:
     """
     自动扫描 .claude/skills 目录，发现所有 skills
 
@@ -298,7 +301,7 @@ def invalidate_skill_cache():
     logger.info("Skill discovery cache invalidated")
 
 
-def load_all_skills(project_root: Path = None) -> dict:
+def load_all_skills(project_root: Optional[Path] = None) -> dict:
     """
     自动扫描并加载所有 Skills
 

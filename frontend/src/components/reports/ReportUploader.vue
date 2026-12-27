@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { validateImage } from '../../api/image'
+const error = ref('')
 
 defineProps<{ loading?: boolean }>()
 const emit = defineEmits<{
@@ -10,7 +12,12 @@ const type = ref<'lab_report' | 'physical_exam' | 'other'>('lab_report')
 const input = ref<HTMLInputElement | null>(null)
 
 function selected(event: Event) {
-  file.value = (event.target as HTMLInputElement).files?.[0] || null
+  const target = event.target as HTMLInputElement
+  const selected = target.files?.[0]
+  if (!selected) return
+  error.value = validateImage(selected) || ''
+  file.value = error.value ? null : selected
+  target.value = ''
 }
 
 const reportTypes = [
@@ -51,6 +58,7 @@ const reportTypes = [
         <button
           type="button"
           class="group mt-5 flex min-h-32 w-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 text-center transition hover:border-blue-400 hover:bg-blue-50"
+          :disabled="loading"
           @click="input?.click()"
         >
           <svg
@@ -67,13 +75,15 @@ const reportTypes = [
               d="M4 16.5V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2.5M12 3v13m0-13L7.5 7.5M12 3l4.5 4.5"
             />
           </svg>
-          <span class="text-sm font-medium text-slate-700 group-hover:text-blue-700">{{
-            file?.name || '点击选择报告图片'
-          }}</span>
+          <span
+            class="max-w-full break-all text-sm font-medium text-slate-700 group-hover:text-blue-700"
+            >{{ file?.name || '点击选择报告图片' }}</span
+          >
           <span v-if="!file" class="mt-1 text-xs text-slate-400"
             >请先遮挡姓名、证件号等个人信息</span
           >
         </button>
+        <p v-if="error" role="alert" class="mt-2 text-sm text-red-700">{{ error }}</p>
         <input
           ref="input"
           class="hidden"
@@ -83,7 +93,7 @@ const reportTypes = [
         />
       </div>
       <div class="flex flex-col justify-between gap-4">
-        <fieldset>
+        <fieldset :disabled="loading">
           <legend class="mb-2 text-sm font-semibold text-slate-800">选择报告类型</legend>
           <div
             class="grid grid-cols-3 gap-2 sm:grid-cols-1"
@@ -118,7 +128,7 @@ const reportTypes = [
           class="h-11 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 hover:shadow disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none"
           @click="file && emit('upload', file, type)"
         >
-          {{ loading ? '识别中...' : '上传并识别' }}
+          {{ loading ? '上传中...' : '上传并识别' }}
         </button>
       </div>
     </div>

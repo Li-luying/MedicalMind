@@ -1,5 +1,4 @@
 """P2-16: StreamTokenRouter 单元测试"""
-import pytest
 from mediZJ.core.stream_token_router import StreamTokenRouter
 
 
@@ -99,3 +98,21 @@ class TestStreamTokenRouter:
         router.on_content_token("direct")
         router.flush_content_buffer()
         assert content_tokens == ["direct"]
+
+
+def test_marker_is_required_for_tool_capable_streams():
+    import pytest
+    from mediZJ.core.stream_token_router import FINAL_MARKER, strip_final_marker
+    body = []
+    router = StreamTokenRouter(on_content=body.append, require_final_marker=True)
+    router.on_content_token("调用检索前的一段文字")
+    router.on_tools_detected()
+    router.on_content_token("工具思考内容")
+    assert not body
+    router.reset()
+    router.on_content_token(" \n" + FINAL_MARKER + "  首字")
+    router.on_content_token(" 保留空格")
+    assert body == ["首字", " 保留空格"]
+    with pytest.raises(ValueError):
+        router.on_tools_detected()
+    assert strip_final_marker("正文" + FINAL_MARKER) == "正文" + FINAL_MARKER

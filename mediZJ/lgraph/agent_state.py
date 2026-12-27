@@ -48,6 +48,7 @@ class AgentState(TypedDict, total=False):
     compat_mode: bool               # 兼容模式（平铺所有工具）
 
     # === 结果收集 ===
+    suggestions: List[str]
     final_answer: str               # 最终回答文本
     references: List[Dict]          # 知识库引用列表（doc_id 去重）
     usage: Dict[str, int]           # token 用量 {prompt_tokens, completion_tokens, total_tokens}

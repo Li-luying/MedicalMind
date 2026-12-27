@@ -46,7 +46,7 @@ def test_pending_isolated_between_users(db):
     alice.add_pending([{"key": "吸烟史", "value": "10年", "confidence": "high"}])
 
     assert len(PersonalProfile(user_id="alice", db=db).load_pending()) == 1
-    assert PersonalProfile(user_id="bob", db=db).load_pending() == []
+    assert bob.load_pending() == []
 
 
 def test_save_does_not_clobber_pending(db):
@@ -134,3 +134,46 @@ def test_concurrent_update_no_lost_update(db):
     confirmed = profile.load()
     for i in range(10):
         assert confirmed.get(f"key{i}") == str(i)
+
+
+def test_record_fields_round_trip_and_old_format_still_loads(db):
+    profile = PersonalProfile(user_id="test", db=db)
+    db.upsert_profile("test", content="## 病史记录\n- [2025-03] 旧病史，症状，持续两天，用药：示例，已康复\n")
+    original = profile.load_records()
+    assert original[0].description == "旧病史"
+    record = pp_module.MedicalRecord(
+        date="2025-04", description="检查：项目一，项目二", symptoms="甲，乙\n丙",
+        medication="项目 A，项目 B", outcome="有变化，下次复查",
+    )
+    profile.save_records([*original, record])
+    profile.save({"备注": "测试"})
+    assert profile.load_records() == [*original, record]
+
+
+def test_pending_record_actions_are_specific_to_date(db):
+    profile = PersonalProfile(user_id="test", db=db)
+    profile.add_pending_records([
+        {"date": date, "description": "同名记录", "outcome": "记录，待复查"}
+        for date in ["2025-02", "2025-03", "2025-04"]
+    ])
+    assert len(profile.load_pending()) == 3
+    assert not profile.confirm_pending("病史", "同名记录")
+    assert profile.confirm_pending("病史", "同名记录", "2025-03")
+    assert profile.dismiss_pending("病史", "同名记录", "2025-04")
+    assert [item.record_date for item in profile.load_pending()] == ["2025-02"]
+    assert profile.load_records()[0].date == "2025-03"
+    assert profile.load_records()[0].outcome == "记录，待复查"
+
+
+def test_confirm_pending_rollback_if_profile_write_fails(db, monkeypatch):
+    profile = PersonalProfile(user_id="test", db=db)
+    profile.add_pending([{"key": "示例", "value": "信息"}])
+
+    def fail_write(text):
+        raise OSError("test failure")
+
+    monkeypatch.setattr(profile, "_write_content", fail_write)
+    with pytest.raises(OSError):
+        profile.confirm_pending("示例", "信息")
+    assert profile.load() == {}
+    assert len(profile.load_pending()) == 1

@@ -1,10 +1,24 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import type { ReportMeasurement } from '../../types'
 
 const props = defineProps<{ measurements: ReportMeasurement[]; loading?: boolean }>()
 const emit = defineEmits<{ confirm: [measurements: ReportMeasurement[]] }>()
 const rows = ref<ReportMeasurement[]>(props.measurements.map((item) => ({ ...item })))
+
+const invalid = computed(() => {
+  const active = rows.value.filter((row) => !row.deleted)
+  if (!active.some((row) => row.user_confirmed)) return '请至少确认一项指标。'
+  if (active.some((row) => !row.name.trim())) return '请补全指标名称。'
+  if (
+    active.some(
+      (row) => row.user_confirmed && !/^[<>≤≥]?\s*-?\d+(?:\.\d+)?$/.test(row.value?.trim() || ''),
+    )
+  ) {
+    return '请检查已确认的数值，无法辨认的指标请标为“无法确认”。'
+  }
+  return ''
+})
 
 function markUnable(row: ReportMeasurement) {
   row.unable_to_confirm = !row.unable_to_confirm
@@ -46,7 +60,7 @@ function markConfirmed(row: ReportMeasurement) {
             <td class="p-2">
               <input
                 v-model="row.name"
-                :disabled="row.deleted"
+                :disabled="loading || row.deleted"
                 :aria-label="`${row.name || '指标'}项目名称`"
                 class="w-36 rounded border border-slate-300 px-2 py-1.5"
               />
@@ -54,7 +68,7 @@ function markConfirmed(row: ReportMeasurement) {
             <td class="p-2">
               <input
                 v-model="row.value"
-                :disabled="row.deleted"
+                :disabled="loading || row.deleted"
                 :aria-label="`${row.name || '指标'}数值`"
                 class="w-24 rounded border border-slate-300 px-2 py-1.5"
               />
@@ -62,7 +76,7 @@ function markConfirmed(row: ReportMeasurement) {
             <td class="p-2">
               <input
                 v-model="row.unit"
-                :disabled="row.deleted"
+                :disabled="loading || row.deleted"
                 :aria-label="`${row.name || '指标'}单位`"
                 class="w-24 rounded border border-slate-300 px-2 py-1.5"
               />
@@ -70,7 +84,7 @@ function markConfirmed(row: ReportMeasurement) {
             <td class="p-2">
               <input
                 v-model="row.reference_range"
-                :disabled="row.deleted"
+                :disabled="loading || row.deleted"
                 :aria-label="`${row.name || '指标'}参考范围`"
                 class="w-32 rounded border border-slate-300 px-2 py-1.5"
               />
@@ -82,7 +96,7 @@ function markConfirmed(row: ReportMeasurement) {
                   ><input
                     type="checkbox"
                     :checked="row.user_confirmed"
-                    :disabled="row.deleted"
+                    :disabled="loading || row.deleted"
                     @change="markConfirmed(row)"
                   />
                   确认</label
@@ -91,12 +105,17 @@ function markConfirmed(row: ReportMeasurement) {
                   ><input
                     type="checkbox"
                     :checked="row.unable_to_confirm"
-                    :disabled="row.deleted"
+                    :disabled="loading || row.deleted"
                     @change="markUnable(row)"
                   />
                   无法确认</label
                 >
-                <button class="text-red-700" type="button" @click="row.deleted = !row.deleted">
+                <button
+                  class="text-red-700"
+                  type="button"
+                  :disabled="loading"
+                  @click="row.deleted = !row.deleted"
+                >
                   {{ row.deleted ? '恢复' : '删除' }}
                 </button>
               </div>
@@ -125,7 +144,7 @@ function markConfirmed(row: ReportMeasurement) {
             项目
             <input
               v-model="row.name"
-              :disabled="row.deleted"
+              :disabled="loading || row.deleted"
               class="mt-1 h-10 w-full rounded border border-slate-300 px-3 text-sm"
             />
           </label>
@@ -133,7 +152,7 @@ function markConfirmed(row: ReportMeasurement) {
             数值
             <input
               v-model="row.value"
-              :disabled="row.deleted"
+              :disabled="loading || row.deleted"
               class="mt-1 h-10 w-full min-w-0 rounded border border-slate-300 px-3 text-sm"
             />
           </label>
@@ -141,7 +160,7 @@ function markConfirmed(row: ReportMeasurement) {
             单位
             <input
               v-model="row.unit"
-              :disabled="row.deleted"
+              :disabled="loading || row.deleted"
               class="mt-1 h-10 w-full min-w-0 rounded border border-slate-300 px-3 text-sm"
             />
           </label>
@@ -149,7 +168,7 @@ function markConfirmed(row: ReportMeasurement) {
             参考范围
             <input
               v-model="row.reference_range"
-              :disabled="row.deleted"
+              :disabled="loading || row.deleted"
               class="mt-1 h-10 w-full rounded border border-slate-300 px-3 text-sm"
             />
           </label>
@@ -159,7 +178,7 @@ function markConfirmed(row: ReportMeasurement) {
             ><input
               type="checkbox"
               :checked="row.user_confirmed"
-              :disabled="row.deleted"
+              :disabled="loading || row.deleted"
               @change="markConfirmed(row)"
             />
             确认</label
@@ -168,23 +187,27 @@ function markConfirmed(row: ReportMeasurement) {
             ><input
               type="checkbox"
               :checked="row.unable_to_confirm"
-              :disabled="row.deleted"
+              :disabled="loading || row.deleted"
               @change="markUnable(row)"
             />
             无法确认</label
           >
-          <button class="ml-auto text-red-700" type="button" @click="row.deleted = !row.deleted">
+          <button
+            class="ml-auto text-red-700"
+            type="button"
+            :disabled="loading"
+            @click="row.deleted = !row.deleted"
+          >
             {{ row.deleted ? '恢复' : '删除' }}
           </button>
         </div>
       </fieldset>
     </div>
-    <div class="mt-4 flex justify-end">
+    <div class="mt-4 flex flex-wrap items-center justify-end gap-3">
+      <p v-if="invalid" class="text-sm text-slate-600" role="status">{{ invalid }}</p>
       <button
         type="button"
-        :disabled="
-          loading || !rows.some((row) => row.user_confirmed || row.unable_to_confirm || row.deleted)
-        "
+        :disabled="loading || !!invalid"
         class="rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:bg-slate-300"
         @click="emit('confirm', rows)"
       >

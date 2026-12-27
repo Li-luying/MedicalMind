@@ -9,6 +9,28 @@ from typing import TypedDict, Annotated, Optional, List, Dict, Any
 from langgraph.graph.message import add_messages
 
 
+def merge_contributions(
+    current: Dict[str, List[Dict]], incoming: Dict[str, List[Dict]]
+) -> Dict[str, List[Dict]]:
+    """同一 Worker 可能并行处理多项任务，合并时保留每个子任务的结果。"""
+    if not incoming:
+        return {}
+    merged = dict(current)
+    for agent_id, items in incoming.items():
+        merged[agent_id] = [*merged.get(agent_id, []), *items]
+    return merged
+
+
+class WorkerInput(TypedDict):
+    subtask: Dict[str, Any]
+    agent_id: str
+    sub_session_id: str
+    session_id: str
+    question: str
+    collected_info: str
+    recent_history: List[Dict[str, Any]]
+
+
 class SupervisorState(TypedDict, total=False):
     """主图状态（替代 SwarmCoordinator 的实例变量 + SharedContext）
 
@@ -37,21 +59,23 @@ class SupervisorState(TypedDict, total=False):
     # === 意图识别（检索门控） ===
     intent: str                     # medical | others
     intent_confidence: float        # 0.0 ~ 1.0
-    intent_source: str              # "llm" | "fallback"
+    intent_source: str              # "rule" | "context" | "llm" | "fallback"
+    chat_reply_text: str            # 分类调用同时生成的独立闲聊回复
     skip_long_term_retrieval: bool  # 是否跳过 Mem0 长期记忆检索
     chat_mode: bool                 # others 意图时直接聊天回应，跳过任务分解
+
+    direct_consultation: bool       # 澄清模型明确建议单项健康咨询
 
     # === 任务分解 ===
     subtasks: List[Dict[str, Any]]  # LeadAgent JSON 格式
     route_decision: str             # "single" | "swarm" | "fallback"
 
     # === Swarm Map-Reduce 数据（替代 SharedContext） ===
-    # 使用 operator.ior 确保并行 Worker 的结果累加而非覆盖
-    swarm_contributions: Annotated[Dict[str, List[Dict]], operator.ior]
+    swarm_contributions: Annotated[Dict[str, List[Dict]], merge_contributions]
     # 事件日志
     swarm_events: Annotated[List[Dict], operator.add]
     # subtask 状态追踪: subtask_id -> status (pending/in_progress/completed)
-    swarm_subtasks_status: Annotated[Dict[str, str], operator.ior]
+    swarm_subtasks_status: Annotated[Dict[str, str], operator.or_]
 
     # === Agent 执行结果 ===
     agent_results: Dict[str, Dict[str, Any]]    # agent_id -> LoopResult

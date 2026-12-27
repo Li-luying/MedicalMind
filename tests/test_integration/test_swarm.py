@@ -1,7 +1,6 @@
 """test_integration/test_swarm.py — Swarm 集成测试（需要真实 LLM）"""
 
 import pytest
-import asyncio
 from mediZJ.swarm import SwarmCoordinator, process_with_swarm
 
 

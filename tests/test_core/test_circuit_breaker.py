@@ -1,6 +1,5 @@
 """P2-15: CircuitBreaker 单元测试"""
 import time
-import pytest
 from mediZJ.core.circuit_breaker import CircuitBreaker
 
 

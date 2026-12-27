@@ -1,10 +1,13 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import { useAuthStore } from './auth'
+import { loadEffort, saveEffort } from '../utils/reasoningEffort'
 import type { ChatMessage, SessionTurn } from '../types'
+import { sessionFetch } from '../api/sessionFetch'
 import { useSSE } from '../composables/useSSE'
 import { getSessionDetail } from '../api/session'
 import { createEventAggregator } from '../utils/eventAggregator'
-import { typeRemainingText, type TypewriterController } from '../utils/typewriter'
+import { describeProgress } from '../utils/chatProgress'
 
 let msgIdCounter = 0
 function genId() {
@@ -12,12 +15,26 @@ function genId() {
 }
 
 export const useChatStore = defineStore('chat', () => {
+  // 聊天模块仅在登录后按需加载。身份过期时立即清除当前对话和网络请求。
+  const auth = useAuthStore()
+  const effort = ref(loadEffort(auth.user?.user_id))
+  watch(effort, (value) => saveEffort(auth.user?.user_id, value), { flush: 'sync' })
+  watch(
+    () => auth.user?.user_id,
+    (current, previous) => {
+      if (previous && current !== previous) clearChat()
+      effort.value = loadEffort(current)
+    },
+    { flush: 'sync' },
+  )
   const sessionId = ref<string | null>(null)
   const sessionTitle = ref<string | null>(null)
   const messages = ref<ChatMessage[]>([])
   const isStreaming = ref(false)
+  const loadingHistory = ref(false)
+  // 切换或清空会话后，旧请求不得再修改当前页面。
+  let revision = 0
   const error = ref<string | null>(null)
-  let typewriter: TypewriterController | null = null
   // 问卷等待（用户填写时间）不计入延迟指标：问卷送达时开窗，提交/取消时结算
   let clarifyWaitMs = 0
   let clarifyWaitBeganAt: number | null = null
@@ -36,7 +53,8 @@ export const useChatStore = defineStore('chat', () => {
     images?: string[],
     context?: Record<string, unknown>,
   ) {
-    if (isStreaming.value || (!question.trim() && !images?.length)) return
+    if (loadingHistory.value || isStreaming.value || (!question.trim() && !images?.length)) return
+    const requestRevision = ++revision
 
     error.value = null
 
@@ -59,9 +77,23 @@ export const useChatStore = defineStore('chat', () => {
       isStreaming: true,
       agentEvents: [],
       thinkingBlocks: [],
+      thinkingSteps: [],
       suggestions: [],
     }
     messages.value.push(assistantMsg)
+
+    function fail(message: string) {
+      if (requestRevision !== revision) return
+      error.value = message
+      const msg = messages.value.find((m) => m.id === assistantMsg.id)
+      if (msg) {
+        msg.questionnaire = undefined
+        msg.interrupted = true
+        msg.content = msg.content ? msg.content + '\n\n（' + message + '）' : message
+        msg.isStreaming = false
+      }
+      isStreaming.value = false
+    }
 
     let isDone = false
     isStreaming.value = true
@@ -79,12 +111,14 @@ export const useChatStore = defineStore('chat', () => {
         '/api/chat/stream',
         {
           question,
+          reasoning_effort: effort.value,
           session_id: sessionId.value,
           images: images?.length ? images : undefined,
           context,
         },
         {
           onStart(data) {
+            if (requestRevision !== revision) return
             sessionId.value = data.session_id
           },
           onIntentClassified(data) {
@@ -118,10 +152,24 @@ export const useChatStore = defineStore('chat', () => {
               msg.agentEvents = [...snapshot.agentEvents]
             }
           },
+          onThinkingProgress(data) {
+            if (isDone || requestRevision !== revision) return
+            const msg = messages.value.find((m) => m.id === assistantMsg.id)
+            if (msg && data.stage === 'chat') msg.isGeneral = true
+            const step = describeProgress(data)
+            if (step && msg?.thinkingSteps && !msg.thinkingSteps.includes(step)) {
+              msg.thinkingSteps.push(step)
+            }
+          },
           onAgentThinking(data) {
             const event = data as Record<string, unknown>
             const detail = (event.data as Record<string, unknown>) || event
-            if (detail.phase === 'synthesize' && detail.status === 'running') {
+            if (
+              detail.phase === 'synthesize' &&
+              detail.status === 'running' &&
+              synthesizeStartedAt === null &&
+              firstTokenAt === null
+            ) {
               synthesizeStartedAt = performance.now()
             }
             aggregator.consume('agent_thinking', event)
@@ -148,7 +196,7 @@ export const useChatStore = defineStore('chat', () => {
             }
           },
           onAgentContentDelta(data) {
-            if (isDone) return
+            if (isDone || requestRevision !== revision || data.data?.is_final === false) return
             const msg = messages.value.find((m) => m.id === assistantMsg.id)
             if (msg) {
               const token = data.data?.token || ''
@@ -197,6 +245,7 @@ export const useChatStore = defineStore('chat', () => {
             if (msg) msg.suggestions = data.suggestions
           },
           onDone(data) {
+            if (isDone || requestRevision !== revision) return
             isDone = true
             const msg = messages.value.find((m) => m.id === assistantMsg.id)
             if (msg) {
@@ -212,6 +261,7 @@ export const useChatStore = defineStore('chat', () => {
               // 优先使用后端权威的首 token 用时（秒），客户端测量仅作兜底
               const timeToFirstToken =
                 data.time_to_first_token != null ? data.time_to_first_token : clientTtft
+              msg.questionnaire = undefined
               msg.citations = data.citations || []
               msg.assistantMessageId = data.assistant_message_id
               msg.traceId = data.trace_id
@@ -236,59 +286,23 @@ export const useChatStore = defineStore('chat', () => {
                 })
               }
 
-              typewriter?.cancel()
-              let typingCompleted = false
-              const nextTypewriter = typeRemainingText({
-                currentText: msg.content || '',
-                targetText: data.answer || msg.content || '',
-                onUpdate(text) {
-                  msg.content = text
-                },
-                onComplete() {
-                  typingCompleted = true
-                  msg.isStreaming = false
-                  isStreaming.value = false
-                  typewriter = null
-                },
-              })
-              typewriter = typingCompleted ? null : nextTypewriter
-            } else {
-              isStreaming.value = false
-            }
-          },
-          onError(data) {
-            typewriter?.cancel()
-            typewriter = null
-            error.value = data.error
-            const msg = messages.value.find((m) => m.id === assistantMsg.id)
-            if (msg) {
-              msg.content = `错误：${data.error}`
+              // 已收到权威正文时一次校正并解锁输入，无需再次模拟打字。
+              msg.content = data.answer || msg.content
               msg.isStreaming = false
             }
             isStreaming.value = false
           },
+          onError(data) {
+            fail(data.error || '问诊服务暂不可用，请稍后重试。')
+          },
           onStreamEnd() {
-            const msg = messages.value.find((m) => m.id === assistantMsg.id)
-            if (msg && msg.isStreaming) {
-              if (!msg.content) {
-                msg.content = '请求已结束，但未收到完整响应。请重试。'
-              }
-              msg.isStreaming = false
-              isStreaming.value = false
-            }
+            fail('回答中断，未收到完整内容，请重试。')
           },
         },
       )
     } catch (e: unknown) {
-      if (e instanceof Error && e.name === 'AbortError') return
-      const message = e instanceof Error ? e.message : String(e)
-      error.value = message
-      const msg = messages.value.find((m) => m.id === assistantMsg.id)
-      if (msg) {
-        msg.content = `请求失败：${message}`
-        msg.isStreaming = false
-      }
-      isStreaming.value = false
+      if (isDone || (e instanceof Error && e.name === 'AbortError')) return
+      fail(e instanceof Error && !(e instanceof TypeError) ? e.message : '网络连接中断，请重试。')
     }
   }
 
@@ -305,34 +319,45 @@ export const useChatStore = defineStore('chat', () => {
     ])
 
     const aggregator = createEventAggregator(false)
+    const thinkingSteps = new Set<string>()
+    let isGeneral = false
 
     for (const item of rawEvents) {
       const eventType = item.event || ''
       if (SKIP_EVENT_TYPES.has(eventType)) continue
-      aggregator.consume(eventType, item.data || {})
+      if (eventType === 'thinking_progress') {
+        if (item.data?.stage === 'chat') isGeneral = true
+        const step = describeProgress(item.data)
+        if (step) thinkingSteps.add(step)
+      } else {
+        aggregator.consume(eventType, item.data || {})
+      }
     }
 
     aggregator.finalize()
-    return aggregator.getSnapshot()
+    return { ...aggregator.getSnapshot(), thinkingSteps: [...thinkingSteps], isGeneral }
   }
 
   async function loadHistory(sid: string) {
+    clearChat()
+    const requestRevision = revision
+    loadingHistory.value = true
     try {
       const detail = await getSessionDetail(sid)
-      if (!detail) return
+      if (requestRevision !== revision) return
+      if (!detail || detail.session_id !== sid) throw new Error('会话不可用')
 
-      sessionId.value = detail.session_id
-      sessionTitle.value = null
-      messages.value = []
+      sessionId.value = sid
+      sessionTitle.value = detail.question || detail.turns?.[0]?.user_message?.content || null
 
       if (detail.turns && detail.turns.length > 0) {
         for (const turn of detail.turns as SessionTurn[]) {
-          if (turn.user_message?.content) {
+          if (turn.user_message?.content || turn.user_message?.images?.length) {
             messages.value.push({
               id: genId(),
               role: 'user',
-              content: turn.user_message.content,
-              images: ((turn.user_message as Record<string, unknown>).images as string[]) || [],
+              content: turn.user_message.content || '',
+              images: turn.user_message.images || [],
               timestamp: turn.user_message.timestamp || new Date().toISOString(),
             })
           }
@@ -341,7 +366,8 @@ export const useChatStore = defineStore('chat', () => {
               event: string
               data: Record<string, unknown>
             }>
-            const { agentEvents, thinkingBlocks, delegations } = reconstructFromEvents(rawEvents)
+            const { agentEvents, thinkingBlocks, thinkingSteps, isGeneral, delegations } =
+              reconstructFromEvents(rawEvents)
             const am = turn.assistant_message as Record<string, unknown>
             messages.value.push({
               id: genId(),
@@ -355,6 +381,8 @@ export const useChatStore = defineStore('chat', () => {
               citations: (am.citations as ChatMessage['citations']) || [],
               agentEvents,
               thinkingBlocks,
+              thinkingSteps,
+              isGeneral,
               delegations,
               metadata: {
                 swarmEnabled: am.mode === 'swarm',
@@ -362,7 +390,7 @@ export const useChatStore = defineStore('chat', () => {
                 totalTime: am.total_time as number,
                 timeToFirstToken: am.time_to_first_token as number | undefined,
                 subtasksCompleted: am.subtasks_completed as number,
-                usage: { total_tokens: (detail.total_tokens as number) || 0 },
+                usage: { total_tokens: turn.assistant_message.total_tokens ?? 0 },
                 performanceMetrics: {
                   parallelEfficiency: (detail.parallel_efficiency as number) || 0,
                   informationCoverage: (detail.information_coverage as number) || 0,
@@ -385,7 +413,8 @@ export const useChatStore = defineStore('chat', () => {
         if (detail.answer) {
           const rawEvents =
             (detail.agent_events as Array<{ event: string; data: Record<string, unknown> }>) || []
-          const { agentEvents, thinkingBlocks } = reconstructFromEvents(rawEvents)
+          const { agentEvents, thinkingBlocks, thinkingSteps, isGeneral } =
+            reconstructFromEvents(rawEvents)
 
           messages.value.push({
             id: genId(),
@@ -396,6 +425,8 @@ export const useChatStore = defineStore('chat', () => {
             suggestions: (detail.suggestions as string[]) || [],
             agentEvents,
             thinkingBlocks,
+            thinkingSteps,
+            isGeneral,
             metadata: {
               swarmEnabled: detail.mode === 'swarm',
               agentsInvolved: (detail.agents_involved as string[]) || [],
@@ -412,15 +443,22 @@ export const useChatStore = defineStore('chat', () => {
           })
         }
       }
-    } catch (e: unknown) {
-      const message = e instanceof Error ? e.message : String(e)
-      error.value = `加载历史会话失败：${message}`
+    } catch {
+      if (requestRevision !== revision) return
+      sessionId.value = null
+      sessionTitle.value = null
+      messages.value = []
+      error.value = '加载历史会话失败，请检查网络或重新选择会话。'
+    } finally {
+      if (requestRevision === revision) loadingHistory.value = false
     }
   }
 
   function clearChat() {
-    typewriter?.cancel()
-    typewriter = null
+    revision++
+    loadingHistory.value = false
+    clarifyWaitBeganAt = null
+    clarifyWaitMs = 0
     messages.value = []
     sessionId.value = null
     sessionTitle.value = null
@@ -431,10 +469,14 @@ export const useChatStore = defineStore('chat', () => {
 
   async function submitAnswers(questionnaireId: string, answers: Record<string, unknown>) {
     const msg = messages.value.find((m) => m.questionnaire?.questionnaire_id === questionnaireId)
+    if (!msg || !sessionId.value || !questionnaireId) return
+    const requestRevision = revision
+    msg.questionnaireError = undefined
+    error.value = null
     // 结算填写窗口：提交动作发出即视为用户输入结束
     settleClarifyWait()
     try {
-      const resp = await fetch('/api/chat/answer', {
+      const resp = await sessionFetch('/api/chat/answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -443,11 +485,13 @@ export const useChatStore = defineStore('chat', () => {
           session_id: sessionId.value,
         }),
       })
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`)
-      }
+      if (!resp.ok) throw new Error('请检查网络或重新登录')
+      const result = await resp.json()
+      if (result.success !== true) throw new Error(result.message || '问卷已过期')
     } catch (e: unknown) {
-      const message = e instanceof Error ? e.message : String(e)
+      if (requestRevision !== revision || msg.questionnaire?.questionnaire_id !== questionnaireId)
+        return
+      const message = e instanceof Error ? e.message : '提交未完成'
       // 失败时保留问卷卡片并置错误态，供用户重试（避免后端一直等答案、SSE 挂起导致卡死）
       // 重试期间仍是用户时间，重新开窗
       clarifyWaitBeganAt = performance.now()
@@ -467,10 +511,12 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
+    effort,
     sessionId,
     sessionTitle,
     messages,
     isStreaming,
+    loadingHistory,
     error,
     sendMessage,
     loadHistory,

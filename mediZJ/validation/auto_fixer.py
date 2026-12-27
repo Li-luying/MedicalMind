@@ -7,7 +7,7 @@
 - 自动修复（在可能的情况下）
 - 保持 Agent 输出质量
 """
-from typing import Dict, Any, List
+from typing import List
 from loguru import logger
 from mediZJ.core.prompt_loader import PromptLoader
 

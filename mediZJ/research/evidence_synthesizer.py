@@ -49,8 +49,8 @@ class EvidenceSynthesizer:
     async def synthesize(
         self,
         query: str,
-        web_results: List[SearchResult] = None,
-        kb_results: List[Dict[str, Any]] = None
+        web_results: Optional[List[SearchResult]] = None,
+        kb_results: Optional[List[Dict[str, Any]]] = None
     ) -> ResearchReport:
         """
         综合多来源信息
@@ -149,7 +149,7 @@ class EvidenceSynthesizer:
             if numbers:
                 try:
                     report.confidence = float(numbers[0])
-                except:
+                except ValueError:
                     report.confidence = 0.5
         else:
             report.confidence = 0.5

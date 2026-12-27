@@ -10,6 +10,7 @@ SupervisorGraph — 替代 SwarmCoordinator.process() 的 LangGraph 主图
 采用 Map-Reduce 模式：Send API 并行扇出 Worker，synthesize_results 汇总。
 """
 import asyncio
+from copy import copy
 import time
 import re
 import uuid
@@ -18,15 +19,16 @@ from typing import Dict, Any, List, Optional, Callable
 from loguru import logger
 
 from langgraph.graph import StateGraph, START, END
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send, interrupt
 from langgraph.checkpoint.memory import MemorySaver
 
-from mediZJ.lgraph.supervisor_state import SupervisorState
+from mediZJ.lgraph.supervisor_state import SupervisorState, WorkerInput
 from mediZJ.lgraph.agent_subgraph import build_agent_subgraph
 from mediZJ.lgraph.tool_registry import ToolRegistry
-from mediZJ.lgraph.decompose_rules import try_rule_decompose
+from mediZJ.lgraph.decompose_rules import confirmed_consultation, first_turn_education, try_rule_decompose
 from mediZJ.swarm.events import Event, EventType
-from mediZJ.swarm.intent_classifier import IntentClassifier
+from mediZJ.swarm.intent_classifier import IntentClassifier, try_rule_classify
 from mediZJ.swarm.lead_agent import _QUESTION_TOOL_SCHEMA
 
 # Trace
@@ -43,48 +45,62 @@ async def retrieve_memories_with_intent_gate(
     session_id: str,
     question: str,
     intent: str = "medical",
+    *,
+    state: Optional[SupervisorState] = None,
 ) -> Dict[str, Any]:
-    """检索短期记忆，并按意图门控 Mem0 长期记忆检索。
-
-    意图分类在独立的 intent_classify 节点完成，此处仅消费其结果：
-    仅 medical（澄清后）路径到达本节点，长期记忆始终检索；
-    保留 intent 门控逻辑以兼容外部调用（others 跳过 Mem0）。
-    任何异常降级为空列表，不阻断链路。
-    """
-    # 短期记忆检索（完整历史）
-    recent_task = asyncio.create_task(
-        coordinator.short_term_memory.get_recent_messages(
-            session_id=session_id, limit=None,
-        )
+    """先确认本轮历史。仅在需要澄清或分解时等待相似案例，保留个人档案。"""
+    recent_history = await coordinator.short_term_memory.get_recent_messages(
+        session_id=session_id, limit=None,
     )
-
-    recent_history = await recent_task
-
+    # 仅澄清与分解使用 similar_memories，直达咨询时不等待无消费者的远程检索。
+    skip = intent == "others"
+    if state is not None:
+        current = {**state, "recent_history": recent_history}
+        skip = skip or bool(first_turn_education(current)) or (
+            _clear_followup(current) and try_rule_decompose(current) is not None
+        )
     similar_memories: List[Dict[str, Any]] = []
-    if intent == "others":
-        logger.info("[SupervisorGraph] 意图=others，跳过长期记忆检索")
-    else:
+    if not skip:
         try:
-            similar_memories = (
-                await coordinator.long_term_memory.search_similar_sessions(
-                    query=question, limit=3,
-                )
+            similar_memories = await coordinator.long_term_memory.search_similar_sessions(
+                query=question, limit=3,
             )
-        except BaseException as exc:
-            logger.warning(f"长期记忆检索失败: {exc}")
-            similar_memories = []
+        except Exception as exc:
+            logger.warning("长期记忆检索失败 ({})", type(exc).__name__)
 
     return {
         "recent_history": recent_history,
         "similar_memories": similar_memories,
-        "skip_long_term_retrieval": intent == "others",
+        "skip_long_term_retrieval": skip,
     }
 
 
-async def classify_intent(coordinator, question: str) -> Dict[str, Any]:
-    """独立意图分类：others（寒暄/致谢/无关）→ 闲聊直答；medical → 澄清流程。"""
+def _clear_followup(state: Dict[str, Any]) -> bool:
+    """同一判定用于澄清与检索，避免因提前跳过检索而丢失后续需要的上下文。"""
+    return (
+        state.get("clarify_round", 0) == 0
+        and state.get("intent") == "medical"
+        and (state.get("intent_source") == "rule" or state.get("intent_confidence", 0.0) >= 0.95)
+        and bool(state.get("recent_history"))
+    )
+
+
+async def classify_intent(
+    coordinator, question: str, session_id: str = "",
+    on_content: Optional[Callable[[str], None]] = None,
+    on_analyzing: Optional[Callable[[], None]] = None,
+) -> Dict[str, Any]:
+    """明确意图按规则处理，开放问题在模型判断为非医疗时直接回答。"""
     classifier = getattr(coordinator, "intent_classifier", None) or IntentClassifier()
-    result = await classifier.classify(question)
+    if isinstance(classifier, IntentClassifier) and session_id and not try_rule_classify(question):
+        try:
+            history = await coordinator.short_term_memory.get_recent_messages(session_id=session_id, limit=8)
+        except Exception as exc:
+            logger.warning("分流时读取当前对话失败 ({})", type(exc).__name__)
+            history = []
+        result = await classifier.classify_or_answer(question, history, on_content, on_analyzing)
+    else:
+        result = await classifier.classify(question)
     return {
         "intent": result.intent,
         "intent_confidence": result.confidence,
@@ -93,11 +109,12 @@ async def classify_intent(coordinator, question: str) -> Dict[str, Any]:
         "skip_long_term_retrieval": result.skip_long_term,
         # others 意图：直接聊天回应，跳过任务分解
         "chat_mode": result.skip_long_term,
+        "chat_reply_text": result.reply if result.skip_long_term else "",
     }
 
 
 def route_by_intent(state: Dict[str, Any]) -> str:
-    """根据意图路由：others（寒暄/无关话题）→ 闲聊直答；medical → 先检索记忆再澄清。"""
+    """根据意图路由：others（寒暄/无关话题）→ 非医疗直答；medical → 先检索记忆再澄清。"""
     if state.get("chat_mode") or state.get("intent") == "others":
         return "chat_reply"
     return "retrieve_memories"
@@ -108,7 +125,7 @@ def build_supervisor_graph(
     tool_registry: ToolRegistry,    # 共享的 ToolRegistry
     event_callback: Optional[Callable] = None,
     hitl_enabled: bool = False,
-) -> StateGraph:
+) -> CompiledStateGraph:
     """
     构建主 SupervisorGraph
 
@@ -124,25 +141,64 @@ def build_supervisor_graph(
         编译后的 CompiledStateGraph
     """
     lead_agent = coordinator.lead_agent
-    consultation_worker = coordinator.get_worker("consultation_agent")
-    diagnostic_worker = coordinator.get_worker("diagnostic_agent")
-    research_worker = coordinator.get_worker("research_agent")
+    # 临时医疗会话由服务端先行分流。空元组也代表完全隔离的第一轮。
+    temporary_history = getattr(coordinator, "temporary_history", None)
+    temporary = isinstance(temporary_history, tuple)
 
     def _get_worker_by_id(agent_id: str):
-        mapping = {
-            "consultation_agent": consultation_worker,
-            "diagnostic_agent": diagnostic_worker,
-            "research_agent": research_worker,
-        }
-        return mapping.get(agent_id)
+        return coordinator.get_worker(agent_id)
 
     # ===== 节点函数 =====
 
     async def _intent_classify(state: SupervisorState) -> dict:
-        """节点: 独立意图分类（others → 闲聊直答；medical → 澄清流程）"""
-        result = await classify_intent(coordinator, state["question"])
+        """节点: 独立意图分类（others → 非医疗直答；medical → 澄清流程）"""
+        announced = False
 
-        if event_callback:
+        def emit_analysis() -> None:
+            if event_callback:
+                event_callback(Event(
+                    type=EventType.THINKING_PROGRESS, source_agent="intent_classifier",
+                    data={"stage": "analyze"},
+                ))
+
+        def emit_general(token: str) -> None:
+            nonlocal announced
+            if not event_callback:
+                return
+            if not announced:
+                announced = True
+                event_callback(Event(
+                    type=EventType.INTENT_CLASSIFIED, source_agent="intent_classifier",
+                    data={"intent": "others", "confidence": 1.0, "source": "llm",
+                          "reason": "直接回答非医疗问题", "skip_long_term_retrieval": True},
+                ))
+            event_callback(Event(
+                type=EventType.AGENT_CONTENT_DELTA,
+                source_agent="lead_agent",
+                data={"token": token, "is_final": True},
+            ))
+
+        context = state.get("context") or {}
+        if temporary:
+            rule = try_rule_classify(state["question"])
+            result = {
+                "intent": "medical", "intent_source": "rule" if rule and not rule.skip_long_term else "context",
+                "intent_confidence": 0.9, "intent_reason": "临时问诊",
+                "skip_long_term_retrieval": True, "chat_mode": False,
+            }
+        elif state.get("task_id") or context.get("has_images") or state.get("safety_flags"):
+            # 带入的任务/图片优先于“你好”等简短的附言。
+            result = {
+                "intent": "medical", "intent_source": "context", "intent_confidence": 0.9,
+                "intent_reason": "存在医疗任务或附件", "skip_long_term_retrieval": False, "chat_mode": False,
+            }
+        else:
+            result = await classify_intent(
+                coordinator, state["question"], state["session_id"],
+                on_content=emit_general if event_callback else None, on_analyzing=emit_analysis,
+            )
+
+        if event_callback and not announced:
             event_callback(Event(
                 type=EventType.INTENT_CLASSIFIED,
                 source_agent="intent_classifier",
@@ -160,19 +216,34 @@ def build_supervisor_graph(
 
     async def _retrieve_memories(state: SupervisorState) -> dict:
         """节点: 检索短期记忆 + 长期记忆（位于 clarify 之前，供澄清判断参考）"""
+        prepare = getattr(coordinator, "prepare_medical", None)
+        if prepare:
+            prepare()
+        if temporary:
+            return {
+                "recent_history": list(temporary_history or ()), "similar_memories": [],
+                "skip_long_term_retrieval": True, "personal_profile": "",
+            }
         try:
             result = await retrieve_memories_with_intent_gate(
                 coordinator=coordinator,
                 session_id=state["session_id"],
                 question=state["question"],
                 intent=state.get("intent", "medical"),
+                state=state,
             )
-        except BaseException as exc:
+        except Exception as exc:
             logger.warning(f"记忆检索失败，使用空记忆继续: {exc}")
-            result = {"recent_history": [], "similar_memories": [], "context": {}}
+            result = {"recent_history": [], "similar_memories": []}
+
+        context = state.get("context") or {}
+        read_experiences = getattr(coordinator, "experience_reader", None)
+        if read_experiences:
+            context = {**context, **await asyncio.to_thread(read_experiences)}
+            result["context"] = context
 
         # 刷新 Worker 档案（含已验证的应答策略）
-        verified = state.get("context", {}).get("verified_experiences", "")
+        verified = context.get("verified_experiences", "")
         coordinator._refresh_worker_profiles(verified)
 
         personal_text = coordinator.personal_profile.to_text()
@@ -188,8 +259,6 @@ def build_supervisor_graph(
 
     # clarify 最大轮数（LLM 自决 + 硬上限）
     _CLARIFY_MAX_ROUNDS = 3
-    # 追问轮短路的意图置信度门限
-    _CLARIFY_SKIP_CONFIDENCE = 0.95
 
     async def _clarify_decide(state: SupervisorState) -> dict:
         """节点: 澄清决策——LLM 判断是否需要（继续）发问卷
@@ -251,18 +320,13 @@ def build_supervisor_graph(
                 ),
             }
 
-        # 追问轮短路：医疗意图 + 已有对话历史时，不再花一次 LLM 判断是否追问
-        # （历史里已有上一轮的症状描述与结论，此处判定几乎恒为"无需追问"）
-        # 规则快路（source="rule"）显式参与短路，而不是靠置信度数值间接控制。
-        if (
-            current_round == 0
-            and state.get("intent") == "medical"
-            and (
-                state.get("intent_source") == "rule"
-                or state.get("intent_confidence", 0.0) >= _CLARIFY_SKIP_CONFIDENCE
-            )
-            and state.get("recent_history")
-        ):
+        if first_turn_education(state):
+            think_start = time.monotonic()
+            _emit_clarify_thinking("独立健康科普问题，无需填写问卷。", "skipped")
+            _emit_clarify_done("skipped")
+            return {"clarify_complete": True, "collected_info": ""}
+
+        if _clear_followup(dict(state)):
             logger.info("[SupervisorGraph] clarify 短路：追问轮且意图明确，跳过 LLM 判定")
             think_start = time.monotonic()
             _emit_clarify_thinking("已有上一轮对话信息，无需追问，直接进入分析。", "skipped")
@@ -320,6 +384,7 @@ def build_supervisor_graph(
             _emit_clarify_done()
             return {
                 "clarify_complete": True,
+                "direct_consultation": confirmed_consultation(state, response.content),
                 "collected_info": _merge_clarify_info(
                     state.get("clarify_rounds", [])
                 ),
@@ -396,7 +461,6 @@ def build_supervisor_graph(
                 "questionnaire_id": questionnaire_id,
                 "questionnaire_data": questionnaire_data,
                 "source_agent": lead_agent.agent_id,
-                "_questions_ref": questions,
             },
             "clarify_complete": False,
         }
@@ -419,9 +483,9 @@ def build_supervisor_graph(
 
         # 日志用问题文本格式化（避免展示 q0/q1 内部 key）
         from mediZJ.core.tools.questionnaire import format_answers_for_llm
-        questions_ref = pending.get("_questions_ref", [])
+        questions_ref = pending["questionnaire_data"]["questions"]
         readable = format_answers_for_llm(questions_ref, answers) or "（空回答）"
-        logger.info(f"[SupervisorGraph] 收到第 {round_no} 轮问卷回答: {readable}")
+        logger.info("[SupervisorGraph] 收到第 {} 轮问卷回答", round_no)
 
         if event_callback:
             event_callback(Event(
@@ -456,7 +520,7 @@ def build_supervisor_graph(
 
     async def _assess_decompose(state: SupervisorState) -> dict:
         """节点: 任务分解（替代 coordinator._do_assess_decompose）"""
-        # 规则短路：追问轮 + 单点诉求恒为「1 个 consultation 子任务」，无需 LLM
+        # 独立科普、单点追问直接交给咨询 Worker。
         rule_subtasks = try_rule_decompose(state)
         if rule_subtasks is not None:
             logger.info("[SupervisorGraph] 任务分解规则短路: 1 个 consultation 子任务")
@@ -465,7 +529,8 @@ def build_supervisor_graph(
                     type=EventType.AGENT_THINKING,
                     source_agent="lead_agent",
                     data={
-                        "content": "单点追问，直接由健康咨询 Agent 作答。",
+                        "content": "单一健康咨询，直接由健康咨询 Agent 作答。",
+                        "topic": "advice" if state.get("direct_consultation") else first_turn_education(state),
                         "iteration": 1,
                         "phase": "decompose",
                         "title": "任务分解",
@@ -554,8 +619,10 @@ def build_supervisor_graph(
         agent_id = task.get("assigned_agent", "consultation_agent")
         worker = _get_worker_by_id(agent_id)
         if worker is None:
-            worker = consultation_worker
-            agent_id = worker.agent_id
+            worker = _get_worker_by_id("consultation_agent")
+            agent_id = "consultation_agent"
+        # 并行子任务可以使用同一类 Worker，回调只属于各自的调用。
+        worker = copy(worker)
 
         sub_session_id = f"{state['session_id']}:{agent_id}:{task.get('id', 'single')}"
 
@@ -567,6 +634,12 @@ def build_supervisor_graph(
                 event_callback,
                 stream_final_content=True,
             )
+
+        def report_step(stage: str) -> None:
+            if event_callback:
+                event_callback(Event(
+                    type=EventType.THINKING_PROGRESS, source_agent=agent_id, data={"stage": stage},
+                ))
 
         # Trace: AGENT span
         _ctx = traced_span(SpanType.AGENT, name=agent_id) if TRACE_AVAILABLE else None
@@ -584,6 +657,7 @@ def build_supervisor_graph(
                 on_tool_step=worker.on_tool_step,
                 on_thinking_done=worker.on_thinking_done,
                 on_content_token=worker.on_content_token,
+                on_progress=report_step if event_callback else None,
             )
 
             result = await subgraph.ainvoke({
@@ -597,7 +671,7 @@ def build_supervisor_graph(
                 "collected_info": state.get("collected_info", ""),
                 "recent_history": state.get("recent_history", []),
                 "max_iterations": worker.config.get('max_iterations', 10),
-                "max_tool_calls": 2,
+                "max_tool_calls": 1,
             })
         finally:
             if _ctx:
@@ -614,17 +688,18 @@ def build_supervisor_graph(
         from mediZJ.swarm.swarm_coordinator import parse_followups
         final_answer, followups = parse_followups(final_answer)
 
-        # 保存 SessionSummary
-        coordinator._save_session_summary(
-            session_id=state["session_id"],
-            question=state["question"],
-            agent_id=agent_id,
-            final_answer=final_answer,
-            start_time=datetime.fromisoformat(state["start_time"])
-                if state.get("start_time") else datetime.now(),
-            usage=token_usage,
-            message_count=msg_count,
-        )
+        if not temporary:
+            # 保存 SessionSummary
+            coordinator._save_session_summary(
+                session_id=state["session_id"],
+                question=state["question"],
+                agent_id=agent_id,
+                final_answer=final_answer,
+                start_time=datetime.fromisoformat(state["start_time"])
+                    if state.get("start_time") else datetime.now(),
+                usage=token_usage,
+                message_count=msg_count,
+            )
 
         # 只保留正文真正引用过的来源：模型没标注 [N] 就不挂参考资料
         from mediZJ.swarm.swarm_coordinator import filter_used_citations
@@ -643,16 +718,23 @@ def build_supervisor_graph(
                         data={"token": reference_text, "is_final": True},
                     ))
 
-        # 子会话合并到主会话
-        await coordinator.short_term_memory.add_message(
-            session_id=state["session_id"], role="user",
-            content=state["question"],
-        )
-        coordinator.short_term_memory.merge_sub_session(
-            main_session_id=state["session_id"],
-            sub_session_id=sub_session_id,
-            summary_text=final_answer,
-        )
+        if not temporary:
+            # 子会话合并到主会话
+            await coordinator.short_term_memory.add_message(
+                session_id=state["session_id"], role="user",
+                content=state["question"],
+            )
+            memory = coordinator.short_term_memory
+            if getattr(memory, "storage_type", None) == "redis":
+                # 单 Agent 回答也走异步追加和压缩检查，避免同步 Redis 调用阻塞主图。
+                await memory.add_message(state["session_id"], "assistant", final_answer)
+                await asyncio.to_thread(memory.clear_session, sub_session_id)
+            else:
+                memory.merge_sub_session(
+                    main_session_id=state["session_id"],
+                    sub_session_id=sub_session_id,
+                    summary_text=final_answer,
+                )
 
         return {
             "final_answer": final_answer,
@@ -665,40 +747,37 @@ def build_supervisor_graph(
                 f"单任务路由到 {agent_id}" if len(subtasks) == 1
                 else "无可用子任务，降级到 ConsultationAgent"
             ),
-            "suggestions": followups or coordinator.extract_suggestions(final_answer),
+            "suggestions": followups or result.get("suggestions") or coordinator.extract_suggestions(final_answer),
         }
 
     async def _chat_reply_node(state: SupervisorState) -> dict:
-        """节点: 闲聊模式——others 意图时 LeadAgent 直接聊天回应，跳过任务分解"""
-        # 闲聊分支不经过 retrieve_memories 节点，此处自检索完整历史
-        recent_history: List[Dict[str, Any]] = []
-        try:
-            recent_history = await coordinator.short_term_memory.get_recent_messages(
-                session_id=state["session_id"], limit=None,
-            )
-        except BaseException as exc:
-            logger.warning(f"闲聊分支短期记忆检索失败: {exc}")
-
-        enhanced_context = {
-            "personal_profile": state.get("personal_profile", ""),
-            "recent_history": recent_history,
-        }
-
-        _ctx = traced_span(SpanType.STAGE, name="chat_reply") if TRACE_AVAILABLE else None
-        if _ctx:
-            _ctx.__enter__()
-
-        try:
-            reply = await lead_agent.chat_reply(
-                question=state["question"],
-                context=enhanced_context,
-                event_callback=event_callback,
-            )
-        finally:
+        """节点: 非医疗请求复用分流阶段的回答，纯问候由 LeadAgent 直接回应"""
+        # 联合分流已推送非医疗正文，此处仅写入短期历史。明确的寒暄则
+        # 只调用一次聊天模型，无需把以往的健康记录发给它。
+        answer = state.get("chat_reply_text")
+        if not answer:
+            recent_history: List[Dict[str, Any]] = []
+            if state.get("intent_source") != "rule":
+                try:
+                    recent_history = await coordinator.short_term_memory.get_recent_messages(
+                        session_id=state["session_id"], limit=None,
+                    )
+                except Exception as exc:
+                    logger.warning("闲聊短期记忆检索失败 ({})", type(exc).__name__)
+            _ctx = traced_span(SpanType.STAGE, name="chat_reply") if TRACE_AVAILABLE else None
             if _ctx:
-                _ctx.__exit__(None, None, None)
+                _ctx.__enter__()
+            try:
+                reply = await lead_agent.chat_reply(
+                    question=state["question"],
+                    context={"recent_history": recent_history},
+                    event_callback=event_callback,
+                )
+            finally:
+                if _ctx:
+                    _ctx.__exit__(None, None, None)
 
-        answer = reply.get("answer", "")
+            answer = reply.get("answer", "")
 
         # 记录到短期记忆（chat 模式也需要，否则后续"我刚才问了什么"无法召回）
         await coordinator.short_term_memory.add_message(
@@ -710,7 +789,7 @@ def build_supervisor_graph(
             content=answer,
         )
 
-        logger.info(f"[SupervisorGraph] 闲聊回复完成: {answer[:100]}")
+        logger.info("[SupervisorGraph] 非医疗回复完成")
 
         return {
             "final_answer": answer,
@@ -719,7 +798,7 @@ def build_supervisor_graph(
             "agents_involved": ["lead_agent"],
             "swarm_enabled": False,
             "mode": "chat",
-            "route_reason": "意图为 others，LeadAgent 直接聊天回应",
+            "route_reason": "非医疗请求，模型直接回答",
             "suggestions": [],
             "subtasks": [],
         }
@@ -732,25 +811,36 @@ def build_supervisor_graph(
         subtasks = state.get("subtasks", [])
         logger.info(f"[SupervisorGraph] Swarm Map-Reduce: {len(subtasks)} Workers")
 
-        # 初始化 swarm 状态字段
+        # 模型可能省略或重复编号，状态、子会话和结果必须共用同一个编号。
+        seen: set[str] = set()
+        normalized = []
+        for task in subtasks:
+            task_id = str(task.get("id") or "")
+            if not task_id or task_id in seen:
+                task_id = str(uuid.uuid4())
+            seen.add(task_id)
+            agent_id = task.get("assigned_agent")
+            if not isinstance(agent_id, str) or _get_worker_by_id(agent_id) is None:
+                agent_id = "consultation_agent"
+            normalized.append({**task, "id": task_id, "assigned_agent": agent_id})
         return {
+            "subtasks": normalized,
             "swarm_contributions": {},
-            "swarm_subtasks_status": {
-                st.get("id", str(i)): "pending"
-                for i, st in enumerate(subtasks)
-            },
+            "swarm_subtasks_status": {task_id: "pending" for task_id in seen},
             "swarm_enabled": True,
             "mode": "swarm",
             "swarm_events": [],
         }
 
-    async def _worker_executor_node(state: Dict) -> dict:
+    async def _worker_executor_node(state: WorkerInput) -> dict:
         """Send 目标节点: 每个 Worker 独立执行 AgentSubGraph（Map 阶段）"""
         agent_id = state.get("agent_id", "consultation_agent")
         worker = _get_worker_by_id(agent_id)
         if worker is None:
-            worker = consultation_worker
-            agent_id = worker.agent_id
+            worker = _get_worker_by_id("consultation_agent")
+            agent_id = "consultation_agent"
+        # 并行子任务可以使用同一类 Worker，回调只属于各自的调用。
+        worker = copy(worker)
 
         subtask = state.get("subtask", {})
         sub_session_id = state.get("sub_session_id", "")
@@ -796,7 +886,7 @@ def build_supervisor_graph(
                     "collected_info": state.get("collected_info", ""),
                     "recent_history": state.get("recent_history", []),
                     "max_iterations": worker.config.get('max_iterations', 10),
-                    "max_tool_calls": 2,
+                    "max_tool_calls": 1,
                 }),
                 timeout=90.0,
             )
@@ -845,7 +935,7 @@ def build_supervisor_graph(
                 }]
             },
             "swarm_subtasks_status": {
-                subtask.get("id", ""): "completed"
+                subtask.get("id", ""): "timeout" if timeout_occurred else "completed"
             },
             "timeout_occurred": timeout_occurred,
         }
@@ -890,12 +980,10 @@ def build_supervisor_graph(
 
         # Step 1: 收集所有 Worker 的 references，按 doc_id 去重
         all_refs: Dict[str, Dict] = {}  # doc_id -> ref
-        agent_ref_map: Dict[str, List[Dict]] = {}  # agent_id -> [(old_index, doc_id)]
-
         for agent_id, contribs in contributions.items():
-            agent_refs = []
-            for contrib in contribs:
+            if contribs:
                 completed_agents.append(agent_id)
+            for contrib in contribs:
                 # 累加 token
                 u = contrib["result"].get("usage", {})
                 swarm_usage["prompt_tokens"] += u.get("prompt_tokens", 0)
@@ -908,10 +996,6 @@ def build_supervisor_graph(
                     doc_id = ref.get("doc_id", "")
                     if doc_id and doc_id not in all_refs:
                         all_refs[doc_id] = ref
-                    if doc_id:
-                        agent_refs.append({"old_index": ref.get("index", 0), "doc_id": doc_id})
-            if agent_refs:
-                agent_ref_map[agent_id] = agent_refs
 
         # Step 2: 按原始 index 排序后重新编号
         sorted_refs = sorted(all_refs.values(), key=lambda r: r.get("index", 0))
@@ -923,18 +1007,7 @@ def build_supervisor_graph(
             swarm_citations.append(ref_copy)
             doc_to_new_index[ref.get("doc_id", "")] = new_idx
 
-        # Step 3: 构建 old_index -> new_index 映射（per agent）
-        renumber_map: Dict[str, Dict[int, int]] = {}
-        for agent_id, refs in agent_ref_map.items():
-            mapping = {}
-            for r in refs:
-                old_idx = r["old_index"]
-                doc_id = r["doc_id"]
-                new_idx = doc_to_new_index.get(doc_id, old_idx)
-                mapping[old_idx] = new_idx
-            renumber_map[agent_id] = mapping
-
-        # Step 4: 构建临时 SharedContext（先注入 Contribution，再 apply renumber）
+        # 每个子任务的引用编号独立，同一 Worker 的不同子任务都可能从 [1] 开始。
         from mediZJ.swarm.shared_context import SharedContext
         shared_ctx = SharedContext(session_id=session_id)
         for agent_id, contribs in contributions.items():
@@ -947,8 +1020,8 @@ def build_supervisor_graph(
                     result=dict(contrib["result"]),  # 复制避免修改原数据
                 ))
 
-        # Step 5: 替换各贡献文本中的旧引用编号为新编号（匹配原 swarm 的 _apply_renumber_map）
-        _apply_renumber_to_contributions(shared_ctx, renumber_map)
+        # 各段正文使用自己的原始编号。
+        _apply_renumber_to_contributions(shared_ctx, doc_to_new_index)
 
         timeout_occurred = state.get("timeout_occurred", False)
         final_answer = await lead_agent.synthesize_results(
@@ -985,25 +1058,30 @@ def build_supervisor_graph(
                         data={"token": reference_text, "is_final": True},
                     ))
 
-        # 保存综合回复到主会话（用户真实看到的回答，与单 Agent / 闲聊对齐）
-        await coordinator.short_term_memory.add_message(
-            session_id=session_id,
-            role="assistant",
-            content=final_answer,
-        )
+        if not temporary:
+            # 保存用户问题到主会话
+            await coordinator.short_term_memory.add_message(
+                session_id=session_id,
+                role="user",
+                content=state["question"],
+            )
 
-        # 清理 Worker 子会话（综合回复已保存，子会话不再需要）
-        for agent_id, contribs in contributions.items():
-            for contrib in contribs:
-                sub_session_id = f"{session_id}:{agent_id}:{contrib.get('subtask_id', '')}"
-                coordinator.short_term_memory.clear_session(sub_session_id)
+            # 保存综合回复到主会话（用户真实看到的回答，与单 Agent / 闲聊对齐）
+            await coordinator.short_term_memory.add_message(
+                session_id=session_id,
+                role="assistant",
+                content=final_answer,
+            )
 
-        # 保存用户问题到主会话
-        await coordinator.short_term_memory.add_message(
-            session_id=session_id,
-            role="user",
-            content=state["question"],
-        )
+            # 清理 Worker 子会话（综合回复已保存，子会话不再需要）
+            for agent_id, contribs in contributions.items():
+                for contrib in contribs:
+                    sub_session_id = f"{session_id}:{agent_id}:{contrib.get('subtask_id', '')}"
+                    memory = coordinator.short_term_memory
+                    if getattr(memory, "storage_type", None) == "redis":
+                        await asyncio.to_thread(memory.clear_session, sub_session_id)
+                    else:
+                        memory.clear_session(sub_session_id)
 
         return {
             "final_answer": final_answer,
@@ -1066,7 +1144,7 @@ def build_supervisor_graph(
         sends = []
         for st in subtasks:
             agent_id = st.get("assigned_agent", "consultation_agent")
-            subtask_id = st.get("id", str(uuid.uuid4()))
+            subtask_id = st["id"]
             sub_session_id = f"{session_id}:{agent_id}:{subtask_id}"
 
             sends.append(Send(
@@ -1104,7 +1182,7 @@ def build_supervisor_graph(
     # 边连接
     builder.add_edge(START, "intent_classify")
 
-    # 意图路由：others（寒暄/无关话题）→ 闲聊直答；医疗 → 检索记忆 → 澄清 → 分解
+    # 意图路由：others（寒暄/无关话题）→ 非医疗直答；医疗 → 检索记忆 → 澄清 → 分解
     builder.add_conditional_edges(
         "intent_classify",
         route_by_intent,
@@ -1210,7 +1288,8 @@ def _format_collected_answers(rounds: List[Dict[str, Any]]) -> str:
         return ""
     parts = []
     for r in rounds:
-        questions = (r.get("payload") or {}).get("_questions_ref", [])
+        payload = r.get("payload") or {}
+        questions = (payload.get("questionnaire_data") or {}).get("questions") or payload.get("_questions_ref", [])
         answers = r.get("answers", {})
         formatted = format_answers_for_llm(questions, answers)
         if formatted:
@@ -1220,31 +1299,22 @@ def _format_collected_answers(rounds: List[Dict[str, Any]]) -> str:
 
 def _merge_clarify_info(rounds: List[Dict[str, Any]]) -> str:
     """汇总所有澄清轮次答案为 collected_info 文本（供 assess_decompose 注入）"""
-    from mediZJ.core.tools.questionnaire import format_answers_for_llm
-
-    parts = []
-    for r in rounds:
-        questions = (r.get("payload") or {}).get("_questions_ref", [])
-        answers = r.get("answers", {})
-        formatted = format_answers_for_llm(questions, answers)
-        if formatted:
-            parts.append(formatted)
-    return "\n".join(parts)
+    return _format_collected_answers(rounds)
 
 
-def _apply_renumber_to_contributions(shared_ctx, renumber_map: Dict[str, Dict[int, int]]):
-    """将 SharedContext 中各 Worker 贡献文本中的旧引用编号替换为新编号
-
-    与 SwarmCoordinator._apply_renumber_map 行为一致。
-    """
+def _apply_renumber_to_contributions(shared_ctx, indexes: Dict[str, int]) -> None:
+    """按各个子任务的来源映射更新正文引用，避免编号相互覆盖。"""
     citation_pattern = re.compile(r'\[(\d+(?:[,\-]\d+)*)\]')
-
-    for agent_id, mapping in renumber_map.items():
-        if not mapping:
-            continue
-        contribs = shared_ctx.agent_contributions.get(agent_id, [])
+    for contribs in shared_ctx.agent_contributions.values():
         for contrib in contribs:
             if not isinstance(contrib.result, dict):
+                continue
+            mapping = {
+                ref.get("index", 0): indexes[ref["doc_id"]]
+                for ref in contrib.result.get("references", [])
+                if ref.get("doc_id") in indexes
+            }
+            if not mapping:
                 continue
             answer = contrib.result.get("answer", "")
             if not answer:
@@ -1283,7 +1353,7 @@ def _inject_worker_callbacks(
             data={"content": content, "iteration": iteration},
         ))
 
-    def _on_tool_step(tool_name, arguments, result, iteration, success):
+    def _on_tool_step(tool_name, arguments, result, iteration, success, hit_count=None):
         event_callback(Event(
             type=EventType.AGENT_TOOL_STEP,
             source_agent=agent_id,
@@ -1294,6 +1364,7 @@ def _inject_worker_callbacks(
                 "result": result,
                 "iteration": iteration,
                 "success": success,
+                "hit_count": hit_count,
             },
         ))
 

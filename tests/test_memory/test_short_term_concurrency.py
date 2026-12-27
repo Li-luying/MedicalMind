@@ -92,3 +92,85 @@ async def test_add_message_triggers_full_eviction(memory):
     assert "s-old-1" not in memory._session_locks
     assert "s-old-2" not in memory._session_locks
     assert memory.get_session("s-new") is not None
+
+
+def _slow_compression(memory, monkeypatch, result):
+    from types import SimpleNamespace
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def compress(messages, entropy):
+        started.set()
+        await release.wait()
+        return result
+
+    memory.entropy_manager = SimpleNamespace(
+        estimate_entropy=lambda msgs: {
+            "entropy_level": "high", "duplicate_rate": 0, "total_messages": len(msgs)
+        },
+    )
+    monkeypatch.setattr(memory, "_do_compress", compress)
+    return started, release
+
+
+async def test_append_during_memory_compression_preserves_new_turns(memory, monkeypatch):
+    started, release = _slow_compression(
+        memory, monkeypatch, [{"role": "system", "content": "summary"}],
+    )
+    initial = [{"role": "user", "content": str(i)} for i in range(9)]
+    await memory.restore_session("busy", initial)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    for role in ("user", "assistant"):
+        await memory.add_message("busy", role, f"new-{role}")
+    assert len(memory._compression_tasks) == 1
+    release.set()
+    await asyncio.gather(*memory._compression_tasks)
+
+    history = memory.get_session("busy")
+    assert history._uncompressed_start == 1
+    assert [m["content"] for m in history.messages] == [
+        "summary", "4", "5", "6", "7", "8", "new-user", "new-assistant",
+    ]
+    assert history.messages[0]["role"] == "assistant"
+
+
+@pytest.mark.parametrize("mode", ["empty", "invalid", "stale"])
+async def test_bad_or_stale_summary_keeps_original(memory, monkeypatch, mode):
+    result = [] if mode == "empty" else [{"role": "system", "content": "  " if mode == "invalid" else "stale"}]
+    started, release = _slow_compression(memory, monkeypatch, result)
+    await memory.restore_session("busy", [{"role": "user", "content": str(i)} for i in range(9)])
+    await asyncio.wait_for(started.wait(), timeout=1)
+    history = memory.get_session("busy")
+    if mode == "stale":
+        history.messages[0] = {"role": "assistant", "content": "corrected"}
+    expected = list(history.messages)
+    release.set()
+    await asyncio.gather(*memory._compression_tasks)
+    assert history.messages == expected
+    assert history._uncompressed_start == 0
+
+
+async def test_delete_and_recreate_during_compression(memory, monkeypatch):
+    monkeypatch.setenv("SHORT_TERM_MEMORY_STORAGE", "memory")
+    started, release = _slow_compression(memory, monkeypatch, [{"role": "system", "content": "old"}])
+    await memory.restore_session("same", [{"role": "user", "content": str(i)} for i in range(8)])
+    await asyncio.wait_for(started.wait(), timeout=1)
+    first = memory._compressing["same"]
+    memory.clear_deleted_session("same")
+    assert memory.get_session("same") is None
+    await memory.restore_session("same", [{"role": "user", "content": "new"} for _ in range(6)])
+    second = memory._compressing["same"]
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert memory._compressing["same"] is second
+    await memory.shutdown()
+    assert second.cancelled()
+    assert not memory._compression_tasks and not memory._compressing
+    assert all(m["content"] == "new" for m in memory.get_all_messages("same"))
+
+
+async def test_shutdown_before_memory_compression_starts(memory):
+    memory.entropy_manager = object()
+    await memory.add_message("new", "user", "test")
+    await memory.shutdown()
+    assert not memory._compression_tasks and not memory._compressing

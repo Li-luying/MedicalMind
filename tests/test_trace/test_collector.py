@@ -1,10 +1,9 @@
 """test_trace/test_collector.py — TraceCollector 收集器测试"""
 
 import pytest
-from unittest.mock import MagicMock, patch
 
 from mediZJ.trace.collector import TraceCollector
-from mediZJ.trace.models import Span, SpanType, SpanStatus, SpanTiming
+from mediZJ.trace.models import Span, SpanType
 
 
 @pytest.fixture(autouse=True)
@@ -86,7 +85,10 @@ class TestCallbacks:
         collector.begin_trace("t1")
 
         called = []
-        cb = lambda s: called.append(s.id)
+
+        def cb(s):
+            called.append(s.id)
+
         collector.add_span_callback("t1", cb)
 
         span = Span(trace_id="t1", span_type=SpanType.TOOL, name="cb-test")

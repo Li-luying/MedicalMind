@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
+import { useLatestRequest, requestMessage } from '../composables/useLatestRequest'
 import {
   searchKnowledge,
   getDocuments,
@@ -18,7 +19,8 @@ const activeTab = ref<TabKey>('search')
 const query = ref('')
 const filterType = ref<string | null>(null)
 const results = ref<KnowledgeItem[]>([])
-const searchLoading = ref(false)
+const search = useLatestRequest('搜索暂时不可用，请稍后重试')
+const { loading: searchLoading, error: searchError } = search
 const searched = ref(false)
 
 const filterTypes = [
@@ -29,23 +31,18 @@ const filterTypes = [
   { key: 'clinical_guideline', label: '临床指南' },
 ]
 
-async function handleSearch() {
-  if (!query.value.trim()) return
-  searchLoading.value = true
+function handleSearch() {
+  const text = query.value.trim()
+  if (!text) return
   searched.value = true
-  try {
-    const data = await searchKnowledge({
-      query: query.value,
-      top_k: 10,
-      filter_type: filterType.value || undefined,
-    })
-    results.value = data.results || []
-  } catch (e) {
-    console.error('Knowledge search error:', e)
-    results.value = []
-  } finally {
-    searchLoading.value = false
-  }
+  results.value = []
+  expandedItems.value.clear()
+  return search.run(
+    () => searchKnowledge({ query: text, top_k: 10, filter_type: filterType.value || undefined }),
+    (data) => {
+      results.value = data.results || []
+    },
+  )
 }
 
 function setFilter(key: string | null) {
@@ -65,88 +62,109 @@ function toggleExpand(id: string) {
 
 // ========== 文档管理 Tab ==========
 const documents = ref<DocumentSummary[]>([])
-const docLoading = ref(false)
+const list = useLatestRequest('加载文档列表失败，请重试')
+const { loading: docLoading, error: docError } = list
 const selectedDocId = ref<string | null>(null)
 const chunks = ref<ChunkDetail[]>([])
-const chunkLoading = ref(false)
+const originalContent = ref('')
+const detail = useLatestRequest('读取文档失败，请重试')
+const { loading: chunkLoading, error: chunkError } = detail
 const confirmDeleteId = ref<string | null>(null)
-
-// 编辑模式
+const deleting = ref(false)
 const editing = ref(false)
 const editContent = ref('')
 const editSaving = ref(false)
+const actionError = ref<string | null>(null)
+const busy = computed(() => deleting.value || editSaving.value)
 
-async function loadDocuments() {
-  docLoading.value = true
-  try {
-    const data = await getDocuments()
-    documents.value = data.documents || []
-  } catch (e) {
-    console.error('Load documents error:', e)
-    documents.value = []
-  } finally {
-    docLoading.value = false
-  }
+function loadDocuments() {
+  return list.run(getDocuments, (data) => {
+    documents.value = data.documents
+  })
 }
 
-async function viewChunks(docId: string) {
+function viewChunks(docId: string) {
+  if (busy.value || editing.value) return
   selectedDocId.value = docId
-  editing.value = false
-  chunkLoading.value = true
-  try {
-    const data = await getDocumentChunks(docId)
-    chunks.value = data.chunks || []
-  } catch (e) {
-    console.error('Load chunks error:', e)
-    chunks.value = []
-  } finally {
-    chunkLoading.value = false
-  }
+  actionError.value = null
+  chunks.value = []
+  originalContent.value = ''
+  return detail.run(
+    () => getDocumentChunks(docId),
+    (data) => {
+      chunks.value = data.chunks
+      // 服务器按分块时的重叠长度去重，缺少全文时仅允许查看。
+      originalContent.value = data.content || ''
+    },
+  )
 }
 
 function closeChunkPanel() {
+  if (busy.value || editing.value) return
+  detail.invalidate()
   selectedDocId.value = null
   chunks.value = []
-  editing.value = false
+  originalContent.value = ''
+  editContent.value = ''
+  actionError.value = null
 }
 
 async function handleDelete(docId: string) {
+  if (busy.value || editing.value) return
+  deleting.value = true
+  actionError.value = null
   try {
     await deleteDocument(docId)
-    confirmDeleteId.value = null
-    if (selectedDocId.value === docId) closeChunkPanel()
-    await loadDocuments()
-  } catch (e) {
-    console.error('Delete error:', e)
+  } catch (error) {
+    actionError.value = requestMessage(error, '删除失败，请重试')
+    return
+  } finally {
+    deleting.value = false
   }
+  confirmDeleteId.value = null
+  if (selectedDocId.value === docId) closeChunkPanel()
+  documents.value = documents.value.filter((doc) => doc.doc_id !== docId)
+  await loadDocuments()
 }
 
 function startEdit() {
-  editContent.value = chunks.value
-    .slice()
-    .sort((a, b) => a.chunk_id - b.chunk_id)
-    .map((c) => c.content)
-    .join('\n\n')
+  if (busy.value || !originalContent.value) return
+  editContent.value = originalContent.value
+  actionError.value = null
   editing.value = true
 }
 
+function cancelEdit() {
+  if (editSaving.value) return
+  editing.value = false
+  editContent.value = ''
+  actionError.value = null
+}
+
 async function saveEdit() {
-  if (!selectedDocId.value || !editContent.value.trim()) return
+  const id = selectedDocId.value
+  if (busy.value || !id || !editing.value || !editContent.value.trim()) return
   editSaving.value = true
+  actionError.value = null
   try {
-    await updateDocument(selectedDocId.value, editContent.value)
-    editing.value = false
-    await viewChunks(selectedDocId.value)
-    await loadDocuments()
-  } catch (e) {
-    console.error('Save error:', e)
+    await updateDocument(id, editContent.value)
+  } catch (error) {
+    actionError.value = requestMessage(error, '保存失败，编辑内容已保留，请重试')
+    return
   } finally {
     editSaving.value = false
   }
+  editing.value = false
+  await Promise.all([viewChunks(id), loadDocuments()])
 }
 
-function copyChunk(content: string) {
-  navigator.clipboard.writeText(content)
+async function copyChunk(content: string) {
+  actionError.value = null
+  try {
+    await navigator.clipboard.writeText(content)
+  } catch {
+    actionError.value = '复制失败，请选中文字后手动复制'
+  }
 }
 
 // 监听 tab 切换，加载文档列表
@@ -184,6 +202,7 @@ function onFileSelect(e: Event) {
 
 function onDrop(e: DragEvent) {
   dragOver.value = false
+  if (uploading.value) return
   if (e.dataTransfer?.files && e.dataTransfer.files[0]) {
     uploadFile.value = e.dataTransfer.files[0]
     uploadResult.value = null
@@ -192,11 +211,11 @@ function onDrop(e: DragEvent) {
 }
 
 function triggerFileInput() {
-  fileInputRef.value?.click()
+  if (!uploading.value) fileInputRef.value?.click()
 }
 
 async function handleUpload() {
-  if (!uploadFile.value) return
+  if (uploading.value || !uploadFile.value) return
   uploading.value = true
   uploadResult.value = null
   uploadError.value = null
@@ -211,8 +230,8 @@ async function handleUpload() {
     uploadFile.value = null
     if (fileInputRef.value) fileInputRef.value.value = ''
     uploadDisease.value = ''
-  } catch (e: any) {
-    uploadError.value = e?.response?.data?.detail || '上传失败'
+  } catch (e) {
+    uploadError.value = requestMessage(e, '上传失败，请重试')
   } finally {
     uploading.value = false
   }
@@ -264,7 +283,7 @@ const tabs = [
 </script>
 
 <template>
-  <div class="h-full overflow-y-auto p-6">
+  <div class="h-full min-w-0 overflow-y-auto break-words p-3 sm:p-6">
     <div class="max-w-5xl mx-auto">
       <!-- Tab 导航 -->
       <div class="flex gap-1 mb-6 border-b border-slate-200">
@@ -272,7 +291,7 @@ const tabs = [
           v-for="tab in tabs"
           :key="tab.key"
           @click="activeTab = tab.key"
-          class="px-4 py-2.5 text-sm font-medium transition border-b-2 -mb-px"
+          class="px-3 sm:px-4 py-2.5 text-sm font-medium transition border-b-2 -mb-px"
           :class="
             activeTab === tab.key
               ? 'border-blue-500 text-blue-600'
@@ -289,9 +308,10 @@ const tabs = [
           <div class="flex gap-3">
             <input
               v-model="query"
-              @keydown.enter="handleSearch"
+              @keydown.enter="!$event.isComposing && handleSearch()"
+              maxlength="500"
               placeholder="搜索医学知识..."
-              class="flex-1 px-4 py-3 border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              class="min-w-0 flex-1 px-4 py-3 border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
             <button
               @click="handleSearch"
@@ -301,7 +321,7 @@ const tabs = [
               {{ searchLoading ? '搜索中...' : '搜索' }}
             </button>
           </div>
-          <div class="flex gap-2 mt-3">
+          <div class="flex flex-wrap gap-2 mt-3">
             <button
               v-for="t in filterTypes"
               :key="t.key ?? 'all'"
@@ -319,6 +339,9 @@ const tabs = [
         </div>
 
         <div v-if="searchLoading" class="text-center py-12 text-slate-400">搜索中...</div>
+        <div v-else-if="searchError" role="alert" class="text-red-700 text-sm">
+          {{ searchError }}
+        </div>
         <div v-else-if="results.length > 0" class="space-y-4">
           <div
             v-for="item in results"
@@ -364,9 +387,19 @@ const tabs = [
       </div>
 
       <!-- ====== 文档管理 Tab ====== -->
-      <div v-if="activeTab === 'documents'" class="flex gap-6">
+      <p
+        v-if="activeTab === 'documents' && actionError"
+        role="alert"
+        class="mb-3 text-sm text-red-700"
+      >
+        {{ actionError }}
+      </p>
+      <div v-if="activeTab === 'documents'" class="flex flex-col lg:flex-row gap-6">
         <!-- 文档列表 -->
-        <div :class="selectedDocId ? 'w-2/5' : 'w-full'" class="transition-all">
+        <div
+          :class="selectedDocId ? 'hidden lg:block lg:w-2/5' : 'w-full'"
+          class="min-w-0 transition-all"
+        >
           <div class="flex items-center justify-between mb-4">
             <h3 class="text-sm font-semibold text-slate-700">文档列表 ({{ documents.length }})</h3>
             <button
@@ -384,6 +417,7 @@ const tabs = [
           >
             加载中...
           </div>
+          <p v-else-if="docError" role="alert" class="text-red-700 text-sm">{{ docError }}</p>
           <div v-else-if="documents.length === 0" class="text-center py-12 text-slate-400 text-sm">
             暂无文档
           </div>
@@ -418,6 +452,7 @@ const tabs = [
                 <div class="flex gap-1 ml-2 shrink-0">
                   <button
                     @click.stop="viewChunks(doc.doc_id)"
+                    :disabled="busy || editing"
                     class="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 rounded transition"
                     title="查看详情"
                   >
@@ -439,6 +474,7 @@ const tabs = [
                   <button
                     v-if="confirmDeleteId !== doc.doc_id"
                     @click.stop="confirmDeleteId = doc.doc_id"
+                    :disabled="busy || editing"
                     class="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded transition"
                     title="删除"
                   >
@@ -454,12 +490,14 @@ const tabs = [
                   <div v-else class="flex gap-1" @click.stop>
                     <button
                       @click="handleDelete(doc.doc_id)"
+                      :disabled="busy || editing"
                       class="px-2 py-1 text-xs bg-red-500 text-white rounded hover:bg-red-600 transition"
                     >
                       确认
                     </button>
                     <button
                       @click="confirmDeleteId = null"
+                      :disabled="busy"
                       class="px-2 py-1 text-xs bg-slate-200 text-slate-600 rounded hover:bg-slate-300 transition"
                     >
                       取消
@@ -474,19 +512,22 @@ const tabs = [
         <!-- Chunk 详情面板 -->
         <div
           v-if="selectedDocId"
-          class="w-3/5 bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col"
+          class="w-full min-w-0 lg:w-3/5 bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col"
         >
           <div
-            class="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50"
+            class="flex flex-wrap gap-2 items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50"
           >
-            <div>
-              <h4 class="text-sm font-semibold text-slate-700">{{ selectedDoc?.filename }}</h4>
+            <div class="min-w-0 max-w-full">
+              <h4 class="text-sm font-semibold text-slate-700 [overflow-wrap:anywhere]">
+                {{ selectedDoc?.filename }}
+              </h4>
               <span class="text-xs text-slate-400">{{ chunks.length }} 个分块</span>
             </div>
             <div class="flex gap-2">
               <button
                 v-if="!editing"
                 @click="startEdit"
+                :disabled="busy || !originalContent"
                 class="px-3 py-1.5 text-xs bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition"
               >
                 编辑
@@ -494,20 +535,23 @@ const tabs = [
               <button
                 v-if="editing"
                 @click="saveEdit"
-                :disabled="editSaving"
+                :disabled="editSaving || !editContent.trim()"
                 class="px-3 py-1.5 text-xs bg-green-500 text-white rounded-lg hover:bg-green-600 disabled:bg-slate-300 transition"
               >
                 {{ editSaving ? '保存中...' : '保存' }}
               </button>
               <button
                 v-if="editing"
-                @click="editing = false"
+                @click="cancelEdit"
+                :disabled="editSaving"
                 class="px-3 py-1.5 text-xs bg-slate-200 text-slate-600 rounded-lg hover:bg-slate-300 transition"
               >
                 取消
               </button>
               <button
                 @click="closeChunkPanel"
+                aria-label="返回文档列表"
+                :disabled="busy || editing"
                 class="p-1.5 text-slate-400 hover:text-slate-600 transition"
               >
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -527,6 +571,7 @@ const tabs = [
             <div v-if="editing">
               <textarea
                 v-model="editContent"
+                :disabled="editSaving"
                 class="w-full h-96 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono resize-y"
                 placeholder="文档内容..."
               ></textarea>
@@ -535,6 +580,10 @@ const tabs = [
             <!-- Chunk 查看模式 -->
             <div v-else-if="chunkLoading" class="text-center py-12 text-slate-400 text-sm">
               加载中...
+            </div>
+            <div v-else-if="chunkError" role="alert" class="text-sm text-red-700">
+              {{ chunkError }}
+              <button @click="viewChunks(selectedDocId)" class="text-blue-600">重试</button>
             </div>
             <div v-else class="space-y-4">
               <div
@@ -557,7 +606,7 @@ const tabs = [
                   </button>
                 </div>
                 <pre
-                  class="p-3 text-xs text-slate-700 whitespace-pre-wrap font-mono leading-relaxed max-h-48 overflow-y-auto"
+                  class="p-3 text-xs text-slate-700 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono leading-relaxed max-h-48 overflow-y-auto"
                   >{{ chunk.content }}</pre>
               </div>
             </div>
@@ -607,7 +656,7 @@ const tabs = [
         </div>
 
         <!-- 元数据表单 -->
-        <div class="mt-6 space-y-4">
+        <fieldset class="mt-6 space-y-4" :disabled="uploading">
           <div>
             <label class="block text-xs font-medium text-slate-600 mb-1">文档类型</label>
             <div class="relative">
@@ -651,7 +700,7 @@ const tabs = [
               class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
-        </div>
+        </fieldset>
 
         <!-- 上传按钮 -->
         <button

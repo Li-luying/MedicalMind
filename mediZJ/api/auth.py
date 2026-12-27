@@ -1,47 +1,62 @@
 """登录认证与权限依赖。"""
 
 import hashlib
+import hmac
 import os
-import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from fastapi import Depends, HTTPException, Request, Response, status
 
+from mediZJ.api.passwords import MAX_PASSWORD_LENGTH, USERNAME, load_accounts, verify_password
 from mediZJ.memory.session_db import SessionDB
 
 
 COOKIE_NAME = "medizj_session"
-_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class AuthConfigurationError(RuntimeError):
+    """No usable server-side password configuration."""
 
 
 class AuthService:
-    """基于 SQLite 随机会话令牌的免密登录服务。"""
+    """仅允许服务端配置的账号登录，SQLite 负责保存用户和会话。"""
 
     def __init__(self, db: Optional[SessionDB] = None):
         self.db = db or SessionDB()
+        raw = os.getenv("MEDIZJ_PASSWORD_HASHES", "")
+        self._accounts = load_accounts(raw)
+        self._admin = os.getenv("MEDIZJ_ADMIN_USERNAME", "").strip().casefold()
+        # 免密时代的令牌，以及账号、密码或管理员配置变更前的令牌一律失效。
+        self._session_key = hashlib.sha256(
+            f"medizj-password-v1\0{self._admin}\0{raw}".encode()
+        ).digest()
 
-    @staticmethod
-    def _hash_token(token: str) -> str:
-        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+    def _hash_token(self, token: str) -> str:
+        return hmac.digest(self._session_key, token.encode(), "sha256").hex()
 
-    def login(self, username: str) -> tuple[Dict[str, Any], str, datetime]:
-        """登录或自动创建用户，并返回原始会话令牌。"""
+    def _role(self, username: str) -> str:
+        return "admin" if username.casefold() == self._admin else "user"
+
+    def login(self, username: str, password: str) -> tuple[Dict[str, Any], str, datetime]:
+        """校验成功后才写入用户信息并签发令牌。"""
 
         username = username.strip()
-        if not _USERNAME_PATTERN.fullmatch(username):
-            raise ValueError("用户名仅允许字母、数字、下划线和连字符，长度 1-64")
+        if not self._accounts:
+            raise AuthConfigurationError("未配置有效的登录账号")
+        if not USERNAME.fullmatch(username) or not 1 <= len(password) <= MAX_PASSWORD_LENGTH:
+            raise PermissionError("账号或密码错误")
 
-        admin_username = os.getenv("MEDIZJ_ADMIN_USERNAME", "admin")
-        role = (
-            "admin"
-            if username.casefold() == admin_username.casefold()
-            else "user"
-        )
-        user = self.db.get_or_create_user(username=username, role=role)
+        account = self._accounts.get(username.casefold())
+        # 未知账号也完成相同开销的校验，不向客户端区分账号和密码错误。
+        verifier = (account or next(iter(self._accounts.values())))[1]
+        if not verify_password(password, verifier) or account is None:
+            raise PermissionError("账号或密码错误")
+        name = account[0]
+        user = self.db.get_or_create_user(username=name, role=self._role(name))
         if not user.get("is_active", 1):
-            raise PermissionError("用户已被停用")
+            raise PermissionError("账号或密码错误")
 
         token = secrets.token_urlsafe(32)
         expires_at = datetime.now(timezone.utc) + timedelta(
@@ -57,13 +72,18 @@ class AuthService:
     def authenticate(self, token: Optional[str]) -> Optional[Dict[str, Any]]:
         """校验 Cookie 令牌，返回当前用户。"""
 
-        if not token:
+        if not token or not self._accounts:
             return None
         token_hash = self._hash_token(token)
         auth_session = self.db.get_auth_session(token_hash)
         if auth_session is None:
             return None
-        if not auth_session.get("is_active"):
+        username = auth_session["username"]
+        if (
+            not auth_session.get("is_active")
+            or username.casefold() not in self._accounts
+            or auth_session["role"] != self._role(username)
+        ):
             self.db.delete_auth_session(token_hash)
             return None
         expires_at = datetime.fromisoformat(auth_session["expires_at"])
@@ -122,6 +142,10 @@ def require_admin(
     return user
 
 
+def _secure_cookie() -> bool:
+    return os.getenv("AUTH_COOKIE_SECURE", "false").lower() in {"1", "true", "yes"}
+
+
 def set_auth_cookie(
     response: Response,
     token: str,
@@ -134,8 +158,7 @@ def set_auth_cookie(
         value=token,
         expires=expires_at,
         httponly=True,
-        secure=os.getenv("AUTH_COOKIE_SECURE", "false").lower()
-        in {"1", "true", "yes"},
+        secure=_secure_cookie(),
         samesite="strict",
         path="/",
     )
@@ -144,4 +167,6 @@ def set_auth_cookie(
 def clear_auth_cookie(response: Response) -> None:
     """删除登录 Cookie。"""
 
-    response.delete_cookie(key=COOKIE_NAME, path="/")
+    response.delete_cookie(
+        key=COOKIE_NAME, path="/", secure=_secure_cookie(), httponly=True, samesite="strict"
+    )

@@ -32,6 +32,7 @@ class TraceCollector:
         self._initialized = True
         self._spans: Dict[str, List[Span]] = {}  # trace_id -> span 列表
         self._storage = None  # SQLite 存储后端
+        self._storage_set = False
         self._write_lock = asyncio.Lock()  # 并发保护 _spans 写入
         self._callbacks: Dict[str, List[Callable[[Span], Any]]] = {}  # trace_id -> 回调列表
 
@@ -43,6 +44,7 @@ class TraceCollector:
     def set_storage(self, storage):
         """设置存储后端"""
         self._storage = storage
+        self._storage_set = storage is not None
 
     def add_span_callback(self, trace_id: str, callback: Callable[[Span], Any]):
         """注册 span 完成回调（按 trace_id 路由，支持并发请求）"""

@@ -9,8 +9,8 @@ export interface AuthUser {
   role: UserRole
 }
 
-export async function login(username: string): Promise<AuthUser> {
-  const { data } = await api.post<AuthUser>('/auth/login', { username })
+export async function login(username: string, password: string): Promise<AuthUser> {
+  const { data } = await api.post<AuthUser>('/auth/login', { username, password })
   return data
 }
 

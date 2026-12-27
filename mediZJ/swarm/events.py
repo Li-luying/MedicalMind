@@ -18,6 +18,7 @@ class EventType(Enum):
     AGENT_ANSWER = "agent_answer"                # Agent 回答问题
     SWARM_STARTED = "swarm_started"              # Swarm 开始处理
     SWARM_COMPLETED = "swarm_completed"          # Swarm 完成处理
+    THINKING_PROGRESS = "thinking_progress"    # 用户可见的执行步骤
     AGENT_THINKING = "agent_thinking"            # Agent 推理思考内容
     AGENT_TOOL_STEP = "agent_tool_step"          # Agent 工具调用步骤
     AGENT_THINKING_DONE = "agent_thinking_done"  # Agent 推理轮次结束（含耗时）

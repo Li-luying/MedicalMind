@@ -69,6 +69,7 @@ class LeadAgent:
         self.agent_id = "lead_agent"
         self.llm_client = llm_client or LLMClient()
         self.questionnaire_manager = questionnaire_manager
+        self.channel_instructions = ""
         self.on_thinking: Optional[Callable] = None
         self.on_thinking_done: Optional[Callable] = None
 
@@ -80,11 +81,11 @@ class LeadAgent:
 
     def _get_system_prompt(self) -> str:
         """获取系统提示词"""
-        return PromptLoader.load("swarm/lead_system.j2")
+        return PromptLoader.load("swarm/lead_system.j2") + self.channel_instructions
 
     def _get_clarify_system_prompt(self) -> str:
         """获取澄清阶段的系统提示词"""
-        return PromptLoader.load("swarm/lead_clarify.j2")
+        return PromptLoader.load("swarm/lead_clarify.j2") + self.channel_instructions
 
     async def chat_reply(
         self,
@@ -131,6 +132,7 @@ class LeadAgent:
             if parts:
                 context_text = "\n\n".join(parts)
 
+        content_started = False
         try:
             messages = [
                 {"role": "system", "content": PromptLoader.load("swarm/chat_reply.j2")},
@@ -144,6 +146,8 @@ class LeadAgent:
 
             if event_callback:
                 def _on_content_token(token: str) -> None:
+                    nonlocal content_started
+                    content_started = True
                     event_callback(Event(
                         type=EventType.AGENT_CONTENT_DELTA,
                         source_agent=self.agent_id,
@@ -164,8 +168,10 @@ class LeadAgent:
                     temperature=0.7,
                 )
         except Exception as e:
-            logger.error(f"LeadAgent chat_reply error: {e}")
-            answer_text = "抱歉，我暂时无法回应。请问有什么健康问题需要帮助吗？"
+            if content_started:
+                raise
+            logger.error("LeadAgent chat_reply error ({})", type(e).__name__)
+            answer_text = "抱歉，暂时无法回复，请稍后再试。"
 
         # 发射 thinking_done
         if self.on_thinking_done:
@@ -421,6 +427,8 @@ class LeadAgent:
 
         try:
             messages = [{"role": "user", "content": synthesis_prompt}]
+            if self.channel_instructions:
+                messages.insert(0, {"role": "system", "content": self.channel_instructions})
             if event_callback:
                 def _on_content_token(token: str) -> None:
                     event_callback(Event(

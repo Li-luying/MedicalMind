@@ -72,8 +72,14 @@ const router = createRouter({
           name: 'Evolution',
           component: () => import('../views/EvolutionView.vue'),
         },
+        { path: 'qq-bot', name: 'QQBot', component: () => import('../views/QQBotView.vue') },
         { path: 'chat', name: 'OChat', component: () => import('../views/ChatView.vue') },
       ],
+    },
+    {
+      path: '/:pathMatch(.*)*',
+      name: 'Unknown',
+      component: () => import('../views/LoginView.vue'),
     },
   ],
 })
@@ -88,10 +94,16 @@ router.beforeEach(async (to) => {
 
   if (!auth.isAuthenticated) {
     if (to.name === 'Login') return true
+    if (to.name === 'Unknown' || to.redirectedFrom?.path === '/') return { name: 'Login' }
     return { name: 'Login', query: { redirect: to.fullPath } }
   }
 
-  if (to.name === 'Login') return defaultHome(auth.canAccessOPortal)
+  if (
+    to.name === 'Login' ||
+    to.name === 'Unknown' ||
+    (to.name === 'Chat' && to.redirectedFrom?.path === '/' && auth.isAdmin)
+  )
+    return defaultHome(auth.canAccessOPortal)
 
   if (to.matched.some((record) => record.meta.requiresAdmin) && !auth.canAccessOPortal) {
     return { name: 'Chat' }

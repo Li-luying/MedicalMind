@@ -81,8 +81,7 @@ class MedicalEntityIndex:
             if self._is_medical_term(w):
                 entities.append(w)
         # 去重保序
-        seen: Set[str] = set()
-        return [e for e in entities if not (e in seen or seen.add(e))]
+        return list(dict.fromkeys(entities))
 
     @staticmethod
     def _is_medical_term(word: str) -> bool:

@@ -139,7 +139,7 @@ verified_experiences 注入 Worker 档案 + assessment_user.j2（仅匹配且不
 | `mediZJ/lgraph/agent_subgraph.py` | AgentSubGraph：Worker Think-Act-Observe 子图 |
 | `mediZJ/lgraph/tool_registry.py` | 工具注册中心（allowed_agents 权限收口） |
 | `mediZJ/lgraph/tool_executor.py` | 工具执行节点（约束验证 + references 收集） |
-| `mediZJ/api/auth.py` | 免密登录认证（SQLite 随机会话令牌 + Cookie） |
+| `mediZJ/api/auth.py` | 账号密码认证、SQLite 会话令牌、Cookie 和角色鉴权 |
 | `mediZJ/api/services/session_runtime.py` | 会话级运行期：缓存 graph + MemorySaver，支持 interrupt 恢复 |
 | `mediZJ/api/services/image_analyzer.py` | Vision 多模态图片解析（OCR 文本注入子任务） |
 | `mediZJ/memory/short_term.py` | 短期记忆（单例，写时增量压缩，支持内存/Redis） |
@@ -247,7 +247,7 @@ user_msg = PromptLoader.render("swarm/assessment_user.j2", question="...", recen
 - `LLM_TIMEOUT`（默认 60s）、`REQUEST_TIMEOUT`（默认 300s）— 单次 LLM 请求与问答总超时
 - `EMBEDDING_MODEL_NAME`（默认 `BAAI/bge-small-zh-v1.5`）
 - `MEM0_API_KEY` — 可选，Mem0 长期记忆服务
-- `MEDIZJ_ADMIN_USERNAME` / `AUTH_SESSION_DAYS` / `AUTH_COOKIE_SECURE` — 免密登录配置
+- `MEDIZJ_PASSWORD_HASHES` / `MEDIZJ_ADMIN_USERNAME` / `AUTH_SESSION_DAYS` / `AUTH_COOKIE_SECURE` — 使用 `python -m mediZJ.api.passwords member operator` 生成账号配置，未配置有效哈希时拒绝登录
 - `VISION_MODEL_NAME` / `VISION_API_KEY` / `VISION_BASE_URL` — 可选，图片解析 Vision 模型（未设置回退主 LLM）
 - `BASELINE_LLM_API_KEY` / `BASELINE_LLM_BASE_URL` / `BASELINE_LLM_MODEL_NAME` — AB 测试 Baseline 配置
 - `EVOLUTION_ENABLED`（默认 true）/ `EVOLUTION_SAMPLE_RATE`（默认 0.2）/ `EVOLUTION_OBSERVATION_RATE`（默认 0.2）— 自进化开关与确定性采样率
@@ -273,7 +273,7 @@ frontend/
 │   │   ├── layout/     # 布局（AppLayout, AppSidebar, AppHeader）
 │   │   └── trace/      # 追踪（TraceTree, TraceWaterfall, SpanDetail 等）
 │   ├── composables/    # 可组合函数（useSSE, useMarkdown）
-│   ├── router/         # Vue Router 配置（含免密登录守卫）
+│   ├── router/         # Vue Router 配置（含登录和角色守卫）
 │   ├── stores/         # Pinia Store（chat, auth, dashboard, knowledge, personal, trace）
 │   ├── types/          # TypeScript 类型定义（含 SSE 事件类型体系）
 │   ├── utils/          # 工具函数（eventAggregator, formatToolResult）
@@ -301,7 +301,7 @@ frontend/
 - **View 层**：瘦组件，仅负责模板渲染与事件转发。所有状态和业务逻辑通过 Store 委派。
 - **Store 层**（Pinia setup syntax）：管理各领域状态，封装 API 调用、loading/error 状态、CRUD 操作。
   - `chat.ts` — 聊天流式消息、SSE 事件、历史加载
-  - `auth.ts` — 免密登录状态、会话令牌恢复
+  - `auth.ts` — 账号密码登录、会话恢复和退出清理
   - `dashboard.ts` — Dashboard 统计数据
   - `knowledge.ts` — 知识库搜索/文档管理
   - `personal.ts` — 个人健康档案 CRUD

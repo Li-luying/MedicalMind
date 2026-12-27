@@ -12,6 +12,8 @@ Mem0 优势：
 - 内置去重和摘要
 """
 import asyncio
+import threading
+import weakref
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 from loguru import logger
@@ -59,44 +61,30 @@ class LongTermMemory:
             config: Mem0 配置字典，包含 api_key 等配置
         """
         self.user_id = user_id
-        if not MEM0_AVAILABLE:
-            self.enabled = False
-            logger.warning("Mem0 not available. Long-term memory disabled.")
-            return
+        self._key = (config or {}).get("api_key", os.getenv("MEM0_API_KEY"))
+        self.enabled = bool(MEM0_AVAILABLE and self._key)
+        self._init_lock = threading.Lock()
+        self.mem0: Optional[MemoryClient] = None
+        self.entropy_manager: Optional["MemoryEntropyManager"] = None
+        if self.enabled and ENTROPY_ENABLED:
+            self.entropy_manager = MemoryEntropyManager(embedding_client=load_embedding_model())
 
-        self.enabled = True
+    def _get_client(self) -> "MemoryClient":
+        # SDK 构造时同步访问网络验证凭据，只在首次实际使用时由工作线程初始化。
+        with self._init_lock:
+            if self.mem0 is None:
+                client = MemoryClient(api_key=self._key)
+                # 当前 SDK 没有 close，最后一次进行中的同步调用结束后再归还连接。
+                transport = getattr(client, "client", None)
+                if transport is not None:
+                    weakref.finalize(client, transport.close)
+                self.mem0 = client
+            return self.mem0
 
-        # Harness Engineering: 熵管理器
-        if ENTROPY_ENABLED:
-            embedding_client = load_embedding_model()
-            self.entropy_manager = MemoryEntropyManager(embedding_client=embedding_client)
-            logger.debug("✅ Entropy management enabled for long-term memory")
-        else:
-            self.entropy_manager = None
-
-        try:
-            # 获取 API key（优先级：config参数 > 环境变量）
-            mem0_api_key = None
-
-            # 1. 从参数config获取
-            if config and "api_key" in config:
-                mem0_api_key = config["api_key"]
-            # 2. 从环境变量获取
-            else:
-                mem0_api_key = os.getenv("MEM0_API_KEY")
-
-            if not mem0_api_key:
-                raise ValueError("MEM0_API_KEY 未设置，请在 .env 文件中配置")
-
-            # 初始化 Mem0 云服务客户端
-            self.mem0 = MemoryClient(api_key=mem0_api_key)
-            logger.info("LongTermMemory initialized with Mem0 cloud service")
-
-        except Exception as e:
-            logger.warning(f"Failed to initialize Mem0: {e}")
-            logger.warning("Long-term memory disabled. System will work without Mem0.")
-            logger.info("To enable Mem0: set MEM0_API_KEY in .env file")
-            self.enabled = False
+    async def _request(self, operation: str, **kwargs: Any) -> Any:
+        # 初始化与实际调用共享外层超时。若初始化已超时，不再启动后续写入。
+        client = await asyncio.to_thread(self._get_client)
+        return await asyncio.to_thread(getattr(client, operation), **kwargs)
 
     async def add_session_summary(
         self,
@@ -126,8 +114,8 @@ class LongTermMemory:
 
             # 异步添加到 Mem0（5秒超时）
             result = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self.mem0.add,
+                self._request(
+                    "add",
                     messages=[{"role": "user", "content": memory_text}],
                     user_id=f"mediZJ_user_{self.user_id}",
                     metadata={
@@ -140,20 +128,22 @@ class LongTermMemory:
                 timeout=5.0
             )
 
-            # 提取记忆ID
-            if isinstance(result, dict):
-                memory_id = result.get("id", result.get("results", [{}])[0].get("id"))
-            else:
-                memory_id = str(result)
-
-            logger.info(f"Added session summary to Mem0: {memory_id}")
-            return memory_id
+            # SDK 可能返回顶层 id、空结果，或 results 中的新增记录。
+            if isinstance(result, dict) and result.get("id"):
+                return str(result["id"])
+            entries = result.get("results") if isinstance(result, dict) else result
+            if isinstance(entries, list):
+                return next(
+                    (str(item["id"]) for item in entries if isinstance(item, dict) and item.get("id")),
+                    None,
+                )
+            return result if isinstance(result, str) and result.strip() else None
 
         except asyncio.TimeoutError:
-            logger.warning("Mem0 add timeout (5s), session summary not saved")
+            logger.warning("Mem0 add timeout (5s), completion unknown")
             return None
         except Exception as e:
-            logger.error(f"Failed to add session summary to Mem0: {e}")
+            logger.error("Mem0 add failed ({})", type(e).__name__)
             return None
 
     async def search_similar_sessions(
@@ -171,14 +161,14 @@ class LongTermMemory:
         Returns:
             相似会话列表，每个包含 memory_id、content、score、metadata
         """
-        if not self.enabled:
+        if not self.enabled or limit <= 0:
             return []
 
         try:
             # 异步搜索 Mem0（5秒超时）
             results = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self.mem0.search,
+                self._request(
+                    "search",
                     query=query,
                     user_id=f"mediZJ_user_{self.user_id}",
                     limit=limit * 2
@@ -186,29 +176,25 @@ class LongTermMemory:
                 timeout=5.0
             )
 
-            # 添加调试日志
-            logger.debug(f"Mem0 search called with limit={limit * 2}")
-
-            # 格式化结果
             formatted_results = []
-
-            # 处理不同格式的 Mem0 返回值
-            if isinstance(results, dict):
-                results_list = results.get("results", [])
-                logger.debug(f"Mem0 returned dict with {len(results_list)} results (requested limit={limit * 2})")
-            elif isinstance(results, list):
-                results_list = results
-                logger.debug(f"Mem0 returned list with {len(results_list)} results (requested limit={limit * 2})")
-            else:
-                results_list = []
+            results_list = results.get("results", []) if isinstance(results, dict) else results
+            if not isinstance(results_list, list):
+                return []
 
             for result in results_list:
+                if not isinstance(result, dict):
+                    continue
+                if result.get("user_id") not in (None, f"mediZJ_user_{self.user_id}"):
+                    continue
+                metadata = result.get("metadata")
+                if not isinstance(metadata, dict):
+                    metadata = {}
                 formatted_results.append({
                     "memory_id": result.get("id", "unknown"),
                     "content": result.get("memory", result.get("text", "")),
                     "score": result.get("score", 0.0),
-                    "metadata": result.get("metadata", {}),
-                    "timestamp": result.get("metadata", {}).get("timestamp")
+                    "metadata": metadata,
+                    "timestamp": metadata.get("timestamp")
                 })
 
             # Harness Engineering: 熵管理 - 去重相似会话（encode 下线程）
@@ -220,14 +206,14 @@ class LongTermMemory:
             # 限制返回数量
             formatted_results = formatted_results[:limit]
 
-            logger.info(f"Found {len(formatted_results)} similar sessions for query: {query[:50]}...")
+            logger.debug("Found {} similar sessions", len(formatted_results))
             return formatted_results
 
         except asyncio.TimeoutError:
             logger.warning("Mem0 search timeout (5s), continuing without long-term memory")
             return []
         except Exception as e:
-            logger.error(f"Failed to search similar sessions: {e}")
+            logger.error("Mem0 search failed ({})", type(e).__name__)
             return []
 
 

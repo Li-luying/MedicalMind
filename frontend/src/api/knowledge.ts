@@ -44,7 +44,7 @@ export async function getDocuments(): Promise<{ documents: DocumentSummary[]; to
 
 export async function getDocumentChunks(
   docId: string,
-): Promise<{ doc_id: string; chunks: ChunkDetail[]; total: number }> {
+): Promise<{ doc_id: string; chunks: ChunkDetail[]; content: string; total: number }> {
   const { data } = await api.get(`/knowledge/documents/${encodeURIComponent(docId)}/chunks`)
   return data
 }

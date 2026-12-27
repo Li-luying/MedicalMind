@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import UploadFile
 
@@ -81,8 +81,8 @@ class ImageUploadService:
         expected_type = _EXTENSION_TYPES.get(ext)
         if expected_type is None:
             raise ImageUploadError("仅支持 JPEG、PNG、GIF 和 WebP 图片")
-        content = await file.read()
         max_size = int(os.getenv("IMAGE_UPLOAD_MAX_BYTES", str(10 * 1024 * 1024)))
+        content = await file.read(max(0, max_size) + 1)
         if not content:
             raise ImageUploadError("文件为空")
         if len(content) > max_size:
@@ -123,17 +123,26 @@ class ImageUploadService:
             expires_at=expires_at,
         )
 
-    def ensure_owned(self, image_url: str, user_id: str, is_admin: bool = False) -> None:
+    def ensure_owned(
+        self, image_url: str, user_id: str, is_admin: bool = False
+    ) -> Optional[dict[str, Any]]:
         filename = Path(image_url).name
         if filename != image_url.removeprefix("/uploads/"):
             raise FileNotFoundError(image_url)
+        if not (self.upload_dir / filename).is_file():
+            raise FileNotFoundError(image_url)
         metadata = self.db.get_upload(filename)
         if metadata is None:
-            if is_admin and (self.upload_dir / filename).is_file():
-                return
+            if is_admin:
+                return None
             raise FileNotFoundError(image_url)
         if metadata["user_id"] != user_id and not is_admin:
             raise FileNotFoundError(image_url)
+        if metadata.get("expires_at"):
+            expires_at = datetime.fromisoformat(metadata["expires_at"])
+            if expires_at <= datetime.now(expires_at.tzinfo):
+                raise FileNotFoundError(image_url)
+        return metadata
 
     def delete(self, filename: str, user_id: Optional[str] = None) -> bool:
         safe_name = Path(filename).name

@@ -55,7 +55,7 @@ async function mountAt(path: string) {
 }
 
 describe('ChatMessage 端展示差异', () => {
-  it('C 端不展示推理过程与运行指标', async () => {
+  it('C 端隐藏内部草稿与运行指标', async () => {
     const wrapper = await mountAt('/chat')
     const text = wrapper.text()
 
@@ -63,6 +63,15 @@ describe('ChatMessage 端展示差异', () => {
     expect(text).not.toContain('内部分解推理内容')
     expect(text).not.toContain('任务协调')
     expect(text).not.toContain('tokens')
+  })
+
+  it('医疗回答保留警示，通用回答不附加就医提示', async () => {
+    const wrapper = await mountAt('/chat')
+    await wrapper.setProps({ showDisclaimer: true })
+    expect(wrapper.text()).toContain('不能替代专业医生')
+    await wrapper.setProps({ message: { ...buildMessage(), content: '408', isGeneral: true } })
+    expect(wrapper.text()).toContain('408')
+    expect(wrapper.text()).not.toContain('不能替代专业医生')
   })
 
   it('O 端展示推理过程与运行指标', async () => {

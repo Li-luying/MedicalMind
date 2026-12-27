@@ -1,6 +1,7 @@
 /**
  * 流式响应 composable（fetch + ReadableStream，换行分隔 JSON）
  */
+import { sessionFetch } from '../api/sessionFetch'
 import type {
   StartData,
   TaskDecomposedData,
@@ -24,6 +25,7 @@ export interface StreamCallbacks {
   onAgentToolCall?: (data: Record<string, unknown>) => void
   onAgentToolResult?: (data: Record<string, unknown>) => void
   onAgentComplete?: (data: AgentCompleteData) => void
+  onThinkingProgress?: (data: Record<string, unknown>) => void
   onAgentThinking?: (data: AgentThinkingData) => void
   onAgentToolStep?: (data: AgentToolStepData) => void
   onAgentThinkingDone?: (data: AgentThinkingDoneData) => void
@@ -47,137 +49,130 @@ export function useSSE() {
   let controller: AbortController | null = null
 
   async function connect(url: string, body: object, callbacks: StreamCallbacks) {
-    controller = new AbortController()
+    const active = new AbortController()
+    controller = active
+    const { signal } = active
+    let terminal = false
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
-
-    if (!response.ok) {
-      throw new Error(`Request failed: ${response.status}`)
+    function dispatch(line: string) {
+      if (!line.trim() || terminal || signal.aborted || controller !== active) return
+      let message
+      try {
+        message = JSON.parse(line)
+      } catch {
+        return
+      }
+      if (!message || typeof message.event !== 'string' || message.data == null) return
+      const { event, data } = message
+      switch (event) {
+        case 'start':
+          callbacks.onStart?.(data)
+          break
+        case 'task_decomposed':
+          callbacks.onTaskDecomposed?.(data)
+          break
+        case 'agent_start':
+          callbacks.onAgentStart?.(data)
+          break
+        case 'agent_tool_call':
+          callbacks.onAgentToolCall?.(data)
+          break
+        case 'agent_tool_result':
+          callbacks.onAgentToolResult?.(data)
+          break
+        case 'agent_complete':
+          callbacks.onAgentComplete?.(data)
+          break
+        case 'thinking_progress':
+          callbacks.onThinkingProgress?.(data)
+          break
+        case 'agent_thinking':
+          callbacks.onAgentThinking?.(data)
+          break
+        case 'agent_tool_step':
+          callbacks.onAgentToolStep?.(data)
+          break
+        case 'agent_thinking_done':
+          callbacks.onAgentThinkingDone?.(data)
+          break
+        case 'agent_content_delta':
+          callbacks.onAgentContentDelta?.(data)
+          break
+        case 'agent_questionnaire':
+          callbacks.onAgentQuestionnaire?.(data)
+          break
+        case 'agent_questionnaire_cancelled':
+          callbacks.onAgentQuestionnaireCancelled?.(data)
+          break
+        case 'intent_classified':
+          callbacks.onIntentClassified?.(data)
+          break
+        case 'trace_span':
+          callbacks.onTraceSpan?.(data)
+          break
+        case 'task_started':
+          callbacks.onTaskStarted?.(data)
+          break
+        case 'risk_update':
+          callbacks.onRiskUpdate?.(data)
+          break
+        case 'safety_warning':
+          callbacks.onSafetyWarning?.(data)
+          break
+        case 'waiting_confirmation':
+          callbacks.onWaitingConfirmation?.(data)
+          break
+        case 'task_completed':
+          callbacks.onTaskCompleted?.(data)
+          break
+        case 'suggestions':
+          callbacks.onSuggestions?.(data)
+          break
+        case 'done':
+          terminal = true
+          callbacks.onDone?.(data)
+          break
+        case 'error':
+          terminal = true
+          callbacks.onError?.(data)
+          break
+      }
     }
 
-    const reader = response.body!.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let doneReceived = false
-
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     try {
-      while (true) {
+      const response = await sessionFetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      })
+      if (signal.aborted || controller !== active) return
+      if (!response.ok) {
+        if (response.status === 429) throw new Error('请求过于频繁，请稍后再试')
+        if (response.status === 404) throw new Error('会话或图片已失效，请重新选择')
+        throw new Error('暂时无法连接问诊服务，请重试')
+      }
+      if (!response.body) throw new Error('未收到回答，请重试')
+      reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      while (!signal.aborted && controller === active) {
         const { done, value } = await reader.read()
         if (done) break
-
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''
-
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed) continue
-
-          try {
-            const msg = JSON.parse(trimmed)
-            const { event, data } = msg
-
-            switch (event) {
-              case 'start':
-                callbacks.onStart?.(data)
-                break
-              case 'task_decomposed':
-                callbacks.onTaskDecomposed?.(data)
-                break
-              case 'agent_start':
-                callbacks.onAgentStart?.(data)
-                break
-              case 'agent_tool_call':
-                callbacks.onAgentToolCall?.(data)
-                break
-              case 'agent_tool_result':
-                callbacks.onAgentToolResult?.(data)
-                break
-              case 'agent_complete':
-                callbacks.onAgentComplete?.(data)
-                break
-              case 'agent_thinking':
-                callbacks.onAgentThinking?.(data)
-                break
-              case 'agent_tool_step':
-                callbacks.onAgentToolStep?.(data)
-                break
-              case 'agent_thinking_done':
-                callbacks.onAgentThinkingDone?.(data)
-                break
-              case 'agent_content_delta':
-                callbacks.onAgentContentDelta?.(data)
-                break
-              case 'agent_questionnaire':
-                callbacks.onAgentQuestionnaire?.(data)
-                break
-              case 'agent_questionnaire_cancelled':
-                callbacks.onAgentQuestionnaireCancelled?.(data)
-                break
-              case 'intent_classified':
-                callbacks.onIntentClassified?.(data)
-                break
-              case 'trace_span':
-                callbacks.onTraceSpan?.(data)
-                break
-              case 'task_started':
-                callbacks.onTaskStarted?.(data)
-                break
-              case 'risk_update':
-                callbacks.onRiskUpdate?.(data)
-                break
-              case 'safety_warning':
-                callbacks.onSafetyWarning?.(data)
-                break
-              case 'waiting_confirmation':
-                callbacks.onWaitingConfirmation?.(data)
-                break
-              case 'task_completed':
-                callbacks.onTaskCompleted?.(data)
-                break
-              case 'suggestions':
-                callbacks.onSuggestions?.(data)
-                break
-              case 'done':
-                doneReceived = true
-                callbacks.onDone?.(data)
-                break
-              case 'error':
-                callbacks.onError?.(data)
-                break
-            }
-          } catch {
-            // 跳过解析失败的行
-          }
-        }
+        for (const line of lines) dispatch(line)
       }
-
-      // 处理 buffer 残留
-      if (buffer.trim()) {
-        try {
-          const msg = JSON.parse(buffer.trim())
-          if (msg.event === 'done') {
-            doneReceived = true
-            callbacks.onDone?.(msg.data)
-          } else if (msg.event === 'error') {
-            callbacks.onError?.(msg.data)
-          }
-        } catch {
-          /* ignore */
-        }
-      }
-
-      // 如果没收到 done 事件，触发 fallback
-      if (!doneReceived) {
-        callbacks.onStreamEnd?.()
-      }
+      dispatch(buffer + decoder.decode())
+      if (!terminal && !signal.aborted && controller === active) callbacks.onStreamEnd?.()
+    } catch (error) {
+      // 已完整收到结束事件时，底层连接随后断开不应覆盖最终答案。
+      if (!terminal && !signal.aborted && controller === active) throw error
     } finally {
-      reader.releaseLock()
+      reader?.releaseLock()
+      if (controller === active) controller = null
     }
   }
 

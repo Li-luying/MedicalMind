@@ -1,7 +1,6 @@
 """test_validation/test_auto_fixer.py — AutoFixer 单元测试"""
 
 import pytest
-from unittest.mock import patch
 from mediZJ.validation.auto_fixer import AutoFixer
 
 

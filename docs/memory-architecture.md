@@ -53,12 +53,13 @@
 
 ### 存储模型
 
-**Redis 分离存储（双 Key 模式）：**
+**Redis 短期记忆和压缩锁**
 
 | Key | 类型 | 写入方式 | 内容 |
 |-----|------|---------|------|
 | `wm:{session_id}` | List | LPUSH（新消息在左） | 未压缩的工作记忆 JSON 消息 |
 | `summary:{session_id}` | String | 增量追加（SETEX 整串替换） | 已压缩的语义摘要行 |
+| `compress_lock:{session_id}` | String | SET NX PX | 本次压缩任务的 UUID |
 
 **内存模式（降级方案，无 Redis 时生效）：**
 - 纯 Python `Dict[str, ConversationHistory]`
@@ -66,10 +67,10 @@
 
 ### 写入时增量压缩（Write-time Incremental）
 
-压缩不在读取时发生——每次 `add_message` 后即时触发熵检查：
+写入完成后异步检查压缩条件。下面展示内存模式，Redis 细节见[短期记忆增量压缩](redis-short-term-compression.md)。
 
 ```text
-add_message(user, "我头疼三天了")    ← 新消息 LPUSH
+add_message(user, "我头疼三天了")    ← 追加到内存消息列表
          │
          ▼
 maybe_compress_incremental()
@@ -96,24 +97,25 @@ maybe_compress_incremental()
 low: 跳过            ← 低熵不压缩，避免不必要开销
 ```
 
-**Redis 模式的原子性保证：**
-- Lua 脚本 `_COMPRESS_LUA`：读取旧摘要 → 拼接新摘要 → SETEX → LTRIM 裁剪 List
-- 失败降级路径：手动 GET + SETEX + LTRIM（非原子但保证数据不丢）
-- per-session `asyncio.Lock` 防止 `add_message` 与 `compress` 并发交错
+**Redis 模式的并发控制**
+
+- 压缩任务先获取会话锁，由 Watchdog 定期续期。普通消息读写不等待模型执行。
+- Lua 校验持有者、批次边界和摘要后，追加摘要，按本批去重前的条数裁剪，刷新 TTL 并释放锁。
+- 无法生成有效语义摘要时保留原文。提交超时不重放，不执行手动裁剪。
 
 ### 读取路径
 
 ```text
-_get_history(session_id)
+_load_from_redis(session_id)
   │
-  └─ Redis: Pipeline 一次取回 wm:List + summary:String
+  └─ Redis: 事务 Pipeline 一次取回 wm:List + summary:String
      │
      ├─ summary:String → 按行分割 JSON → 解析为 messages（时间较早，在前）
      └─ wm:List → 反转 LPUSH 顺序（最新→最旧 翻转为 最旧→最新）→ 追加到 messages 后
      └─ 返回拼接结果（摘要在前，工作记忆在后，时间正序）
 ```
 
-读取时不做任何压缩——压缩已在写入时完成，读取是 O(1) 拼接。
+读取时按时间顺序合并摘要和原文，解析成本与返回的数据量有关。
 
 ### 熵管理
 
@@ -156,7 +158,7 @@ _get_history(session_id)
 恢复: restore_session(sid, messages) → 从 SQLite 批量回填
   │    （用于服务重启后内存清空时的会话续接）
   │
-清除: clear_session(sid) → 删除内存 dict | Redis wm:/summary: key
+清除: clear_session(sid) → 删除内存 dict | Redis 工作记忆、摘要及对应压缩锁
 ```
 
 ---
@@ -369,8 +371,8 @@ AgentSubGraph._prepare_messages():
 
 ### 1. 压缩在写入时而非读取时
 
-- **优势**：读取路径恒为 O(1)，无需在用户等待时执行 CPU 密集的 embedding 编码或 LLM 调用
-- **代价**：写入延迟略增（但 entropy 检查低熵时跳过，高熵时异步执行）
+- **优势**：读取无需等待 Embedding 编码或 LLM 摘要生成
+- **代价**：后台熵检查需要计算资源，低熵时跳过摘要生成
 
 ### 2. 三层分离、各司其职
 

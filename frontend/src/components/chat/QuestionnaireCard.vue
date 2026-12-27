@@ -105,7 +105,7 @@ function handleSubmit() {
 </script>
 
 <template>
-  <div class="qc-card">
+  <div v-if="currentQ" class="qc-card">
     <!-- 头部 -->
     <div class="qc-header">
       <svg class="qc-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor">

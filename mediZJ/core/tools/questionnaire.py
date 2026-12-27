@@ -12,7 +12,7 @@ question_for_user 工具 — 向用户发送结构化问卷，收集诊断所需
 from __future__ import annotations
 
 import uuid
-from typing import Any, Dict, List, Callable, Optional
+from typing import Any, Dict, Callable
 
 from loguru import logger
 
@@ -123,7 +123,7 @@ def format_answers_for_llm(questions, answers: Dict[str, Any]) -> str:
     """将用户答案格式化为 LLM 可读的文本。
 
     Args:
-        questions: Question 对象列表
+        questions: Question 对象或问卷中可序列化的题目字典
         answers: 用户答案字典，key 为 "q0", "q1" 等
 
     Returns:
@@ -133,12 +133,11 @@ def format_answers_for_llm(questions, answers: Dict[str, Any]) -> str:
     for i, q in enumerate(questions):
         key = f"q{i}"
         value = answers.get(key)
-        if q.type == "multi" and isinstance(value, list):
-            parts.append(f"{q.header}: {', '.join(str(v) for v in value)}")
-        elif value is not None:
-            parts.append(f"{q.header}: {value}")
-        else:
-            parts.append(f"{q.header}: (未回答)")
+        header = q["header"] if isinstance(q, dict) else q.header
+        kind = q["type"] if isinstance(q, dict) else q.type
+        if kind == "multi" and isinstance(value, list):
+            value = ", ".join(str(v) for v in value)
+        parts.append(f"{header}: {value if value is not None else '(未回答)'}")
     return "\n".join(parts)
 
 

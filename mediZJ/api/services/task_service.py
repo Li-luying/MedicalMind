@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import uuid
-from datetime import datetime
 from typing import Any, Dict, Optional
 
 from mediZJ.api.models.task import (
@@ -16,6 +15,8 @@ from mediZJ.api.models.task import (
     TaskType,
     ensure_task_transition,
 )
+from mediZJ.api.models.report import ReportStatus
+from mediZJ.api.services.image_upload_service import ImageUploadService
 from mediZJ.memory.session_db import SessionDB
 
 
@@ -124,7 +125,9 @@ class TaskService:
             raise InvalidTaskTransition("任务状态已被其他请求更新，请刷新后重试")
         return self._to_response(row)
 
-    def cancel(self, task_id: str, user_id: str) -> HealthTaskResponse:
+    def cancel(
+        self, task_id: str, user_id: str, *, uploads: Optional[ImageUploadService] = None
+    ) -> HealthTaskResponse:
         task = self.get(task_id, user_id)
         from mediZJ.api.services.health_task_trace import HealthTaskTraceService, set_task_trace
 
@@ -133,26 +136,39 @@ class TaskService:
         )
         task = set_task_trace(self, task, user_id, trace.trace_id)
         try:
-            cancelled = self.update(task_id, user_id, status=TaskStatus.CANCELLED)
+            report = None
+            with self.db.transaction():
+                cancelled = self.update(task_id, user_id, status=TaskStatus.CANCELLED)
+                if task.task_type == TaskType.REPORT_INTERPRETATION:
+                    report = self.db.get_report_by_task(task_id)
+                    if report and report["user_id"] == user_id:
+                        self.db.update_report(
+                            report["report_id"],
+                            user_id,
+                            {"status": ReportStatus.CANCELLED.value, "analysis_error": "任务已取消"},
+                        )
+            if report and report["user_id"] == user_id:
+                (uploads or ImageUploadService(self.db)).delete(report["upload_filename"], user_id)
         except Exception as exc:
             HealthTaskTraceService().finish(trace, task=task, error=exc)
             raise
         HealthTaskTraceService().finish(trace, task=cancelled, error_code="cancelled")
         return cancelled
 
-    def delete(self, task_id: str, user_id: str) -> None:
+    def delete(
+        self, task_id: str, user_id: str, *, uploads: Optional[ImageUploadService] = None
+    ) -> None:
         task = self.get(task_id, user_id)
-        if task.task_type == TaskType.REPORT_INTERPRETATION:
-            report = self.db.get_report_by_task(task_id)
-            if report and report["user_id"] == user_id:
-                from mediZJ.api.services.image_upload_service import ImageUploadService
-
-                self.db.delete_report(report["report_id"], user_id)
-                ImageUploadService(self.db).delete(
-                    report["upload_filename"], user_id
-                )
-        if not self.db.delete_health_task(task_id, user_id):
-            raise TaskNotFoundError(task_id)
+        report = None
+        with self.db.transaction():
+            if task.task_type == TaskType.REPORT_INTERPRETATION:
+                report = self.db.get_report_by_task(task_id)
+                if report and report["user_id"] == user_id:
+                    self.db.delete_report(report["report_id"], user_id)
+            if not self.db.delete_health_task(task_id, user_id):
+                raise TaskNotFoundError(task_id)
+        if report and report["user_id"] == user_id:
+            (uploads or ImageUploadService(self.db)).delete(report["upload_filename"], user_id)
         salt = os.getenv("TASK_AUDIT_SALT", "medizj-local-audit")
 
         def digest(value: str) -> str:
@@ -169,18 +185,26 @@ class TaskService:
         from mediZJ.api.services.health_task_trace import HealthTaskTraceService, set_task_trace
 
         traces = HealthTaskTraceService()
-        for row in self.db.list_expired_health_tasks(datetime.now().isoformat()):
+        for row in self.db.list_expired_health_tasks():
             user_id = row["user_id"]
             task = self.get(row["task_id"], user_id)
             trace = traces.start(task, user_id=user_id, operation="health_task.timeout")
             task = set_task_trace(self, task, user_id, trace.trace_id)
             try:
-                failed = self.update(
-                    task.task_id,
-                    user_id,
-                    status=TaskStatus.FAILED,
-                    safety_flags=[{"decision": "manual_review", "code": "timeout"}],
-                )
+                with self.db.transaction():
+                    failed = self.update(
+                        task.task_id,
+                        user_id,
+                        status=TaskStatus.FAILED,
+                        safety_flags=[{"decision": "manual_review", "code": "timeout"}],
+                    )
+                    if task.task_type == TaskType.REPORT_INTERPRETATION:
+                        report = self.db.get_report_by_task(task.task_id)
+                        if report:
+                            self.db.update_report(
+                                report["report_id"], user_id,
+                                {"status": ReportStatus.FAILED.value, "analysis_error": "报告已过期，请重新上传"},
+                            )
             except Exception as exc:
                 traces.finish(trace, task=task, error=exc, error_code="timeout")
                 continue

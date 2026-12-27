@@ -8,12 +8,13 @@ PersonalProfile：患者档案管理（SQLite 存储）
 旧版 memory/profile/{user_id}/*.md 文件在首次实例化时自动迁移入库，
 原文件重命名为 .bak 保留。
 """
+import json
 import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
@@ -50,18 +51,19 @@ class MedicalRecord:
     medication: str = ""  # "布洛芬"
     outcome: str = ""   # "已康复"
 
+    def storage_body(self) -> str:
+        """带字段的病史在 Markdown 列表中使用单行 JSON，防止标点或换行改变字段。"""
+        fields = {
+            "description": self.description,
+            "symptoms": self.symptoms,
+            "duration": self.duration,
+            "medication": self.medication,
+            "outcome": self.outcome,
+        }
+        return json.dumps({k: v for k, v in fields.items() if v}, ensure_ascii=False)
+
     def to_line(self) -> str:
-        """序列化为 Markdown 行"""
-        parts = [self.description]
-        if self.symptoms:
-            parts.append(self.symptoms)
-        if self.duration:
-            parts.append(f"持续{self.duration}")
-        if self.medication:
-            parts.append(f"用药：{self.medication}")
-        if self.outcome:
-            parts.append(self.outcome)
-        return f"- [{self.date}] {'，'.join(parts)}"
+        return f"- [{self.date}] {self.storage_body()}"
 
     def to_summary(self) -> str:
         """简要摘要（用于 agent 上下文）"""
@@ -98,16 +100,11 @@ class PendingItem:
     def to_line(self) -> str:
         """序列化为 Markdown 行"""
         if self.is_record:
-            parts = [self.value]
-            if self.symptoms:
-                parts.append(self.symptoms)
-            if self.duration:
-                parts.append(f"持续{self.duration}")
-            if self.medication:
-                parts.append(f"用药：{self.medication}")
-            if self.outcome:
-                parts.append(self.outcome)
-            return f"- [病史][{self.record_date}] {'，'.join(parts)}（{self.source_date} 提取）"
+            body = MedicalRecord(
+                self.record_date, self.value, self.symptoms, self.duration,
+                self.medication, self.outcome,
+            ).storage_body()
+            return f"- [病史][{self.record_date}] {body}（{self.source_date} 提取）"
         else:
             conf_label = "高" if self.confidence == "high" else "中"
             return f"- [信息]{self.key}：{self.value}（{self.source_date} 提取，置信度：{conf_label}）"
@@ -175,20 +172,14 @@ class PersonalProfile:
         return row
 
     def _write_content(self, text: str):
-        try:
-            self._db.upsert_profile(self.user_id, content=text)
-        except Exception as e:
-            logger.error(f"Failed to save profile: {e}")
+        self._db.upsert_profile(self.user_id, content=text)
 
     def _write_pending(self, text: str):
-        try:
-            self._db.upsert_profile(self.user_id, pending=text)
-        except Exception as e:
-            logger.error(f"Failed to save pending items: {e}")
+        self._db.upsert_profile(self.user_id, pending=text)
 
     # ========== PERSONAL.md 解析（包含确认信息 + 病史） ==========
 
-    def _parse_profile(self, content: str = None) -> Dict[str, any]:
+    def _parse_profile(self, content: Optional[str] = None) -> Dict[str, Any]:
         """解析档案正文，返回 {confirmed: Dict, records: List[MedicalRecord]}。
 
         新格式（有 ## 段落头）：
@@ -246,7 +237,7 @@ class PersonalProfile:
 
         return {"confirmed": confirmed, "records": records}
 
-    def _parse_old_format(self, content: str) -> Dict[str, any]:
+    def _parse_old_format(self, content: str) -> Dict[str, Any]:
         """解析旧格式档案正文（纯 key-value）。"""
         confirmed = {}
         for line in content.splitlines():
@@ -330,6 +321,13 @@ class PersonalProfile:
         格式：病名：症状，持续时间，用药：xxx，转归
         示例：感冒：发烧、流涕，持续约一周，用药：布洛芬，已康复
         """
+        if body.startswith('{"description":'):
+            try:
+                fields = json.loads(body)
+                return MedicalRecord(date=date, **fields)
+            except (TypeError, ValueError):
+                # 旧版自由文本可能恰好以 JSON 标记开头。
+                pass
         parts = [p.strip() for p in body.split("，") if p.strip()]
         if not parts:
             return MedicalRecord(date=date, description=body)
@@ -466,8 +464,8 @@ class PersonalProfile:
 
             return items
         except Exception as e:
-            logger.error(f"Failed to load pending items: {e}")
-            return []
+            logger.error("Failed to load pending items ({})", type(e).__name__)
+            raise
 
     def save_pending(self, items: List[PendingItem]):
         """保存待确认条目。"""
@@ -500,7 +498,6 @@ class PersonalProfile:
                     confidence=confidence,
                 ))
                 existing_keys.add((key, value))
-                logger.info(f"  [Pending] {key}：{value}（置信度：{confidence}）")
 
             self.save_pending(existing)
 
@@ -508,7 +505,7 @@ class PersonalProfile:
         """追加待确认病史条目，按 (record_date, value) 去重。"""
         with self._lock:
             existing = self.load_pending()
-            existing_keys = {(item.key, item.value) for item in existing}
+            existing_keys = {(item.record_date, item.value) for item in existing if item.is_record}
             today = datetime.now().strftime("%Y-%m-%d")
 
             for item in new_records:
@@ -516,7 +513,7 @@ class PersonalProfile:
                 rec_date = item.get("date", "").strip()
                 if not desc or not rec_date:
                     continue
-                if ("病史", desc) in existing_keys:
+                if (rec_date, desc) in existing_keys:
                     continue
                 existing.append(PendingItem(
                     key="病史",
@@ -529,22 +526,24 @@ class PersonalProfile:
                     medication=item.get("medication", ""),
                     outcome=item.get("outcome", ""),
                 ))
-                existing_keys.add(("病史", desc))
-                logger.info(f"  [Pending-Record] [{rec_date}] {desc}")
+                existing_keys.add((rec_date, desc))
 
             self.save_pending(existing)
 
-    def confirm_pending(self, key: str, value: str) -> bool:
+    def confirm_pending(self, key: str, value: str, record_date: str = "") -> bool:
         """确认待确认条目：从暂存区移入已确认信息或病史。"""
-        with self._lock:
+        with self._lock, self._db.transaction():
             items = self.load_pending()
-            matched = [i for i in items if i.key == key and i.value == value]
-            if not matched:
+            matched = [
+                item for item in items if item.key == key and item.value == value
+                and (not record_date or item.record_date == record_date)
+            ]
+            if len(matched) != 1:
                 return False
 
             item = matched[0]
-            remaining = [i for i in items if not (i.key == key and i.value == value)]
-            self.save_pending(remaining)
+            items.remove(item)
+            self.save_pending(items)
 
             if item.is_record:
                 # 病史类型 → 写入病史记录
@@ -556,28 +555,28 @@ class PersonalProfile:
                     "medication": item.medication,
                     "outcome": item.outcome,
                 }])
-                logger.info(f"Confirmed pending → records: [{item.record_date}] {item.value}")
             else:
                 # 信息类型 → 写入已确认信息
                 confirmed = self.load()
                 confirmed[key] = value
                 data = self._parse_profile()
                 self._save_profile(confirmed, data["records"])
-                logger.info(f"Confirmed pending → profile: {key}={value}")
 
             return True
 
-    def dismiss_pending(self, key: str, value: str) -> bool:
-        """丢弃待确认条目（不转入已确认）。"""
+    def dismiss_pending(self, key: str, value: str, record_date: str = "") -> bool:
+        """只丢弃所选的那一次记录。"""
         with self._lock:
             items = self.load_pending()
-            original_len = len(items)
-            items = [i for i in items if not (i.key == key and i.value == value)]
-            if len(items) < original_len:
-                self.save_pending(items)
-                logger.info(f"Dismissed pending: {key}={value}")
-                return True
-            return False
+            matched = [
+                item for item in items if item.key == key and item.value == value
+                and (not record_date or item.record_date == record_date)
+            ]
+            if len(matched) != 1:
+                return False
+            items.remove(matched[0])
+            self.save_pending(items)
+            return True
 
     def get_pending(self) -> List[PendingItem]:
         """获取所有待确认条目。"""

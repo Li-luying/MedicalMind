@@ -1,7 +1,10 @@
+import type { SessionItem } from '../types'
 import api from './client'
 
 export async function getSessions(limit: number = 50, offset: number = 0) {
-  const { data } = await api.get('/sessions', { params: { limit, offset } })
+  const { data } = await api.get<{ sessions: SessionItem[] }>('/sessions', {
+    params: { limit, offset },
+  })
   return data.sessions
 }
 

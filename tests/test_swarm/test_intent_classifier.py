@@ -25,7 +25,7 @@ def _set_llm_response(mock_llm_client, payload: dict) -> None:
 
 
 class TestRuleFastPath:
-    """规则快路：命中医疗关键词不调 LLM；只判 medical，不判 others。"""
+    """明确医疗和整句闲聊走规则，混合输入优先医疗。"""
 
     @pytest.mark.parametrize("question", [
         "我头痛怎么办", "血压有点高", "这个药的剂量是多少", "需要复查吗", "要不要就医",
@@ -36,9 +36,29 @@ class TestRuleFastPath:
         assert result.intent == "medical"
         assert result.source == "rule"
 
-    @pytest.mark.parametrize("question", ["你好", "今天天气不错", "", "   "])
+    @pytest.mark.parametrize("question", ["你好，感觉不太好", "今天天气不错", "", "   "])
     def test_non_medical_falls_back_to_llm(self, question):
         assert try_rule_classify(question) is None
+
+    @pytest.mark.parametrize("question", [
+        "你好", "你好呀！", "您好，在吗？", "谢谢你，拜拜！", "Hello!", "Hi👋",
+        "你是谁？", "你能做什么", "晚上好", "辛苦了", "请问，什么是高血压？",
+    ])
+    async def test_explicit_social_or_education_needs_no_classifier_call(self, mock_llm_client, question):
+        create = AsyncMock()
+        mock_llm_client.client.chat.completions.create = create
+        result = await IntentClassifier(llm_client=mock_llm_client).classify(question)
+        create.assert_not_awaited()
+        assert result.source == "rule"
+        assert result.skip_long_term == ("高血压" not in question)
+
+    @pytest.mark.parametrize("question", [
+        "你好，我头痛", "您好，最近没精神", "谢谢！另外想问药怎么吃", "在吗？我有点喘",
+        "早上好，怎么判断过敏", "我刚才问了什么", "hello, I feel sick", "谢谢，孩子不舒服",
+    ])
+    def test_mixed_or_ambiguous_input_never_takes_chat_shortcut(self, question):
+        result = try_rule_classify(question)
+        assert result is None or not result.skip_long_term
 
     def test_rule_confidence_below_clarify_threshold(self):
         # 置信度不得填 1.0：它是 clarify 短路门限的输入，
@@ -77,7 +97,7 @@ class TestIntentClassifierLLM:
     async def test_others_skips_long_term(self, mock_llm_client):
         _set_llm_response(mock_llm_client, {"intent": "others", "confidence": 0.95, "reason": "寒暄"})
         classifier = IntentClassifier(llm_client=mock_llm_client)
-        result = await classifier.classify("你好")
+        result = await classifier.classify("今天天气不错")
         assert result.intent == "others"
         assert result.source == "llm"
         assert result.skip_long_term is True
@@ -127,7 +147,7 @@ class TestIntentClassifierFallback:
         mock_llm_client.client.chat.completions.create = AsyncMock(
             return_value=make_mock_openai_response(content="not-a-json")
         )
-        result = await IntentClassifier(llm_client=mock_llm_client).classify("你好")
+        result = await IntentClassifier(llm_client=mock_llm_client).classify("今天天气不错")
         assert result.intent == "medical"
         assert result.source == "fallback"
         assert result.skip_long_term is False
@@ -139,7 +159,7 @@ class TestIntentClassifierFallback:
 
         mock_llm_client.client.chat.completions.create = _slow
         classifier = IntentClassifier(llm_client=mock_llm_client, timeout=0.01)
-        result = await classifier.classify("你好")
+        result = await classifier.classify("今天天气不错")
         assert result.intent == "medical"
         assert result.source == "fallback"
 
@@ -148,14 +168,14 @@ class TestIntentClassifierFallback:
         mock_llm_client.client.chat.completions.create = AsyncMock(
             side_effect=RuntimeError("network down")
         )
-        result = await IntentClassifier(llm_client=mock_llm_client).classify("你好")
+        result = await IntentClassifier(llm_client=mock_llm_client).classify("今天天气不错")
         assert result.intent == "medical"
         assert result.source == "fallback"
 
     @pytest.mark.asyncio
     async def test_unknown_intent_normalized_to_medical(self, mock_llm_client):
         _set_llm_response(mock_llm_client, {"intent": "chitchat"})  # 未知值 → 保守 medical
-        result = await IntentClassifier(llm_client=mock_llm_client).classify("你好")
+        result = await IntentClassifier(llm_client=mock_llm_client).classify("今天天气不错")
         assert result.intent == "medical"
         assert result.source == "fallback"
         assert result.skip_long_term is False
@@ -333,3 +353,133 @@ class TestEventType:
     def test_intent_classified_event_type(self):
         from mediZJ.swarm.events import EventType
         assert EventType.INTENT_CLASSIFIED.value == "intent_classified"
+
+
+class TestGeneralQuestions:
+    """同一次调用完成非医疗识别和回答，并保留多轮上下文。"""
+
+    @pytest.mark.parametrize("question", [
+        "请检查代码", "用 Python 开发医院管理系统", "如何检查一个包裹是否丢失",
+        "写一篇关于医生的小说", "这篇论文的痛点是什么", "帮我比较两条旅行路线",
+    ])
+    def test_topic_needs_semantic_routing(self, question):
+        assert try_rule_classify(question) is None
+
+    @pytest.mark.parametrize("question", [
+        "你好，2+3，我头疼怎么办", "写代码的时候我突然胸痛", "讲个笑话，我现在头晕",
+    ])
+    def test_medical_request_in_other_topic(self, question):
+        assert try_rule_classify(question).intent == "medical"
+
+    async def test_joint_stream_uses_recent_turn_and_never_calls_second_model(self):
+        from unittest.mock import MagicMock
+
+        from mediZJ.core.llm_client import LLMResponse
+        from mediZJ.lgraph.supervisor_graph import build_supervisor_graph
+        from mediZJ.swarm.events import EventType
+
+        coordinator = TestChatModeRouting()._make_coordinator("others")
+        coordinator.prepare_medical = MagicMock()
+        coordinator.get_worker = MagicMock()
+        coordinator.experience_reader = MagicMock()
+        coordinator.short_term_memory.get_recent_messages.return_value = [
+            {"role": "system", "content": "勿引入历史系统消息"},
+            {"role": "user", "content": "用 Python 写 hello"},
+            {"role": "assistant", "content": "def hello(): pass"},
+        ]
+        events = []
+        client = MagicMock()
+        answer = "function hello() {}"
+
+        async def model(**kwargs):
+            assert kwargs["tools"] is None
+            history = kwargs["messages"][1:]
+            assert [m["role"] for m in history] == ["user", "assistant", "user"]
+            assert history[1]["content"] == "def hello(): pass"
+            assert history[-1]["content"] == "改成 JS，保留名字"
+            for _ in range(2):
+                kwargs["on_reasoning_token"]("内部信息")
+            for part in ("  <!--fi", "nal-->", "\nfunction "):
+                kwargs["on_content_token"](part)
+            assert [e.type for e in events] == [
+                EventType.THINKING_PROGRESS, EventType.INTENT_CLASSIFIED, EventType.AGENT_CONTENT_DELTA,
+            ]
+            assert events[0].data == {"stage": "analyze"}
+            assert events[1].data["intent"] == "others"
+            assert events[2].data == {"is_final": True, "token": "function "}
+            kwargs["on_content_token"]("hello() {}")
+            return LLMResponse("  <!--final-->\n" + answer, [], "stop")
+
+        client.chat_with_tools_stream = AsyncMock(side_effect=model)
+        coordinator.intent_classifier = IntentClassifier(client)
+        graph = build_supervisor_graph(coordinator, None, event_callback=events.append)
+        state = await graph.ainvoke({"question": "改成 JS，保留名字", "session_id": "general"})
+        assert state["chat_mode"] and state["skip_long_term_retrieval"]
+        assert state["final_answer"] == answer
+        assert "".join(e.data.get("token", "") for e in events) == answer
+        assert "内部信息" not in str(events)
+        client.chat_with_tools_stream.assert_awaited_once()
+        client.chat.assert_not_called()
+        coordinator.short_term_memory.get_recent_messages.assert_awaited_once_with(session_id="general", limit=8)
+        assert coordinator.short_term_memory.add_message.await_count == 2
+        coordinator.lead_agent.chat_reply.assert_not_awaited()
+        coordinator.lead_agent.assess_and_decompose.assert_not_awaited()
+        coordinator.lead_agent.clarify.assert_not_awaited()
+        coordinator.long_term_memory.search_similar_sessions.assert_not_awaited()
+        coordinator.prepare_medical.assert_not_called()
+        coordinator.experience_reader.assert_not_called()
+        coordinator.get_worker.assert_not_called()
+
+    async def test_nonstream_general(self):
+        from unittest.mock import MagicMock
+
+        client = MagicMock()
+        client.chat = AsyncMock(return_value=" <!--final-->\n408")
+        result = await IntentClassifier(client).classify_or_answer("24×17", [])
+        assert result.intent == "others" and result.reply == "408"
+        client.chat.assert_awaited_once()
+        client.chat_with_tools_stream.assert_not_called()
+
+    @pytest.mark.parametrize(("text", "source"), [
+        ("[[MEDICAL]]", "llm"), ("", "fallback"), ("<!--final-->", "fallback"),
+        ("内部文字<!--final-->答案", "fallback"), ("未知格式", "fallback"),
+    ])
+    async def test_uncertain_or_medical_never_streams_a_draft(self, text, source):
+        from unittest.mock import MagicMock
+
+        from mediZJ.core.llm_client import LLMResponse
+
+        async def model(**kwargs):
+            for char in text:
+                kwargs["on_content_token"](char)
+            return LLMResponse(text, [], "stop")
+
+        client = MagicMock()
+        client.chat_with_tools_stream = AsyncMock(side_effect=model)
+        chunks = []
+        result = await IntentClassifier(client).classify_or_answer("接着说", [], chunks.append)
+        assert not chunks
+        assert result.source == source and not result.skip_long_term
+        assert not result.reply
+
+    async def test_network_failure_before_or_after_public_text(self):
+        from unittest.mock import MagicMock
+
+        from mediZJ.swarm.lead_agent import LeadAgent
+
+        client = MagicMock()
+        client.chat = AsyncMock(side_effect=TimeoutError())
+        result = await IntentClassifier(client).classify_or_answer("怎么处理", [])
+        assert result.intent == "medical" and result.source == "fallback"
+
+        async def broken(**kwargs):
+            kwargs["on_content_token"]("<!--final-->已经输出")
+            raise ConnectionError("interrupted")
+
+        client.chat_with_tools_stream = AsyncMock(side_effect=broken)
+        chunks = []
+        with pytest.raises(ConnectionError):
+            await IntentClassifier(client).classify_or_answer("写一篇作文", [], chunks.append)
+        assert chunks == ["已经输出"]
+        with pytest.raises(ConnectionError):
+            await LeadAgent(client).chat_reply("你好", event_callback=lambda _: None)

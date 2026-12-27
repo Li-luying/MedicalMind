@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from mediZJ.sqlite_connections import SQLiteConnections
+
 from loguru import logger
 
 _DEFAULT_DB_PATH = os.path.join(
@@ -59,28 +61,29 @@ class TraceSqliteStorage:
         return cls._instance
 
     def __init__(self, db_path: str = _DEFAULT_DB_PATH):
-        if hasattr(self, "_initialized"):
-            return
-        self.db_path = str(Path(db_path).resolve())
-        self._local = threading.local()
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._execute(self._create_tables)
-        self._initialized = True
-        logger.info(f"TraceSqliteStorage initialized: {self.db_path}")
+        with self._init_lock:
+            if hasattr(self, "_initialized"):
+                return
+            self.db_path = str(Path(db_path).resolve())
+            self._connections = SQLiteConnections(self.db_path)
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+            self._execute(self._create_tables)
+            self._initialized = True
+            logger.info(f"TraceSqliteStorage initialized: {self.db_path}")
 
     @classmethod
     def reset(cls):
         """重置单例（测试用）"""
-        cls._instance = None
+        with cls._init_lock:
+            if cls._instance is not None and hasattr(cls._instance, "_connections"):
+                cls._instance.close()
+            cls._instance = None
+
+    def close(self) -> None:
+        self._connections.close()
 
     def _get_conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            self._local.conn = conn
-        return self._local.conn
+        return self._connections.current()
 
     def _execute(self, func, *args, **kwargs):
         conn = self._get_conn()

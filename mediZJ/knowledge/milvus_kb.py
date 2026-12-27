@@ -53,6 +53,23 @@ def _cosine_relevance(query_vector, doc_vector) -> Optional[float]:
         return None
 
 
+def join_document_chunks(chunks: List[Dict[str, Any]]) -> str:
+    """按写入时的顺序拼回原文，去掉分块时复制的 100 字上下文。"""
+    parts = []
+    previous = ""
+    for chunk in sorted(chunks, key=lambda item: item["chunk_id"]):
+        text = chunk["content"]
+        overlap = min(100, len(text))
+        if previous and len(previous) > 100 and previous.endswith(text[:overlap]):
+            parts.append(text[overlap:])
+        else:
+            if parts:
+                parts.append("\n")
+            parts.append(text)
+        previous = text
+    return "".join(parts)
+
+
 def _serialized(func):
     """串行化 Milvus 客户端调用（pymilvus 对本地文件型客户端无线程安全保证）"""
     @wraps(func)
@@ -64,7 +81,7 @@ def _serialized(func):
 
 # ---- Trace 集成（可选）----
 try:
-    from trace import traced_span, SpanType, ToolAttributes as TraceToolAttrs
+    from mediZJ.trace import get_current_trace_id, traced_span, SpanType, ToolAttributes as TraceToolAttrs
     _TRACE_AVAILABLE = True
 except ImportError:
     _TRACE_AVAILABLE = False
@@ -82,15 +99,20 @@ class MedicalKnowledgeBase:
     """医学知识库（单例）"""
 
     _instance = None
+    _creation_lock = threading.Lock()
 
     def __new__(cls, *args, **kwargs):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+        with cls._creation_lock:
+            if cls._instance is None:
+                instance = super().__new__(cls)
+                instance._client_lock = threading.RLock()
+                cls._instance = instance
+            return cls._instance
 
+    @_serialized
     def __init__(
         self,
-        db_path: str = None,
+        db_path: Optional[str] = None,
         collection_name: str = COLLECTION_NAME,
         embedding_model: str = "BAAI/bge-small-zh-v1.5",
     ):
@@ -111,10 +133,11 @@ class MedicalKnowledgeBase:
         logger.info(f"Embedding model loaded (dimension={self.embedding_dim})")
 
         # ---- Milvus Client ----
-        # pymilvus 客户端调用串行化锁（需在 _create_collection 前初始化）
-        self._client_lock = threading.RLock()
         logger.info(f"Connecting to Milvus Lite: {db_path}")
-        self.milvus_client = MilvusClient(db_path)
+        # Lite 通过本地套接字通信，空闲探活会触发服务端 too_many_pings 并断开连接。
+        self.milvus_client = MilvusClient(
+            db_path, grpc_options={"grpc.keepalive_permit_without_calls": False}
+        )
 
         # ---- 创建 Collection ----
         if not self.milvus_client.has_collection(collection_name):
@@ -210,14 +233,15 @@ class MedicalKnowledgeBase:
 
     @staticmethod
     def _chunk_text(text: str, chunk_size: int = 1024, overlap: int = 100) -> List[str]:
-        if len(text) <= chunk_size:
-            return [text]
-
+        if chunk_size <= 0 or not 0 <= overlap < chunk_size:
+            raise ValueError("分块长度必须为正，重叠长度应小于分块长度且不能为负")
         chunks = []
         start = 0
         while start < len(text):
             end = start + chunk_size
             chunks.append(text[start:end])
+            if end >= len(text):
+                break
             start = end - overlap
         return chunks
 
@@ -237,80 +261,56 @@ class MedicalKnowledgeBase:
             logger.warning("No documents to add")
             return 0
 
-        logger.info(
-            f"Adding {len(documents)} documents to knowledge base "
-            f"(chunk_size={chunk_size})..."
-        )
-
-        # 分块
-        all_chunks = []
+        rows = self._document_rows(documents, chunk_size)
+        self._insert_rows(rows)
         for doc in documents:
-            chunks = self._chunk_text(doc["content"], chunk_size=chunk_size)
-            meta = doc.get("metadata", {})
-            for i, chunk in enumerate(chunks):
-                all_chunks.append({
-                    "doc_id": doc["id"],
-                    "doc_type": meta.get("type", ""),
-                    "chunk_id": i,
-                    "total_chunks": len(chunks),
-                    "text": chunk,
-                    "disease": meta.get("disease", ""),
-                    "source": meta.get("source", ""),
-                    "filename": meta.get("filename", ""),
-                    "content_hash": meta.get("content_hash", ""),
-                    "version": meta.get("version", ""),
-                    "published_at": meta.get("published_at", ""),
-                    "reviewed_at": meta.get("reviewed_at", ""),
-                    "applicable_population": meta.get("applicable_population", ""),
+            self.entity_index.add_document(doc["id"], doc["content"])
+        return len(rows)
+
+    def _document_rows(
+        self, documents: List[Dict[str, Any]], chunk_size: int
+    ) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for doc in documents:
+            text = doc["content"]
+            if not text.strip():
+                raise ValueError("文档内容不能为空")
+            chunks = self._chunk_text(text, chunk_size=chunk_size)
+            meta = doc.get("metadata") or {}
+            for index, content in enumerate(chunks):
+                rows.append({
+                    "doc_id": doc["id"], "doc_type": meta.get("type", ""),
+                    "chunk_id": index, "total_chunks": len(chunks), "text": content,
+                    **{key: meta.get(key) or "" for key in (
+                        "disease", "source", "filename", "content_hash", "version",
+                        "published_at", "reviewed_at", "applicable_population",
+                    )},
                 })
+        vectors = self.embedding_model.encode([row["text"] for row in rows], show_progress_bar=True)
+        for row, vector in zip(rows, vectors, strict=True):
+            row["dense_vector"] = vector.tolist()
+        return rows
 
-        logger.info(f"Split into {len(all_chunks)} chunks")
+    def _insert_rows(self, rows: List[Dict[str, Any]]) -> List[int]:
+        result = self.milvus_client.insert(self.collection_name, rows)
+        ids = list(result.get("ids", []))
+        try:
+            if len(ids) != len(rows):
+                raise RuntimeError("知识库未确认全部分块写入")
+            self.milvus_client.flush(self.collection_name)
+        except Exception:
+            if ids:
+                self.milvus_client.delete(collection_name=self.collection_name, ids=ids)
+            raise
+        return ids
 
-        # 仅在客户端生称密向量
-        texts = [c["text"] for c in all_chunks]
-        vectors = self.embedding_model.encode(texts, show_progress_bar=True)
-
-        # 组装插入数据
-        data = []
-        for i, chunk in enumerate(all_chunks):
-            entry: Dict[str, Any] = {
-                "doc_id": chunk["doc_id"],
-                "doc_type": chunk["doc_type"],
-                "chunk_id": chunk["chunk_id"],
-                "total_chunks": chunk["total_chunks"],
-                "text": chunk["text"],
-                "dense_vector": vectors[i].tolist(),
-                # 在此完全不需要显式传入 sparse_vector，Milvus 引擎会自动计算并填充
-                "disease": chunk["disease"],
-                "source": chunk["source"],
-                "filename": chunk["filename"],
-                "content_hash": chunk["content_hash"],
-                "version": chunk["version"],
-                "published_at": chunk["published_at"],
-                "reviewed_at": chunk["reviewed_at"],
-                "applicable_population": chunk["applicable_population"],
-            }
-            data.append(entry)
-
-        self.milvus_client.insert(self.collection_name, data)
-        # The seed import runs in a short-lived bootstrap process and the API
-        # starts in a new process afterwards. Explicitly flush so Milvus Lite
-        # persists both the rows and the native BM25 statistics before the
-        # bootstrap process exits.
-        self.milvus_client.flush(self.collection_name)
-        logger.info(f"Successfully added and flushed {len(data)} chunks")
-
-        # 完全删除了原来庞大的库内 query 全量拉取并 fit/save 离线 pkl 的代码，彻底根治延迟高/崩溃隐患
-
-        # 增量更新实体索引
-        seen_doc_ids: set = set()
-        for chunk in all_chunks:
-            doc_id = chunk["doc_id"]
-            if doc_id not in seen_doc_ids:
-                seen_doc_ids.add(doc_id)
-                self.entity_index.add_document(doc_id, chunk["text"])
-
-        return len(data)
+    @_serialized
+    def add_unique_document(self, doc: Dict[str, Any]) -> int:
+        if self.get_document_chunks(doc["id"]):
+            raise ValueError("同名文档已存在，请编辑原文或更改文件名")
+        if self.document_exists_by_hash(doc["metadata"]["content_hash"]):
+            raise ValueError("内容相同的文档已存在")
+        return self.add_documents([doc])
 
     # ------------------------------------------------------------------
     # 三路混合检索
@@ -327,6 +327,16 @@ class MedicalKnowledgeBase:
         Returns:
             (hits, query_vector)。query_vector 供上层计算语义相关度（余弦）。
         """
+        # 空集合的 BM25 权重可能为 NaN。按相同条件检查一条主键，
+        # 保留查询异常，避免把实际故障误报为无匹配文档。
+        if not self.milvus_client.query(
+            collection_name=self.collection_name,
+            filter=filter_expr or "",
+            output_fields=["id"],
+            limit=1,
+        ):
+            return [], None
+
         query_vector = self.embedding_model.encode(
             [query], normalize_embeddings=True,
         )[0]
@@ -396,16 +406,16 @@ class MedicalKnowledgeBase:
             _DEFAULT_MIN_RELEVANCE if min_relevance is None else min_relevance
         )
         logger.debug(
-            f"Hybrid search: query={query[:80]} top_k={top_k} "
+            f"Hybrid search: query_length={len(query)} top_k={top_k} "
             f"filter_type={filter_type} min_relevance={threshold}"
         )
 
-        _ctx = traced_span(SpanType.TOOL, name="knowledge_search") if _TRACE_AVAILABLE else _noop_ctx()
+        _ctx = traced_span(SpanType.TOOL, name="knowledge_search") if _TRACE_AVAILABLE and get_current_trace_id() else _noop_ctx()
         with _ctx as t:
-            if t and TraceToolAttrs:
+            if t is not None:
                 t.tool_attrs = TraceToolAttrs(
                     tool_name="knowledge_search",
-                    arguments={"query": query[:200], "top_k": top_k, "filter_type": filter_type},
+                    arguments={"query_length": len(query), "top_k": top_k, "filter_type": filter_type},
                 )
 
             # Step 1: 实体加权（Path 3）
@@ -413,15 +423,15 @@ class MedicalKnowledgeBase:
 
             # Step 2: Dense + BM25 混合检索（Path 1+2）
             filter_expr = (
-                f'doc_type == "{filter_type}"' if filter_type else None
+                f'doc_type == {json.dumps(filter_type, ensure_ascii=False)}' if filter_type else None
             )
             try:
                 hits, query_vector = self._hybrid_search(query, top_k, filter_expr)
             except Exception as e:
-                logger.error(f"Hybrid search failed: {e}")
+                logger.error("Hybrid search failed ({})", type(e).__name__)
                 if t:
-                    t.tool_attrs.result_summary = json.dumps({"error": str(e)}, ensure_ascii=False)
-                return []
+                    t.tool_attrs.result_summary = "knowledge_search_failed"
+                raise RuntimeError("知识库检索暂不可用") from e
 
             # Step 3: RRF 线性动态映射 + Entity Boost 融合
             ENTITY_BONUS_COEFFICIENT = 0.25
@@ -518,12 +528,8 @@ class MedicalKnowledgeBase:
                 if doc_id:
                     full_chunks = self.get_document_chunks(doc_id)
                     if full_chunks:
-                        doc["content"] = "\n".join(
-                            c["content"] for c in full_chunks
-                        )
-                        if full_chunks:
-                            first_meta = full_chunks[0].get("metadata", {})
-                            doc["metadata"] = first_meta
+                        doc["content"] = join_document_chunks(full_chunks)
+                        doc["metadata"] = full_chunks[0].get("metadata", {})
 
             # 回填 trace 监控指标
             if t:
@@ -558,13 +564,12 @@ class MedicalKnowledgeBase:
         self._create_collection()
 
     @_serialized
+    def is_ready(self) -> bool:
+        return self.milvus_client.has_collection(self.collection_name)
+
     def count_documents(self) -> int:
         """统计去重后的文档数量"""
-        try:
-            return len(self.list_documents())
-        except Exception as e:
-            logger.warning(f"Failed to count documents: {e}")
-            return 0
+        return len(self.list_documents())
 
     @_serialized
     def list_documents(self) -> List[Dict[str, Any]]:
@@ -579,8 +584,7 @@ class MedicalKnowledgeBase:
                 limit=16384,
             )
         except Exception as e:
-            logger.error(f"Failed to list documents: {e}")
-            return []
+            raise RuntimeError("知识库文档列表不可用") from e
 
         docs: Dict[str, Dict[str, Any]] = {}
         for row in all_rows:
@@ -613,22 +617,18 @@ class MedicalKnowledgeBase:
     @_serialized
     def document_exists_by_hash(self, content_hash: str) -> bool:
         """根据内容 hash 检查文档是否已存在"""
-        filter_expr = f'content_hash == "{content_hash}"'
-        try:
-            rows = self.milvus_client.query(
-                collection_name=self.collection_name,
-                filter=filter_expr,
-                output_fields=["doc_id"],
-                limit=1,
-            )
-            return len(rows) > 0
-        except Exception:
-            return False
+        rows = self.milvus_client.query(
+            collection_name=self.collection_name,
+            filter=f"content_hash == {json.dumps(content_hash)}",
+            output_fields=["doc_id"],
+            limit=1,
+        )
+        return bool(rows)
 
     @_serialized
     def get_document_chunks(self, doc_id: str) -> List[Dict[str, Any]]:
         """获取指定文档的所有 chunk，按 chunk_id 排序"""
-        filter_expr = f'doc_id == "{doc_id}"'
+        filter_expr = f'doc_id == {json.dumps(doc_id, ensure_ascii=False)}'
         try:
             rows = self.milvus_client.query(
                 collection_name=self.collection_name,
@@ -642,8 +642,7 @@ class MedicalKnowledgeBase:
                 limit=16384,
             )
         except Exception as e:
-            logger.error(f"Failed to get chunks for {doc_id}: {e}")
-            return []
+            raise RuntimeError("知识库文档暂不可用") from e
 
         chunks = []
         seen_chunk_ids: set = set()
@@ -683,7 +682,7 @@ class MedicalKnowledgeBase:
         if not chunks:
             return 0
 
-        filter_expr = f'doc_id == "{doc_id}"'
+        filter_expr = f'doc_id == {json.dumps(doc_id, ensure_ascii=False)}'
         try:
             self.milvus_client.delete(
                 collection_name=self.collection_name,
@@ -691,8 +690,7 @@ class MedicalKnowledgeBase:
             )
             logger.info(f"Deleted {len(chunks)} chunks for doc_id={doc_id}")
         except Exception as e:
-            logger.error(f"Failed to delete document {doc_id}: {e}")
-            return 0
+            raise RuntimeError("知识库删除失败") from e
 
         # 同步更新实体索引
         self.entity_index.remove_document(doc_id)
@@ -706,7 +704,26 @@ class MedicalKnowledgeBase:
         metadata: Dict[str, Any],
         chunk_size: int = 1024,
     ) -> int:
-        """更新文档：删除旧 chunk，重新分块插入"""
-        self.delete_document(doc_id)
-        doc = {"id": doc_id, "content": content, "metadata": metadata}
-        return self.add_documents([doc], chunk_size=chunk_size)
+        """新版本全部写入后，才按主键移除旧版本。读写操作共用同一把锁。"""
+        original = self.get_document_chunks(doc_id)
+        if not original:
+            raise LookupError(doc_id)
+        old_ids = [chunk["milvus_id"] for chunk in original]
+        rows = self._document_rows(
+            [{"id": doc_id, "content": content, "metadata": metadata}], chunk_size
+        )
+        new_ids = self._insert_rows(rows)
+        try:
+            self.milvus_client.delete(collection_name=self.collection_name, ids=old_ids)
+        except Exception:
+            # 只有确认原版本完整存在时才撤销本次写入。
+            still_present = self.milvus_client.get(
+                collection_name=self.collection_name, ids=old_ids, output_fields=["id"]
+            )
+            if {row["id"] for row in still_present} == set(old_ids):
+                self.milvus_client.delete(collection_name=self.collection_name, ids=new_ids)
+            raise
+        self.entity_index.remove_document(doc_id)
+        self.entity_index.add_document(doc_id, content)
+        self.milvus_client.flush(self.collection_name)
+        return len(rows)

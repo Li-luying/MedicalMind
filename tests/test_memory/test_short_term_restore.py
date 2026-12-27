@@ -17,6 +17,7 @@ def db(tmp_path):
     SessionDB.reset()
     instance = SessionDB(str(tmp_path / "sessions.db"))
     yield instance
+    instance._get_conn().close()
     SessionDB.reset()
 
 
@@ -160,10 +161,10 @@ class TestRestoreSession:
             _save_turn(db, "s1", i, f"问{i}", f"答{i}")
         messages = db.get_recent_turns("s1", limit=None)
 
-        compressed = []
+        compressed = asyncio.Event()
 
         async def _fake_compress(*args, **kwargs):
-            compressed.append(True)
+            compressed.set()
             return [{"role": "system", "content": "[摘要] 旧消息"}]
 
         stm.entropy_manager = SimpleNamespace(
@@ -177,7 +178,8 @@ class TestRestoreSession:
 
         restored = await stm.restore_session("s1", messages)
         assert restored is True
-        assert compressed, "高熵回填应触发压缩"
+        await asyncio.wait_for(compressed.wait(), timeout=2)
+        assert stm.get_all_messages("s1")[0]["content"] == "[摘要] 旧消息"
 
     @pytest.mark.asyncio
     async def test_restore_is_idempotent(self, db, stm):

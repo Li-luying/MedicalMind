@@ -2,7 +2,7 @@
 
 import pytest
 import numpy as np
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import MagicMock
 from mediZJ.memory.entropy_manager import MemoryEntropyManager
 
 
@@ -153,3 +153,15 @@ class TestAutoClean:
         mock_embedding.encode.return_value = np.array([[0.1] * 512])
         result = await manager.auto_clean(msgs)
         assert result == msgs
+
+
+@pytest.mark.parametrize("empty", [None, "", "  "])
+async def test_no_blank_summary_on_empty_model_response(manager, empty):
+    from unittest.mock import AsyncMock
+
+    manager.llm_client = MagicMock(chat=AsyncMock(return_value=empty))
+    messages = [{"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"}]
+    result = await manager._compress_with_llm(messages)
+    assert "question" in result[0]["content"]
+    assert "answer" in result[0]["content"]
+    assert await manager._compress_with_llm(messages, require_summary=True) == []

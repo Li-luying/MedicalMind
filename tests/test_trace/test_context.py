@@ -1,9 +1,8 @@
 """test_trace/test_context.py — traced_span 上下文管理器测试"""
 
 import pytest
-from unittest.mock import patch
 
-from mediZJ.trace.models import Span, SpanType, SpanStatus
+from mediZJ.trace.models import SpanType, SpanStatus
 from mediZJ.trace.context import (
     _current_trace_id, _current_span_stack,
     get_current_trace_id, get_current_span_id, traced_span,
@@ -60,7 +59,7 @@ class TestTracedSpanBasic:
 
     def test_trace_id_cleared_after_root_exit(self):
         with traced_span(SpanType.TRACE, name="root") as span:
-            assert get_current_trace_id() is not None
+            assert get_current_trace_id() == span.trace_id
         assert get_current_trace_id() is None
 
 

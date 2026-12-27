@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import { requestMessage } from '../composables/useLatestRequest'
 import { getSessions, deleteSession } from '../api/session'
 import type { SessionItem } from '../types'
 
@@ -8,15 +9,21 @@ const router = useRouter()
 const sessions = ref<SessionItem[]>([])
 const loading = ref(true)
 
-onMounted(async () => {
+const error = ref('')
+const deleting = ref(false)
+onMounted(loadSessions)
+
+async function loadSessions() {
+  loading.value = true
+  error.value = ''
   try {
     sessions.value = await getSessions()
   } catch (e) {
-    console.error('Failed to load sessions:', e)
+    error.value = requestMessage(e, '会话加载失败')
   } finally {
     loading.value = false
   }
-})
+}
 
 function openSession(sessionId: string) {
   router.push(`/chat/${sessionId}`)
@@ -24,12 +31,16 @@ function openSession(sessionId: string) {
 
 async function handleDelete(sessionId: string, e: Event) {
   e.stopPropagation()
-  if (!confirm('确定删除该会话？')) return
+  if (deleting.value || !window.confirm('确定删除该会话？')) return
+  deleting.value = true
+  error.value = ''
   try {
     await deleteSession(sessionId)
     sessions.value = sessions.value.filter((s) => s.session_id !== sessionId)
   } catch (e) {
-    console.error('Delete failed:', e)
+    error.value = requestMessage(e, '删除会话失败')
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -49,6 +60,9 @@ function formatDate(dateStr: string) {
       <h2 class="text-lg font-semibold text-slate-800 mb-4">历史会话</h2>
 
       <div v-if="loading" class="text-center py-12 text-slate-400">加载中...</div>
+      <p v-else-if="error" role="alert" class="text-sm text-red-700">
+        {{ error }} <button @click="loadSessions">重新加载</button>
+      </p>
       <div v-else-if="sessions.length === 0" class="text-center py-12 text-slate-400">
         暂无历史会话
       </div>
@@ -84,6 +98,7 @@ function formatDate(dateStr: string) {
             </div>
             <button
               @click="handleDelete(s.session_id, $event)"
+              :disabled="deleting"
               class="p-1.5 text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition"
             >
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">

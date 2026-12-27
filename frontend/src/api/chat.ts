@@ -1,9 +1,11 @@
 import api from './client'
+import type { ReasoningEffort } from '../utils/reasoningEffort'
 
 export interface ChatRequest {
   question: string
+  reasoning_effort?: ReasoningEffort
   session_id?: string
-  context?: Record<string, any>
+  context?: Record<string, unknown>
 }
 
 export interface ChatResponse {
@@ -14,7 +16,7 @@ export interface ChatResponse {
   agents_involved: string[]
   subtasks_completed: number
   total_time: number
-  swarm_metadata: Record<string, any>
+  swarm_metadata: Record<string, unknown>
   timeout_occurred: boolean
 }
 

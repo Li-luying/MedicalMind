@@ -4,6 +4,8 @@ import inspect
 import json
 import os
 import uuid
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from weakref import WeakValueDictionary
 from typing import Dict, Any, Optional, AsyncGenerator, List
 from datetime import datetime
 from loguru import logger
@@ -12,6 +14,10 @@ from starlette.requests import Request as StarletteRequest
 
 from mediZJ.swarm.swarm_coordinator import SwarmCoordinator, split_marker_stream
 from mediZJ.swarm.events import Event
+from mediZJ.swarm.intent_classifier import try_rule_classify
+from mediZJ.api.services.chat_context import ChatContextError, question_with_task
+from mediZJ.api.services.chat_progress import ChatProgress, PUBLIC_EVENTS
+from mediZJ.api.services.image_analyzer import ImageAnalysisError
 from mediZJ.api.models.chat import ChatRequest, ChatResponse, Citation
 from mediZJ.api.services.session_runtime import SessionRuntime
 from mediZJ.core.questionnaire_manager import QuestionnaireManager
@@ -58,7 +64,8 @@ _REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "300"))
 
 # per-session 请求互斥锁：同会话并发请求排队执行，
 # 防止短期记忆/turn_index/问卷管理器的写竞争
-_session_locks: Dict[str, asyncio.Lock] = {}
+# 持锁方与排队的协程均持有强引用。最后一个请求退出后自动回收。
+_session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _session_owners: Dict[str, str] = {}
 
 
@@ -109,41 +116,44 @@ def _cleanup_one(session_id: str):
     mgr = _managers.pop(session_id, None)
     if mgr:
         mgr.cancel_all()
-    # 锁未被持有时一并回收，避免 _session_locks 无限增长
-    lock = _session_locks.get(session_id)
-    if lock is not None and not lock.locked():
-        _session_locks.pop(session_id, None)
     _session_owners.pop(session_id, None)
-
-
-def claim_session(session_id: str, user_id: str) -> None:
-    """声明会话归属，阻止不同用户复用同一会话 ID。"""
-
-    active_owner = _session_owners.get(session_id)
-    if active_owner is not None and active_owner != user_id:
-        raise PermissionError("会话不属于当前用户")
-
-    persisted = _session_db.get_session(session_id)
-    if persisted is not None and persisted.get("user_id") != user_id:
-        raise PermissionError("会话不属于当前用户")
-    _session_owners[session_id] = user_id
 
 
 def session_owner(session_id: str) -> Optional[str]:
     """返回进行中或已持久化会话的用户 ID。"""
+    return _session_owners.get(session_id) or _session_db.get_session_owner(session_id)
 
-    owner = _session_owners.get(session_id)
-    if owner is not None:
-        return owner
-    persisted = _session_db.get_session(session_id)
-    return persisted.get("user_id") if persisted else None
+
+def check_session_owner(session_id: str, user_id: str) -> None:
+    """路由预检无副作用，避免流尚未开始时留下会话占用。"""
+    owner = session_owner(session_id)
+    if owner is not None and owner != user_id:
+        raise PermissionError("会话不属于当前用户")
+
+
+@asynccontextmanager
+async def _session_scope(session_id: str, user_id: str):
+    """排队后重新确认归属，在正常返回、异常和断开时统一释放。"""
+    async with _get_session_lock(session_id):
+        check_session_owner(session_id, user_id)
+        _session_owners[session_id] = user_id
+        try:
+            yield
+        finally:
+            remove_manager(session_id)
+
+
+def resolve_pending_answer(session_id: str, questionnaire_id: str, answers: dict) -> bool:
+    """兼容仍在等待的旧版问卷。迟到的回答不能重新创建问卷管理器。"""
+    manager = _managers.get(session_id)
+    return manager is not None and manager.resolve(questionnaire_id, answers)
 
 
 def _cleanup_expired(now: float):
     """删除所有超过 TTL 未活动的条目"""
     expired = [
         sid for sid, ts in _manager_last_activity.items()
-        if now - ts > _TTL_SECONDS
+        if now - ts > _TTL_SECONDS and sid not in _session_owners
     ]
     for sid in expired:
         logger.debug(f"QuestionnaireManager TTL expired: {sid}")
@@ -165,9 +175,9 @@ def get_manager(session_id: str) -> QuestionnaireManager:
 
     # 3. 数量上限控制：LRU 淘汰最久未活动的条目
     if len(_managers) >= _MAX_MANAGERS:
-        lru_sid = min(_manager_last_activity, key=_manager_last_activity.get)
-        logger.warning(f"QuestionnaireManager LRU eviction: {lru_sid}")
-        _cleanup_one(lru_sid)
+        idle = _manager_last_activity.keys() - _session_owners.keys()
+        if idle:
+            _cleanup_one(min(idle, key=_manager_last_activity.__getitem__))
 
     # 4. 创建新管理器
     _managers[session_id] = QuestionnaireManager()
@@ -198,9 +208,14 @@ async def chat_non_stream(request: ChatRequest) -> ChatResponse:
         f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{str(uuid.uuid4())[:8]}"
     )
     try:
-        claim_session(session_id, request.user_id or "default")
-        async with _get_session_lock(session_id):
+        async with _session_scope(session_id, request.user_id or "default"):
             return await _chat_non_stream_locked(request, session_id)
+    except ChatContextError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ImageAnalysisError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
     except asyncio.TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -208,30 +223,59 @@ async def chat_non_stream(request: ChatRequest) -> ChatResponse:
         ) from None
 
 
+def _preload_medical(request: ChatRequest) -> bool:
+    """确定是医疗输入时可并行预取。开放问题等分流结果，非医疗问题不查经验。"""
+    rule = try_rule_classify(request.question)
+    context = request.context or {}
+    return bool(
+        request.images or context.get("task_id") or context.get("safety_flags")
+        or context.get("has_images") or (rule and not rule.skip_long_term)
+    )
+
+
+def _read_experiences(request: ChatRequest) -> Dict[str, Any]:
+    from mediZJ.evolution import EvolutionService
+    return EvolutionService().get_runtime_context(request.user_id or "default", request.question)
+
+
+async def _prepare_context(request: ChatRequest, session_id: str) -> Dict[str, Any]:
+    context = dict(request.context or {})
+    restore = _restore_short_term(session_id, request.user_id or "default")
+    if not _preload_medical(request):
+        await restore
+        return context
+    # 已明确的医疗问题并行读取经验与历史，等两者清理后才释放会话锁。
+    experiences, restored = await asyncio.gather(
+        asyncio.to_thread(_read_experiences, request), restore, return_exceptions=True,
+    )
+    if isinstance(experiences, BaseException):
+        raise experiences
+    if isinstance(restored, BaseException):
+        raise restored
+    context.update(experiences)
+    return context
+
+
 async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> ChatResponse:
     """非流式问答（持锁后的实际处理）"""
     manager = get_manager(session_id)
     trace_id = str(uuid.uuid4())
-    from mediZJ.evolution import EvolutionService
-
-    evolution_context = await asyncio.to_thread(
-        EvolutionService().get_runtime_context,
-        request.user_id or "default",
-        request.question,
-    )
-    runtime_context = {**(request.context or {}), **evolution_context}
-
-    # 续聊恢复：从 SQLite 回填全部历史到短期记忆（幂等，空才回填）
-    await _restore_short_term(session_id, request.user_id or "default")
+    runtime_context = await _prepare_context(request, session_id)
 
     # 图片分析：先用 Vision 模型将图片转为文字描述，再注入上下文
-    question = request.question
+    question = question_with_task(
+        request.question, runtime_context, request.user_id or "default"
+    )
     if request.images:
         from mediZJ.api.services.image_analyzer import ImageAnalyzer
-        question = await ImageAnalyzer().analyze(request.images, request.question)
+        runtime_context["has_images"] = True
+        question = await ImageAnalyzer().analyze(request.images, question)
 
     coordinator = SwarmCoordinator(
         questionnaire_manager=manager,
+        defer_medical=True,
+        reasoning_effort=request.reasoning_effort,
+        experience_reader=None if _preload_medical(request) else lambda: _read_experiences(request),
         user_id=request.user_id
     )
     result = await asyncio.wait_for(
@@ -256,7 +300,7 @@ async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> Chat
 
     # 持久化到 SQLite + Milvus（同步驱动，下线程避免阻塞事件循环）
     persist_session_id = result.get("session_id", session_id)
-    persisted = {}
+    persisted: Dict[str, Any] = {}
     if persist_session_id:
         try:
             persisted = await asyncio.to_thread(
@@ -265,13 +309,10 @@ async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> Chat
         except Exception as e:
             logger.warning(f"Failed to persist non-stream session turn: {e}")
 
-    # 清理问卷管理器
-    remove_manager(session_id)
-
     return ChatResponse(
         answer=result.get("answer", ""),
         suggestions=result.get("suggestions", []),
-        session_id=result.get("session_id", ""),
+        session_id=result.get("session_id", session_id),
         assistant_message_id=persisted.get("assistant_message_id", ""),
         trace_id=result.get("trace_id", trace_id),
         swarm_enabled=result.get("swarm_enabled", False),
@@ -290,6 +331,8 @@ async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> Chat
 async def chat_stream(
     chat_req: ChatRequest,
     http_request: StarletteRequest,
+    *,
+    include_internal: bool = False,
 ) -> AsyncGenerator[str, None]:
     """流式问答（换行分隔 JSON），同会话请求排队执行
 
@@ -298,16 +341,31 @@ async def chat_stream(
     session_id = chat_req.session_id or (
         f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{str(uuid.uuid4())[:8]}"
     )
-    claim_session(session_id, chat_req.user_id or "default")
-    async with _get_session_lock(session_id):
-        async for chunk in _chat_stream_impl(chat_req, http_request, session_id):
-            yield chunk
+    try:
+        async with _session_scope(session_id, chat_req.user_id or "default"):
+            async with AsyncExitStack() as resources:
+                stream = _chat_stream_impl(chat_req, http_request, session_id, resources, include_internal)
+                async with aclosing(stream):
+                    async for chunk in stream:
+                        yield chunk
+    except (ImageAnalysisError, ChatContextError) as exc:
+        yield _json_line("error", {"error": str(exc)})
+    except asyncio.TimeoutError:
+        yield _json_line("error", {
+            "error": f"请求处理超时（{_REQUEST_TIMEOUT:.0f}s），请稍后重试或简化问题"
+        })
+    except Exception as exc:
+        # 流已启动后无法再切换 HTTP 状态；保证只有一条终止事件。
+        logger.error("Chat processing failed: {}", type(exc).__name__)
+        yield _json_line("error", {"error": "暂时无法完成咨询，请稍后重试。"})
 
 
 async def _chat_stream_impl(
     chat_req: ChatRequest,
     http_request: StarletteRequest,
     session_id: str,
+    resources: AsyncExitStack,
+    include_internal: bool,
 ) -> AsyncGenerator[str, None]:
     """流式问答（持锁后的实际处理）"""
     import time as _time
@@ -316,21 +374,15 @@ async def _chat_stream_impl(
     # 澄清问卷挂起期间是用户填写时间，不属于系统延迟，累计后从指标中扣除
     clarify_wait_seconds = 0.0
     first_token_time_ms: Optional[float] = None
+    free_chat = False
     _marker_hold = ""  # followups 标记块跨 token 暂存区
     bridge = EventBridge()
     trace_id = str(uuid.uuid4())
-    from mediZJ.evolution import EvolutionService
-
-    evolution_context = await asyncio.to_thread(
-        EvolutionService().get_runtime_context,
-        chat_req.user_id or "default",
-        chat_req.question,
-    )
-    runtime_context = {**(chat_req.context or {}), **evolution_context}
+    progress = ChatProgress()
 
     # 1. 发送 start
     start_event = {"session_id": session_id, "trace_id": trace_id}
-    yield _json_line("start", start_event)
+    yield _json_line("start", start_event if include_internal else {"session_id": session_id})
 
     # 收集所有事件用于持久化
     collected_events: List[Dict[str, Any]] = [{"event": "start", "data": start_event}]
@@ -338,8 +390,7 @@ async def _chat_stream_impl(
     # 1.5 创建会话的问卷管理器
     manager = get_manager(session_id)
 
-    # 1.55 续聊恢复：从 SQLite 回填全部历史到短期记忆（幂等，空才回填）
-    await _restore_short_term(session_id, chat_req.user_id or "default")
+    runtime_context = await _prepare_context(chat_req, session_id)
 
     # 1.6 注册 Trace 实时推送回调（span 完成时入队 EventBridge）
     trace_collector = None
@@ -358,21 +409,31 @@ async def _chat_stream_impl(
             ))
 
         collector.add_span_callback(trace_id, _on_span_complete)
+        resources.callback(collector.remove_span_callback, trace_id, _on_span_complete)
 
     # 图片分析：先用 Vision 模型将图片转为文字描述，再注入上下文
-    question = chat_req.question
+    question = question_with_task(
+        chat_req.question, runtime_context, chat_req.user_id or "default"
+    )
     if chat_req.images:
         from mediZJ.api.services.image_analyzer import ImageAnalyzer
-        question = await ImageAnalyzer().analyze(chat_req.images, chat_req.question)
+        step = {"stage": "image"}
+        yield _json_line("thinking_progress", step)
+        collected_events.append({"event": "thinking_progress", "data": step})
+        runtime_context["has_images"] = True
+        question = await ImageAnalyzer().analyze(chat_req.images, question)
 
     # 2. 创建协调器 + 启动处理
     from mediZJ.api.services.session_runtime import (
-        store_runtime, release_runtime, get_answer_queue, clear_answer_queue,
+        store_runtime, release_runtime, get_answer_queue, clear_answer_queue, expect_answer,
     )
 
     coordinator = SwarmCoordinator(
         event_callback=lambda event: bridge.queue.put_nowait(event),
         questionnaire_manager=manager,
+        defer_medical=True,
+        reasoning_effort=chat_req.reasoning_effort,
+        experience_reader=None if _preload_medical(chat_req) else lambda: _read_experiences(chat_req),
         user_id=chat_req.user_id
     )
     if _TRACE_AVAIL:
@@ -396,27 +457,19 @@ async def _chat_stream_impl(
             runtime_context,
         )
 
+    resources.push_async_callback(_finish_trace)
+
     # 流式路径启用 HITL：构建带 checkpointer 的图，供 clarify interrupt 挂起/恢复
     start_time = datetime.now()
-    graph = coordinator.build_graph(
-        event_callback=lambda event: bridge.queue.put_nowait(event),
-        hitl_enabled=True,
+    runtime = SessionRuntime.create(
+        coordinator, question, runtime_context, session_id, start_time,
+        event_callback=bridge.queue.put_nowait,
     )
-    initial_state = coordinator.build_initial_state(
-        question, runtime_context, session_id, start_time,
-    )
-    task_id = runtime_context.get("task_id")
-    checkpoint_id = (
-        f"{session_id}:task:{task_id}" if task_id else session_id
-    )
-    config = {"configurable": {"thread_id": checkpoint_id}}
-    store_runtime(SessionRuntime(
-        coordinator=coordinator,
-        graph=graph,
-        config=config,
-        initial_state=initial_state,
-        session_id=session_id,
-    ))
+    store_runtime(runtime)
+
+    resources.callback(release_runtime, session_id)
+    answer_queue = get_answer_queue(session_id)
+    resources.callback(clear_answer_queue, session_id)
 
     async def _run_pipeline(resume: Any = None):
         """执行图：正常执行返回结果；clarify interrupt 挂起返回 {"_interrupted": True}。
@@ -425,7 +478,7 @@ async def _chat_stream_impl(
         无活跃超时（用户不回答则一直等待）。
         """
         return await asyncio.wait_for(
-            coordinator.run_graph(graph, initial_state, config, resume=resume),
+            runtime.advance(resume),
             timeout=_REQUEST_TIMEOUT,
         )
 
@@ -440,6 +493,14 @@ async def _chat_stream_impl(
             await asyncio.sleep(0.1)
 
     disconnect_task = asyncio.create_task(_wait_for_disconnect())
+
+    async def _stop_children() -> None:
+        # 同时覆盖 ASGI 取消、生成器 aclose、图异常和客户端主动断开。
+        for task in (process_task, disconnect_task):
+            task.cancel()
+        await asyncio.gather(process_task, disconnect_task, return_exceptions=True)
+
+    resources.push_async_callback(_stop_children)
 
     # 3. 持续从队列读取事件并发送（同时监控断开和完成）
     #
@@ -497,17 +558,22 @@ async def _chat_stream_impl(
 
     def _drain_one(event: Event):
         """处理单个事件：映射类型 → 加入待发送列表或缓冲"""
-        nonlocal first_token_time_ms, _marker_hold
+        nonlocal first_token_time_ms, _marker_hold, free_chat
         mapped_type = _map_event_type(event.type.value)
+        if mapped_type == "intent_classified":
+            free_chat = event.data.get("intent") == "others"
 
         # 仅透传最终回答 token。Swarm Worker 的中间产物不得进入正文。
         if mapped_type == "agent_content_delta":
             if event.data.get("is_final"):
                 token = event.data.get("token") or ""
                 # 过滤 followups 标记块，避免注释文本出现在正文
-                token, _marker_hold = split_marker_stream(_marker_hold + token)
+                if not free_chat:  # 普通编程回答中的 HTML 注释属于有效代码
+                    token, _marker_hold = split_marker_stream(_marker_hold + token)
                 if not token:
                     return
+                if _think_buf:
+                    _flush_think_buffer(force=True)
                 if first_token_time_ms is None:
                     first_token_time_ms = _elapsed_ms()
                 evt_dict = event.to_dict()
@@ -532,7 +598,7 @@ async def _chat_stream_impl(
             _think_buf[key]["content"] += d.get("content", "")
             _think_buf[key]["metadata"].update({
                 field: d[field]
-                for field in ("phase", "title", "status")
+                for field in ("phase", "title", "status", "topic")
                 if field in d
             })
             # 达到阈值或 thinking_done 后强制刷新
@@ -545,191 +611,105 @@ async def _chat_stream_impl(
         _flush_think_buffer(force=True)
 
         if mapped_type == "agent_questionnaire":
+            expect_answer(session_id, event.data.get("questionnaire_id", ""))
             _yield_event("agent_questionnaire", event.to_dict())
             return
 
         _yield_event(mapped_type, event.to_dict())
 
-    result = None
-    disconnected = False
-    # 状态机内已发送 error 事件并结束（无需再走正常完成路径）
-    errored = False
+    def _emit_pending() -> List[str]:
+        lines = []
+        for name, data in _pending_yields:
+            # 从真实节点生成有限的公开摘要。原始推理、参数和中间回答仅供管理端。
+            if name not in PUBLIC_EVENTS:
+                step = progress.observe(name, data)
+                if step:
+                    lines.append(_json_line("thinking_progress", step))
+                    collected_events.append({"event": "thinking_progress", "data": step})
+                if not include_internal or name == "thinking_progress":
+                    continue
+            if not include_internal:
+                if name == "agent_content_delta":
+                    data = {"data": {"token": data["data"]["token"], "is_final": True}}
+                elif name in {"agent_questionnaire", "agent_questionnaire_cancelled"}:
+                    data = {"data": {key: value for key, value in data["data"].items()
+                                     if key in {"questionnaire_id", "questionnaire_data"}}}
+                else:
+                    data = {key: value for key, value in data.items()
+                            if key not in {"source_agent", "trace_id", "target_agent"}}
+            lines.append(_json_line(name, data))
+            if name != "agent_content_delta":
+                collected_events.append({"event": name, "data": data})
+        _pending_yields.clear()
+        return lines
 
-    def _is_interrupted(task_result: Any) -> bool:
-        """判断图执行结果是否为 interrupt 挂起态"""
-        return isinstance(task_result, dict) and task_result.get("_interrupted")
-
-    # 统一状态机：phase="run" 消费事件；phase="wait_answer" 等用户问卷答案后 resume。
-    # 图可能经历 0/1/多次 interrupt，resume 后正常完成则退出循环进入排空/收尾。
-    phase = "run"
-    answer_queue = get_answer_queue(session_id)
-
+    # 图结束和队列收到事件可能发生在同一轮调度中。先消费已取出的
+    # 事件，再排空剩余队列，最后才判断是否需要挂起等待用户作答。
     while True:
+        while not process_task.done():
+            get_event = asyncio.create_task(bridge.queue.get())
+            try:
+                ready, _ = await asyncio.wait(
+                    [get_event, process_task, disconnect_task],
+                    timeout=(
+                        max(0.0, _last_think_flush + THINK_FLUSH_INTERVAL - _time.monotonic())
+                        if _think_buf else 15
+                    ),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect_task in ready:
+                    return
+                if get_event in ready:
+                    _drain_one(get_event.result())
+            finally:
+                if not get_event.done():
+                    get_event.cancel()
+                    await asyncio.gather(get_event, return_exceptions=True)
+            if not ready:
+                # 先撤销待取事件的协程，避免心跳发送期间吞掉下一条消息。
+                if _think_buf:
+                    _flush_think_buffer(force=True)
+                else:
+                    yield "\n"
+            for line in _emit_pending():
+                yield line
+
         if disconnect_task.done():
-            disconnected = True
+            return
+        while not bridge.queue.empty():
+            _drain_one(bridge.queue.get_nowait())
+        _flush_think_buffer(force=True)
+        for line in _emit_pending():
+            yield line
+
+        result = process_task.result()
+        if not isinstance(result, dict) or not result.get("_interrupted"):
             break
 
-        if phase == "run":
-            if process_task.done():
-                # 图执行结束：interrupt 挂起 → 等待答案；正常完成 → 排空收尾
-                try:
-                    task_result = process_task.result()
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        f"Chat processing timeout ({_REQUEST_TIMEOUT:.0f}s), session={session_id}"
-                    )
-                    yield _json_line("error", {
-                        "error": f"请求处理超时（{_REQUEST_TIMEOUT:.0f}s），请稍后重试或简化问题"
-                    })
-                    errored = True
+        wait_started = _time.monotonic()
+        answer_task = asyncio.create_task(answer_queue.get())
+        try:
+            while True:
+                ready, _ = await asyncio.wait(
+                    [answer_task, disconnect_task],
+                    timeout=15,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect_task in ready:
+                    return
+                if answer_task in ready:
                     break
-                except Exception as e:
-                    logger.error(f"Chat processing error: {e}")
-                    yield _json_line("error", {"error": str(e)})
-                    errored = True
-                    break
-
-                if _is_interrupted(task_result):
-                    phase = "wait_answer"
-                    continue
-                break
-
-            # 消费图事件 / 等待 process / disconnect
-            get_event = asyncio.ensure_future(bridge.queue.get())
-            done, _ = await asyncio.wait(
-                [get_event, process_task, disconnect_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if disconnect_task in done:
-                get_event.cancel()
-                disconnected = True
-                break
-            if process_task in done:
-                get_event.cancel()
-                continue  # 回顶部复查 done（interrupt 挂起 / 完成）
-
-            event = get_event.result()
-            _drain_one(event)
-
-            if _think_buf and _time.monotonic() - _last_think_flush >= THINK_FLUSH_INTERVAL:
-                _flush_think_buffer(force=True)
-
-            for evt_name, evt_data in _pending_yields:
-                json_line = _json_line(evt_name, evt_data)
-                collected_events.append({"event": evt_name, "data": evt_data})
-                yield json_line
-            _pending_yields.clear()
-
-        else:  # phase == "wait_answer"
-            logger.info(f"Clarify interrupt pending for session={session_id}, awaiting answer")
-            _wait_began_at = _time.monotonic()
-            answer_task = asyncio.ensure_future(answer_queue.get())
-            done, _ = await asyncio.wait(
-                [answer_task, disconnect_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            # 用户填写问卷的时长不计入延迟指标（多轮问卷逐轮累加）
-            clarify_wait_seconds += _time.monotonic() - _wait_began_at
-            if disconnect_task in done:
-                answer_task.cancel()
-                disconnected = True
-                break
-
+                yield "\n"
             answers = answer_task.result()
-            logger.info(f"Resuming graph with user answer for session={session_id}")
-
-            # 取回同一 runtime 的 graph/config，复用 checkpointer 完成恢复
-            from mediZJ.api.services.session_runtime import get_runtime
-            runtime = get_runtime(session_id)
-            if runtime is None:
-                logger.warning(f"SessionRuntime 已清理 (session={session_id})，丢弃答案")
-                break
-
-            process_task = asyncio.create_task(_run_pipeline(resume=answers))
-            phase = "run"  # 可能再次 interrupt → 再次进入 wait_answer
+        finally:
+            if not answer_task.done():
+                answer_task.cancel()
+                await asyncio.gather(answer_task, return_exceptions=True)
+        clarify_wait_seconds += _time.monotonic() - wait_started
+        process_task = asyncio.create_task(_run_pipeline(resume=answers))
 
     clear_answer_queue(session_id)
-
-    # 4. 排空队列中残留的事件（process 完成但队列未空）
-    if not disconnected:
-        _flush_think_buffer(force=True)  # 先刷新 thinking 缓冲
-        while not bridge.queue.empty():
-            try:
-                event = bridge.queue.get_nowait()
-                _drain_one(event)
-            except asyncio.QueueEmpty:
-                break
-        _flush_think_buffer(force=True)  # 再次刷新（可能新事件产生了 thinking）
-        # yield 排空阶段的事件
-        for evt_name, evt_data in _pending_yields:
-            json_line = _json_line(evt_name, evt_data)
-            collected_events.append({"event": evt_name, "data": evt_data})
-            yield json_line
-        _pending_yields.clear()
-
-    if not disconnected:
-        disconnect_task.cancel()
-        try:
-            await disconnect_task
-        except asyncio.CancelledError:
-            pass
-
-    # 5. 处理断开情况
-    if disconnected:
-        logger.info(f"Client disconnected for session={session_id}, cancelling processing")
-        process_task.cancel()
-        try:
-            await process_task
-        except asyncio.CancelledError:
-            logger.info(f"Processing cancelled for session={session_id}")
-        except Exception as e:
-            logger.error(f"Error after cancel for session={session_id}: {e}")
-        clear_answer_queue(session_id)
-        release_runtime(session_id)
-        remove_manager(session_id)
-        await _finish_trace()
-        return
-
-    # 5.5 状态机内已发送 error 事件（超时/异常）：清理后返回，不再走正常完成路径
-    if errored:
-        clear_answer_queue(session_id)
-        release_runtime(session_id)
-        remove_manager(session_id)
-        await _finish_trace()
-        return
-
-    # 6. 正常完成：等待 process_task 结果
-    try:
-        result = process_task.result()
-    except asyncio.TimeoutError:
-        logger.warning(
-            f"Chat processing timeout ({_REQUEST_TIMEOUT:.0f}s), session={session_id}"
-        )
-        yield _json_line("error", {
-            "error": f"请求处理超时（{_REQUEST_TIMEOUT:.0f}s），请稍后重试或简化问题"
-        })
-        clear_answer_queue(session_id)
-        release_runtime(session_id)
-        remove_manager(session_id)
-        await _finish_trace()
-        return
-    except Exception as e:
-        logger.error(f"Chat processing error: {e}")
-        yield _json_line("error", {"error": str(e)})
-        clear_answer_queue(session_id)
-        release_runtime(session_id)
-        remove_manager(session_id)
-        await _finish_trace()
-        return
-
-    # 防御：若 result 仍是 interrupt 挂起态（异常路径），清理后结束
-    if isinstance(result, dict) and result.get("_interrupted"):
-        logger.warning(f"Interrupt 未恢复即结束，清理 session={session_id}")
-        clear_answer_queue(session_id)
-        release_runtime(session_id)
-        remove_manager(session_id)
-        await _finish_trace()
-        return
+    disconnect_task.cancel()
 
     # 组装对外 result（含 LTM fire-and-forget，与 coordinator.process() 一致）
     result = coordinator.compose_result(
@@ -750,7 +730,7 @@ async def _chat_stream_impl(
 
     # 6.5 持久化到 SQLite + Milvus（在 done 之前，确保前端 loadSessions 能查到）
     # 同步驱动，下线程避免阻塞事件循环
-    persisted = {}
+    persisted: Dict[str, Any] = {}
     try:
         persisted = await asyncio.to_thread(
             _persist_session_turn, session_id, chat_req, result, collected_events
@@ -777,34 +757,19 @@ async def _chat_stream_impl(
         "performance_metrics": result.get("performance_metrics", {}),
         "citations": result.get("citations", []),
     }
-    yield _json_line("done", done_data)
+    # 客户端可能收到 done 就关闭连接，先保存回放。长期记忆由服务统一收尾，
+    # 不在这里等待模型评估，避免继续占用会话锁。
     collected_events.append({"event": "done", "data": done_data})
-
-    # 7.5 等待 LTM 保存任务完成（done 已 yield，客户端已收到数据）
-    ltm_task = getattr(coordinator, 'ltm_save_task', None)
-    if ltm_task and not ltm_task.done():
-        try:
-            await asyncio.wait_for(ltm_task, timeout=90.0)
-            logger.info(f"LTM save completed for session={session_id}")
-        except asyncio.TimeoutError:
-            logger.warning(f"LTM save timeout in chat_stream for session={session_id}")
-        except Exception as e:
-            logger.error(f"LTM save error in chat_stream: {e}")
-
-    # 8. 持久化事件到 JSON 文件（后台不阻塞返回）
     try:
-        _save_session_events(session_id, collected_events, result)
-    except Exception as e:
-        logger.warning(f"Failed to save session events: {e}")
-
-    # 9. 清理问卷管理器 + 会话运行期 + 答案队列
-    clear_answer_queue(session_id)
-    release_runtime(session_id)
-    remove_manager(session_id)
-
-    # 10. 清理 trace 回调（确保不留残留引用；正常流程 flush 已清理）
-    if _TRACE_AVAIL:
-        collector.remove_span_callback(trace_id, _on_span_complete)
+        await asyncio.to_thread(_save_session_events, session_id, collected_events, result)
+    except Exception as exc:
+        logger.warning("Failed to save session events ({})", type(exc).__name__)
+    if not include_internal:
+        done_data = {key: done_data[key] for key in (
+            "session_id", "assistant_message_id", "total_time", "time_to_first_token",
+            "answer", "citations",
+        )}
+    yield _json_line("done", done_data)
 
 
 def _merge_thinking_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -845,7 +810,7 @@ def _merge_thinking_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         iteration = payload.get("iteration")
         phase = payload.get("phase")
 
-        if agent == buf_agent and iteration == buf_iteration and phase == buf_phase:
+        if buf_payload is not None and (agent, iteration, phase) == (buf_agent, buf_iteration, buf_phase):
             # 同一轮 thinking，追加 token
             buf_parts.append(payload.get("content", ""))
             buf_payload.update({
@@ -967,6 +932,10 @@ def _persist_session_turn(
         },
         user_id=request.user_id or "default",
     )
+
+    # 通用对话保留 SQLite 回放与本会话短期历史，不进入医疗经验评估或病例向量库。
+    if result.get("intent") == "others":
+        return saved
 
     try:
         from mediZJ.evolution import EvolutionService
