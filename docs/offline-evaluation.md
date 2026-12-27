@@ -7,7 +7,7 @@
 1. 管理员登录后打开 **离线评测**（`/o/evaluations`）。默认选中内置基准，页面从服务端读取各类题目数量、对话轮数和有效追问数。
 2. 使用 **快速验证** 跑每个已选类别的第一个样本。**开始评测** 一次运行该版本的全部样本。只包含检索的题集不请求语言模型。
 3. 后台同一时间运行一个任务，允许离开页面后回来。可取消正在执行的任务。取消不能退回已消耗的模型额度。任务状态会区分完成、有异常、未完成和已取消。
-4. 点击某项指标查看错误题号、分项统计和消融结果。可从历史记录查看其他报告，下载 Markdown 或 JSON。
+4. 点击某项指标查看错误题号、分项统计和消融结果。若出现格式重试，展开重试明细可查看具体票次与轮次。历史报告可以下载为 Markdown 或 JSON。
 5. 在报告上点击 **离线复算**，沿用该报告的预测与题集，即使顶部选中了其他题集也不改变来源。复算不会重新调用路由、回答模型、Judge 或向量库。
 
 ## 维护题集
@@ -102,6 +102,8 @@ uv run python -m scripts.evaluate_retrieval_controls
 
 重复成功率参考 [τ-bench，ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/file/1b126cc38b8638e07bef37e7b2bb72bf-Paper-Conference.pdf)，将一致性与正确性分开参照 [Towards a Science of AI Agent Reliability，ICML 2026](https://proceedings.mlr.press/v306/rabanser26a.html)。整票过半的规则由本项目定义。
 
+线上和评测共用路由格式校验。只有 JSON 无法解析或角色结构无效时，才在原始问题上补充格式约束，以温度 0 重试一次。同一票内不比较参考答案，成功恢复后按最终分工评分，仍无效则记为异常票。下载报告中的 `format_retries` 列出触发重试的题号和票次。
+
 ### 检索
 
 记第 i 题标注文档集合为 Gᵢ，实际 search 返回的前 K 篇不同文档集合为 Dᵢ。Recall@K 等于逐题计算 |Dᵢ ∩ Gᵢ| / |Gᵢ| 后取平均。Precision@K 的分母固定为 K。另报命中率、MRR 和 nDCG。命中一篇不保证完整召回。对标注不全的题，未标注文档不计命中。
@@ -111,6 +113,8 @@ uv run python -m scripts.evaluate_retrieval_controls
 文档标注和排名评估参考 [BEIR，NeurIPS 2021](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/65b9eea6e1cc6bb9f0cd2a47751a186f-Abstract-round2.html)，融合基础来自 [RRF，SIGIR 2009](https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf)，分阶段定位错误借鉴 [RAGChecker，NeurIPS 2024](https://proceedings.neurips.cc/paper_files/paper/2024/hash/27245589131d17368cccdfa990cbf16e-Abstract-Datasets_and_Benchmarks_Track.html)。
 
 ### 多轮
+
+采集端逐片检查正文，拦截以普通文本输出的工具标记。只有原生结构化工具调用可以执行。尚未交付正文时允许在原始上下文上禁用工具重答一次。重答次数与恢复次数另列。背景轮也检查，生成失败或重答失败会中止该组，后续应评分的追问仍留在分母内。历史复算只使用当时的采集记录，不补做模型调用。
 
 每组有独立历史，复用应用医疗问答流程。首轮不计分。每个有标注的追问只记一票。单判据、关键词全部命中且具备前文特异信息、无明显否定冲突的回答可走规则，其余由 Judge 根据历史、回答和判据逐项检查。强制评审时直接走 Judge。评审要求所有判据满足、前后一致并回应当前追问。规则通过样本用题号与轮号的固定散列按默认 20% 概率抽检，分歧单列，抽检不追改主分。生成失败或必需的评审失败仍保留在分母中。准确率为通过的追问数除以全部计分追问数。
 
