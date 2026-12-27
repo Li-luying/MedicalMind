@@ -109,6 +109,66 @@ describe('管理员评测中心', () => {
     view?.unmount()
     vi.useRealTimers()
   })
+  it('三项分数达标时单列生成失败，保留原始分母及题号', async () => {
+    const { routing, retrieval, multiturn } = report.results
+    const partial = {
+      ...report,
+      results: {
+        routing: { ...routing, score: 0.92, correct: 92, total_cases: 100, errors: 0, details: [] },
+        retrieval: { ...retrieval, score: 0.9 },
+        multiturn: {
+          ...multiturn,
+          errors: 1,
+          pass: false,
+          target_met: true,
+          score: 113 / 114,
+          passed_checks: 113,
+          total_checks: 114,
+          details: [
+            {
+              case_id: 'mt_009',
+              dimension: '跨轮整合',
+              turn_results: [{ turn_index: 3, passed: false, error: 'generation_error' }],
+            },
+          ],
+        },
+      },
+    }
+    requests.get.mockResolvedValueOnce(history).mockResolvedValueOnce({ data: partial })
+    view = mount(EvaluationView)
+    await flushPromises()
+    expect(view.text().match(/目标 ≥90\.0%/g)).toHaveLength(3)
+    expect(view.text().match(/达到目标/g)).toHaveLength(3)
+    expect(view.text()).toContain('mt_009 第 4 轮生成失败，已按未通过计分')
+    expect(button('多轮上下文').text()).toContain('113 / 114 个追问')
+    await button('多轮上下文').trigger('click')
+    expect(view.text()).toContain('mt_009 · 第 4 轮')
+  })
+  it('分数低于目标时保留未达标状态并显示安全的错误说明', async () => {
+    const multiturn = {
+      ...report.results.multiturn,
+      score: 0.89999,
+      errors: 1,
+      details: [
+        {
+          case_id: 'mt_test',
+          dimension: '状态更新',
+          turn_results: [
+            { turn_index: 0, passed: null, error: 'generation_error', error_detail: '回答超时' },
+          ],
+        },
+      ],
+    }
+    requests.get.mockResolvedValueOnce(history).mockResolvedValueOnce({
+      data: { ...report, results: { multiturn } },
+    })
+    view = mount(EvaluationView)
+    await flushPromises()
+    expect(button('多轮上下文').text()).toContain('低于目标')
+    expect(button('多轮上下文').text()).toContain('<90.0%')
+    expect(view.text()).toContain('mt_test 第 1 轮回答超时')
+    expect(view.text()).not.toContain('已按未通过计分')
+  })
   it('查看诊断、真实报告下载地址和复算来源', async () => {
     requests.get
       .mockResolvedValueOnce(history)

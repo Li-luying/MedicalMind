@@ -8,7 +8,20 @@ import pytest
 
 from mediZJ.eval import collector, runner
 from mediZJ.eval.archive import load_snapshot, read_json, save_snapshot, write_private
+from mediZJ.eval.config import CORE_METRICS, metric_status
 from mediZJ.eval.datasets import fingerprint
+
+
+@pytest.mark.parametrize("name", CORE_METRICS)
+@pytest.mark.parametrize("score,met", [(0.89999, False), (0.9, True), (0.92, True)])
+def test_targets_use_unrounded_scores_independently_of_execution(name, score, met):
+    for errors in (0, 1):
+        status = metric_status(name, score, errors, mode_accuracy=score)
+        assert status["threshold"] == 0.90
+        assert status["target_met"] is met
+        assert status["pass"] is (met and not errors)
+        if name == "routing":
+            assert status["mode_pass"] is status["agent_pass"] is met
 
 
 def example(tmp_path):

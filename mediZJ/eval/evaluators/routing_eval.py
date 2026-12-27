@@ -6,7 +6,7 @@ from collections.abc import Callable
 from statistics import fmean
 from typing import Any
 
-from ..config import ROUTING_RUNS, THRESHOLDS
+from ..config import ROUTING_RUNS, metric_status
 from ..datasets import (
     Record,
     check_predictions,
@@ -205,7 +205,6 @@ def score_routing(
     correct = sum(c["agent_exact_match"] for c in comparisons)
     accuracy = correct / total
     mode_accuracy = sum(c["mode_match"] for c in comparisons) / total
-    threshold = THRESHOLDS["routing_accuracy"]
     errors = sum(v["failed_runs"] for v in votes)
     return {
         "metric": "routing_accuracy",
@@ -232,10 +231,7 @@ def score_routing(
             else {}
         ),
         "errors": errors,
-        "threshold": threshold,
-        "mode_pass": mode_accuracy >= threshold,
-        "agent_pass": accuracy >= threshold,
-        "pass": accuracy >= threshold and errors == 0,
+        **metric_status("routing", accuracy, errors, mode_accuracy=mode_accuracy),
         "details": details,
     }
 

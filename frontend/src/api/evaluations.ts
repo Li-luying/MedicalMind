@@ -74,6 +74,7 @@ export interface EvaluationOverview {
 interface Metric {
   score: number
   threshold: number
+  target_met?: boolean
   pass: boolean
   total_cases: number
   errors: number
@@ -134,6 +135,7 @@ interface TurnMetric extends Metric {
       tool_text_recovered?: number
       passed: boolean | null
       error?: string
+      error_detail?: string
       judge?: { error: string }
       audit?: boolean
     }[]

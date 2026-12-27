@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
-from ..config import THRESHOLDS
+from ..config import metric_status
 from ..datasets import (
     Record,
     annotated,
@@ -17,7 +17,22 @@ from ..datasets import (
     load_cases,
     validate_cases,
 )
-from ..helpers import collect_cases, isolated_coordinator, make_session_id
+from ..helpers import (
+    InvalidReply,
+    checked_answer,
+    collect_cases,
+    isolated_coordinator,
+    make_session_id,
+)
+
+_GENERATION_DETAILS = {
+    "timeout": "回答超时",
+    "workflow_error": "问答流程返回错误",
+    "empty_answer": "回复正文为空",
+    "tool_repair": "工具格式重答失败",
+    "tool_markup": "回复含工具标记，已拦截",
+    "upstream": "前一轮生成失败，本轮未执行",
+}
 
 _FAILURES = (
     "missing_fact",
@@ -156,12 +171,16 @@ async def _run_multiturn_case(
                     timeout,
                 )
             if stats.retries > stats.recovered:
-                raise RuntimeError("工具格式修复失败")
-            answer = ToolMarkupGuard().complete(reply.get("answer"))
-            if reply.get("error") or reply.get("timeout_occurred") or not answer:
-                raise RuntimeError("本轮无有效回复")
+                raise InvalidReply("tool_repair")
+            answer = ToolMarkupGuard().complete(checked_answer(reply))
+            if not answer:
+                raise InvalidReply("tool_markup")
         except Exception as exc:
             failure: Record = {"error": type(exc).__name__}
+            if isinstance(exc, InvalidReply) and str(exc) in _GENERATION_DETAILS:
+                failure["reason"] = str(exc)
+            elif isinstance(exc, TimeoutError):
+                failure["reason"] = "timeout"
             if stats.retries:
                 failure.update(
                     tool_text_retries=stats.retries, tool_text_recovered=stats.recovered
@@ -264,6 +283,13 @@ def _score_case(case: Record, answers: Any, audit_percent: int) -> Record:
                 passed=False if scored else None,
                 error="generation_error",
             )
+            reason = row.get("reason")
+            if row["error"] == "UpstreamFailure":
+                reason = "upstream"
+            elif row["error"] == "TimeoutError":
+                reason = "timeout"
+            if isinstance(reason, str) and reason in _GENERATION_DETAILS:
+                mark["error_detail"] = _GENERATION_DETAILS[reason]
             continue
         answer = row.get("answer")
         if not isinstance(answer, str) or not answer.strip():
@@ -319,7 +345,6 @@ def score_multiturn(
         counts["passed"] += case["passed_checks"]
         counts["total"] += case["total_checks"]
     accuracy = passed / total
-    threshold = THRESHOLDS["multiturn_accuracy"]
     return {
         "metric": "multiturn_context_accuracy",
         "total_cases": len(cases),
@@ -328,7 +353,6 @@ def score_multiturn(
         "passed_checks": passed,
         "score": accuracy,
         "accuracy": accuracy,
-        "threshold": threshold,
         "errors": errors,
         "keyword_passes": methods["keywords"],
         "judge_required": methods["judge"],
@@ -344,7 +368,7 @@ def score_multiturn(
         "failures": dict(failures),
         "by_dimension": by_dimension,
         "skipped": len(turns) - total,
-        "pass": accuracy >= threshold and not errors,
+        **metric_status("multiturn", accuracy, errors),
         "details": details,
     }
 

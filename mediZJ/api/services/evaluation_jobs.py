@@ -10,13 +10,14 @@ from typing import BinaryIO
 
 from mediZJ.eval.archive import (
     RUN_ID,
+    SCHEMA,
     new_id,
     read_json,
     results_root,
     utc_now,
     write_private,
 )
-from mediZJ.eval.config import CORE_METRICS
+from mediZJ.eval.config import CORE_METRICS, metric_status
 from mediZJ.eval.datasets import Record
 from .evaluation_datasets import BUILTIN, get_dataset, list_datasets
 from mediZJ.eval.runner import PROJECT, _child_env, scoring_command
@@ -109,7 +110,21 @@ def get_report(run_id: str) -> Record:
     status = _read_status(path)
     if status["state"] not in ("completed", "partial"):
         raise FileNotFoundError
-    return read_json(path / "report.json")
+    report = read_json(path / "report.json")
+    # 只更新内存中的比较结果。旧报告和下载使用同一目标，保留磁盘原件。
+    if report.get("schema_version") == SCHEMA:
+        results = report["results"]
+        for name, result in results.items():
+            result.update(
+                metric_status(
+                    name,
+                    result["score"],
+                    result["errors"] + result.get("channel_errors", 0),
+                    mode_accuracy=result.get("mode_accuracy"),
+                )
+            )
+        report["targets_met"] = all(r["target_met"] for r in results.values())
+    return report
 
 
 def list_jobs() -> Record:

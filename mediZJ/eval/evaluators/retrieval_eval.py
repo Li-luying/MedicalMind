@@ -5,7 +5,7 @@ from collections.abc import Callable, Sequence
 from statistics import fmean
 from typing import Any
 
-from ..config import FUSION_WEIGHTS, RETRIEVAL_TOP_K, THRESHOLDS
+from ..config import FUSION_WEIGHTS, RETRIEVAL_TOP_K, metric_status
 from ..datasets import (
     Record,
     check_predictions,
@@ -209,7 +209,6 @@ def score_retrieval(
         for name in (*profiles, "document_first", "chunk_first")
         if valid and all(name in row["variants"] for row in valid)
     }
-    threshold = THRESHOLDS["retrieval_accuracy"]
     losses = Counter(stage for row in valid for stage in row["losses"].values())
     gold_size = sum(len(set(r["expected_doc_ids"])) for r in valid)
     return {
@@ -241,10 +240,9 @@ def score_retrieval(
             row["variants"]["weighted"]["ranked"] != row["retrieved_doc_ids"]
             for row in valid
         ),
-        "threshold": threshold,
         "errors": errors,
         "channel_errors": channel_errors,
-        "pass": recall >= threshold and not errors and not channel_errors,
+        **metric_status("retrieval", recall, errors + channel_errors),
         "details": details,
     }
 

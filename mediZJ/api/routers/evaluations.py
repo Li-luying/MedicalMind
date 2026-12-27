@@ -3,11 +3,13 @@
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
 from mediZJ.api.auth import require_admin
+from mediZJ.eval.archive import SCHEMA
+from mediZJ.eval.report import markdown
 from mediZJ.api.services.evaluation_datasets import (
     MAX_BYTES,
     MAX_CASES,
@@ -143,24 +145,26 @@ async def cancel(run_id: str) -> dict:
 def report(run_id: str) -> dict:
     try:
         return get_report(run_id)
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError, TypeError):
         raise HTTPException(404, "报告不存在或尚未生成")
 
 
 @router.get("/{run_id}/download")
-def download(run_id: str, format: Literal["md", "json"] = "md") -> FileResponse:
+def download(run_id: str, format: Literal["md", "json"] = "md") -> Response:
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'attachment; filename="MedicalMind-{run_id}.{format}"',
+    }
     try:
-        get_report(run_id)
+        data = get_report(run_id)
         path = job_dir(run_id) / f"report.{format}"
         if path.is_symlink() or not path.is_file():
             raise FileNotFoundError
-    except (OSError, ValueError):
+        if data.get("schema_version") != SCHEMA:
+            return FileResponse(path, headers=headers)
+        if format == "json":
+            return JSONResponse(data, headers=headers)
+        return Response(markdown(data), media_type="text/markdown", headers=headers)
+    except (OSError, ValueError, KeyError, TypeError):
         raise HTTPException(404, "报告不可用")
-    return FileResponse(
-        path,
-        filename=f"MedicalMind-{run_id}.{format}",
-        headers={
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )

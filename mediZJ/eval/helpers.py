@@ -97,6 +97,21 @@ def temporary_knowledge_base(
                     MedicalKnowledgeBase._instance = None
 
 
+class InvalidReply(RuntimeError):
+    """仅携带评测器定义的原因码，禁止传递模型或上游异常原文。"""
+
+
+def checked_answer(reply: Record) -> str:
+    if reply.get("timeout_occurred"):
+        raise InvalidReply("timeout")
+    if reply.get("error"):
+        raise InvalidReply("workflow_error")
+    answer = reply.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        raise InvalidReply("empty_answer")
+    return answer
+
+
 class EvaluationCoordinator:
     """只向医疗主图传入本次用例的成功问答，永不备份、清空或恢复真实用户档案。"""
 
@@ -120,16 +135,11 @@ class EvaluationCoordinator:
         # 复用无持久化的医疗路径，在创建 Worker 前移除特定渠道的话术。
         coordinator.lead_agent.channel_instructions = ""
         result = await coordinator.process(question=question, session_id=session_id)
-        if (
-            result.get("error")
-            or result.get("timeout_occurred")
-            or not (result.get("answer") or "").strip()
-        ):
-            raise RuntimeError("本轮没有获得有效回答")
+        answer = checked_answer(result)
         history.extend(
             [
                 {"role": "user", "content": question},
-                {"role": "assistant", "content": result["answer"]},
+                {"role": "assistant", "content": answer},
             ]
         )
         return result

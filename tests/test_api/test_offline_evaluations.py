@@ -11,6 +11,8 @@ from mediZJ.api import auth
 from mediZJ.api.main import app
 from mediZJ.api.services import evaluation_jobs as jobs
 from mediZJ.eval.archive import new_id, read_json, write_private
+from mediZJ.eval.evaluators.multiturn_eval import score_multiturn
+from mediZJ.eval.report import finish
 from mediZJ.memory.session_db import SessionDB
 from tests.test_api.auth_helpers import login_payload
 
@@ -113,6 +115,57 @@ def test_admin_report_and_download_never_expose_raw_input(client, folder):
     other = folder / new_id()
     other.symlink_to(p)
     assert client.get(f"{URL}/{other.name}").status_code == 404
+
+
+def test_score_target_and_execution_are_separate_in_history_and_exports(client, folder):
+    login(client, "admin")
+    path = seed(folder, state="partial")
+    cases = [
+        {
+            "id": f"mt_{i}",
+            "turns": [
+                {"content": "约在明天下午。"},
+                {"content": "约在哪天？", "expect_context_keywords": ["明天"]},
+            ],
+        }
+        for i in range(10)
+    ]
+    predictions = {
+        case["id"]: [{"answer": "好的"}, {"answer": "您说的是明天下午安排的预约。"}]
+        for case in cases
+    }
+    predictions["mt_9"][1] = {"error": "RuntimeError"}
+    result = score_multiturn(cases, predictions, audit_percent=0)
+    report = finish(
+        path,
+        {"settings": {}, "sha256": "frozen", "dataset_hashes": {}},
+        {
+            "results": {"multiturn": result},
+            "engine": {"inspect_ai": "test", "ir_measures": "test"},
+        },
+        "collect",
+        None,
+    )
+    assert report["targets_met"] and not report["complete"]
+    assert result["target_met"] and not result["pass"]
+    # 模拟历史存档，界面和两种下载都应使用新目标，且不改写原件。
+    result.pop("target_met")
+    result["threshold"] = 0.935
+    report["targets_met"] = False
+    write_private(path / "report.json", report)
+    write_private(path / "report.md", "旧报告")
+    original = (path / "report.json").read_bytes()
+    url = f"{URL}/{path.name}"
+    current = client.get(url).json()
+    assert current == client.get(url + "/download?format=json").json()
+    assert current["targets_met"] and not current["complete"]
+    m = current["results"]["multiturn"]
+    assert m["score"] == m["threshold"] == 0.9 and m["target_met"]
+    assert m["details"] == result["details"] and m["errors"] == 1
+    md = client.get(url + "/download").text
+    assert "≥90.0% | 是 | 1 次" in md and "mt_9 | 2 | 生成失败" in md
+    assert (path / "report.json").read_bytes() == original
+    assert (path / "report.md").read_text() == "旧报告"
 
 
 def test_admin_job_request_allowlist_origin_and_errors(client, folder, monkeypatch):

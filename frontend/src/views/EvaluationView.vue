@@ -40,7 +40,7 @@ const kinds = { full: '全量评测', quick: '快速验证', replay: '离线复�
 const states = {
   running: '运行中',
   completed: '完成',
-  partial: '有异常',
+  partial: '执行有异常',
   failed: '未完成',
   cancelled: '已取消',
 }
@@ -80,12 +80,34 @@ const time = (v: string) =>
     hour12: false,
   })
 const pct = (v?: number | null) => (v == null ? '—' : (v * 100).toFixed(1) + '%')
+// 例如 89.99% 不能在未达标的卡片上被四舍五入为 90.0%。
+const displayScore = (score: number, target: number) =>
+  score < target && pct(score) === pct(target) ? '<' + pct(target) : pct(score)
 const busy = computed(
   () => pending.value || loading.value || !!overview.value?.busy || !!editor.value,
 )
 const active = computed(() => overview.value?.active)
 const progress = computed(() => active.value?.progress)
 const current = computed(() => overview.value?.items.find((r) => r.run_id === report.value?.run_id))
+const executionIssues = computed(() => {
+  const { routing, retrieval, multiturn } = report.value?.results ?? {}
+  const issues: string[] = []
+  if (routing?.errors) issues.push(`路由有 ${routing.errors} 票执行异常。`)
+  if (retrieval?.errors) issues.push(`知识库检索失败 ${retrieval.errors} 次。`)
+  if (retrieval?.channel_errors) issues.push(`检索候选采集失败 ${retrieval.channel_errors} 次。`)
+  if (multiturn?.errors) {
+    const item = multiturn.details.find((d) => d.turn_results.some((t) => t.error))
+    const turn = item?.turn_results.find((t) => t.error)
+    let message = `多轮对话有 ${multiturn.errors} 轮执行异常。`
+    if (item && turn?.error) {
+      const why = turn.error_detail || reason[turn.error] || '执行失败'
+      message += `${item.case_id} 第 ${turn.turn_index + 1} 轮${why}`
+      message += turn.passed === false ? '，已按未通过计分。' : '。'
+    }
+    issues.push(message)
+  }
+  return issues
+})
 const cards = computed(() => {
   const { routing: r, retrieval: k, multiturn: m } = report.value?.results ?? {}
   const rows: {
@@ -94,7 +116,7 @@ const cards = computed(() => {
     caption: string
     value: number
     target: number
-    warn: boolean
+    met: boolean
     ci: string
   }[] = []
   if (r)
@@ -104,7 +126,7 @@ const cards = computed(() => {
       caption: r.correct + ' / ' + r.total_cases + ' 题 · 每题 ' + r.runs + ' 票',
       value: r.score,
       target: r.threshold,
-      warn: !!r.errors,
+      met: r.target_met ?? r.score >= r.threshold,
       ci: r.interval?.map(pct).join(' – ') ?? '',
     })
   if (k)
@@ -114,7 +136,7 @@ const cards = computed(() => {
       caption: k.total_cases + ' 题 · ' + k.hits + ' 题命中',
       value: k.score,
       target: k.threshold,
-      warn: !!(k.errors || k.channel_errors),
+      met: k.target_met ?? k.score >= k.threshold,
       ci: k.interval?.map(pct).join(' – ') ?? '',
     })
   if (m)
@@ -124,7 +146,7 @@ const cards = computed(() => {
       caption: m.passed_checks + ' / ' + m.total_checks + ' 个追问 · ' + m.total_cases + ' 组',
       value: m.score,
       target: m.threshold,
-      warn: !!m.errors,
+      met: m.target_met ?? m.score >= m.threshold,
       ci: m.interval?.map(pct).join(' – ') ?? '',
     })
   return rows
@@ -239,7 +261,7 @@ const misses = computed(() => {
         .map((t) => [
           d.case_id + ' · 第 ' + (t.turn_index + 1) + ' 轮',
           reason[t.error || t.judge?.error || ''] ?? '需复核',
-          d.dimension + (t.audit ? ' · 规则抽检' : ''),
+          [d.dimension, t.error_detail, t.audit ? '规则抽检' : ''].filter(Boolean).join(' · '),
         ]),
     )
   return []
@@ -496,7 +518,7 @@ onUnmounted(() => {
           v-if="!report.complete"
           class="rounded-lg bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900"
         >
-          有调用或评审异常，已保留失败记录。请查看下方明细。
+          {{ executionIssues.join(' ') || '本次执行有异常，已保留记录。' }}
         </p>
         <div
           class="grid gap-3"
@@ -518,21 +540,15 @@ onUnmounted(() => {
               {{ card.title }}
               <span
                 class="rounded-full px-2 py-0.5 text-xs"
-                :class="
-                  card.warn || card.value < card.target
-                    ? 'bg-amber-50 text-amber-800'
-                    : 'bg-emerald-50 text-emerald-700'
-                "
-                >{{
-                  card.warn ? '有异常' : card.value >= card.target ? '达到目标' : '低于目标'
-                }}</span
+                :class="card.met ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'"
+                >{{ card.met ? '达到目标' : '低于目标' }}</span
               >
             </span>
             <span class="mt-2 flex items-baseline gap-2">
               <strong class="text-3xl font-semibold tracking-tight tabular-nums text-slate-950">{{
-                pct(card.value)
+                displayScore(card.value, card.target)
               }}</strong>
-              <span class="text-xs text-slate-500">目标 {{ pct(card.target) }}</span>
+              <span class="text-xs text-slate-500">目标 ≥{{ pct(card.target) }}</span>
             </span>
             <span class="relative my-3 block h-1.5 rounded-full bg-slate-100" aria-hidden="true">
               <span

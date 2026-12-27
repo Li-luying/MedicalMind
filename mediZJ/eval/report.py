@@ -253,7 +253,7 @@ def _multiturn(r: Record) -> list[str]:
         ),
         *[
             f"| {case['case_id']} | {turn['turn_index'] + 1} | "
-            f"{REASONS.get(turn.get('error') or turn.get('judge', {}).get('error'), '执行异常')} |"
+            f"{turn.get('error_detail') or REASONS.get(turn.get('error') or turn.get('judge', {}).get('error'), '执行异常')} |"
             for case in r["details"]
             for turn in case["turn_results"]
             if turn["passed"] is False
@@ -277,29 +277,24 @@ def markdown(report: Record) -> str:
         f"{label} · {scope} · {report['created_at']} · \x60{report['run_id']}\x60",
         "",
         f"评测引擎使用 Inspect AI {engine['inspect_ai']} 和 ir_measures {engine['ir_measures']}。"
-        "评分过程不调用外部模型。参考目标只用来比较，成绩由冻结预测计算。",
+        "评分过程不调用外部模型。达标按未舍入的分数和当前目标判断，执行异常单独列出。",
         "",
-        "| 核心指标 | 样本 | 实测 | 95% 区间 | 参考目标 | 状态 |",
-        "|---|---:|---:|---|---:|---|",
+        "| 核心指标 | 样本 | 实测 | 95% 区间 | 参考目标 | 分数达标 | 执行异常 |",
+        "|---|---:|---:|---|---:|---|---:|",
     ]
     for key, result in report["results"].items():
         label = LABELS[key] + (f"@{result['top_k']}" if key == "retrieval" else "")
         bounds = result["interval"]
         ci = f"{bounds[0]:.1%} – {bounds[1]:.1%}" if bounds else "不估计"
-        status = (
-            "有执行异常"
-            if result["errors"] or result.get("channel_errors")
-            else "达到"
-            if result["pass"]
-            else "未达到"
-        )
+        status = "是" if result["target_met"] else "否"
+        errors = result["errors"] + result.get("channel_errors", 0)
         sample = f"{result['total_cases']} 题"
         if key == "multiturn":
             sample = f"{result['passed_checks']} / {result['total_checks']} 轮"
         if key == "routing":
             sample = f"{result['correct']} / {result['total_cases']} 题"
         lines.append(
-            f"| {label} | {sample} | {result['score']:.2%} | {ci} | {result['threshold']:.1%} | {status} |"
+            f"| {label} | {sample} | {result['score']:.2%} | {ci} | ≥{result['threshold']:.1%} | {status} | {errors} 次 |"
         )
     lines.extend(
         [
@@ -390,7 +385,7 @@ def finish(
         "snapshot_sha256": snapshot["sha256"],
         "dataset_hashes": snapshot["dataset_hashes"],
         "results": results,
-        "targets_met": all(r["pass"] for r in results.values()),
+        "targets_met": all(r["target_met"] for r in results.values()),
         "complete": not any(
             r["errors"] or r.get("channel_errors") for r in results.values()
         ),

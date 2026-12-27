@@ -146,7 +146,7 @@ async def test_invalid_response_and_broken_history_count_as_failures():
     rows = await collect_multiturn([group()], coord, judge=judge)
     coord.process.assert_awaited_once()
     assert [p["error"] for p in rows["g"]] == [
-        "RuntimeError",
+        "InvalidReply",
         "UpstreamFailure",
         "UpstreamFailure",
     ]
@@ -154,6 +154,9 @@ async def test_invalid_response_and_broken_history_count_as_failures():
     assert (
         result["score"] == 0 and result["total_checks"] == 2 and result["errors"] == 3
     )
+    background, followup, _ = result["details"][0]["turn_results"]
+    assert background["error_detail"] == "回答超时"
+    assert followup["error_detail"] == "前一轮生成失败，本轮未执行"
     for broken in (
         [],
         [{"error": "upstream"}, {"answer": "无历史"}, {"answer": "无历史"}],
@@ -163,6 +166,30 @@ async def test_invalid_response_and_broken_history_count_as_failures():
             score_multiturn([group()], {"g": broken})
     with pytest.raises(ValueError):
         await collect_multiturn([group()], coord, audit_percent=-1)
+
+
+@pytest.mark.parametrize(
+    ("response", "detail"),
+    [
+        ({"answer": "  "}, "回复正文为空"),
+        ({"error": "PRIVATE_MESSAGE"}, "问答流程返回错误"),
+        ({"answer": "<invoke>PRIVATE_TOOL"}, "回复含工具标记，已拦截"),
+        (TimeoutError("PRIVATE_TIMEOUT"), "回答超时"),
+        (RuntimeError("PRIVATE_UNKNOWN"), None),
+    ],
+)
+async def test_failed_generation_keeps_only_safe_diagnostics(response, detail):
+    coord = Mock(process=AsyncMock(side_effect=[{"answer": "好的"}, response]))
+    cases = [group(FAST)]
+    pred = await collect_multiturn(cases, coord)
+    result = score_multiturn(cases, pred)
+    turn = result["details"][0]["turn_results"][1]
+    assert turn["error"] == "generation_error" and turn["passed"] is False
+    assert turn.get("error_detail") == detail
+    assert result["judge_errors"] == 0 and result["errors"] == 1
+    assert "PRIVATE_" not in str((result, pred))
+    pred["g"][1]["reason"] = "PRIVATE_UNTRUSTED"
+    assert "PRIVATE_" not in str(score_multiturn(cases, pred))
 
 
 async def test_each_conversation_uses_temporary_history_and_no_persistent_identity(
