@@ -4,7 +4,6 @@ LLM客户端
 支持 function calling
 """
 import os
-import re
 import asyncio
 import json
 from copy import copy
@@ -13,6 +12,10 @@ from typing import List, Dict, Any, Literal, Optional
 from dataclasses import dataclass
 from openai import AsyncOpenAI
 from loguru import logger
+
+from mediZJ.core.prompt_loader import PromptLoader
+from mediZJ.core.stream_token_router import strip_final_marker
+from mediZJ.core.tool_markup import ToolMarkupGuard, output_stats
 
 
 ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
@@ -80,6 +83,8 @@ class LLMResponse:
     finish_reason: str  # "stop", "tool_calls", "length", "content_filter"
     reasoning_content: Optional[str] = None  # 模型原生推理内容（如 GLM-4.7、DeepSeek-R1）
     usage: Optional[Dict[str, int]] = None  # {"prompt_tokens": N, "completion_tokens": N, "total_tokens": N}
+
+    malformed_tool_text: bool = False
 
     def has_tool_calls(self) -> bool:
         """是否包含 function calls"""
@@ -185,29 +190,51 @@ class LLMClient:
         """
         return {"role": role, "content": content}
 
-    # Regex: 匹配 Anthropic 格式的 invoke/parameter XML 标签（含换行），防止模型将其作为文本输出
-    _TOOL_CALL_XML_RE = re.compile(
-        r'<invoke\s+name="[^"]*"\s*>.*?</invoke>',
-        re.DOTALL,
-    )
-
     @staticmethod
     def _sanitize_content(content: Optional[str]) -> Optional[str]:
-        """清洗 content 中的原始工具调用 XML 标签
+        return ToolMarkupGuard().complete(content)
 
-        某些模型（如通过 OpenAI 兼容代理接入的 Anthropic Claude）可能将
-        function calling 输出为 <invoke name="...">...</invoke> 原始 XML 文本混入 content，
-        而非通过原生 tool_calls 字段。这会导致最终回答中出现无意义的工具调用标记。
+    async def _checked_completion(self, params: Dict[str, Any]) -> LLMResponse:
+        response = await self.client.chat.completions.create(**params)
+        return await self._recover_tool_text(params, self._parse_response(response))
 
-        此方法在解析阶段剥离这些 XML，确保它们不会泄露到：
-        - 最终回答（AgentLoop 情况2）
-        - thinking 文本（AgentLoop 第 238 行）
-        - 对话历史（_create_assistant_message_with_tools）
-        """
-        if not content:
-            return content
-        cleaned = LLMClient._TOOL_CALL_XML_RE.sub('', content).strip()
-        return cleaned or None
+    async def _recover_tool_text(
+        self, params: Dict[str, Any], result: LLMResponse, on_content_token=None
+    ) -> LLMResponse:
+        """异常工具文本不进历史。未交付正文时仅允许一次无工具重答。"""
+        if not result.malformed_tool_text or result.has_tool_calls():
+            return result
+        if params.get("response_format"):
+            # 结构化请求由调用方校验，不要把自然语言答复混入路由或评审。
+            result.content = None
+            return result
+        if on_content_token and strip_final_marker(result.content or "").strip():
+            # 部分文字已发给用户，此时重答会拼接两份答案。
+            raise ValueError("正文中混入非结构化工具调用")
+        logger.warning("检测到非结构化工具调用，重新生成一次正文")
+        stats = output_stats.get()
+        if stats is not None:
+            stats.retries += 1
+        clean = {key: value for key, value in params.items() if key not in (
+            "tools", "tool_choice", "parallel_tool_calls", "stream", "stream_options",
+        )}
+        clean["messages"] = [
+            *params["messages"],
+            {"role": "system", "content": PromptLoader.load("lgraph/repair_tool_output.j2")},
+        ]
+        # 不递归调用 chat_with_tools，避免信号量重入及重试叠加。
+        raw = await self.client.chat.completions.create(**clean)
+        answer = self._parse_response(raw)
+        if answer.malformed_tool_text or answer.has_tool_calls() or not answer.content:
+            raise ValueError("重答没有返回有效正文")
+        if stats is not None:
+            stats.recovered += 1
+        if result.usage:
+            usage = answer.usage or {}
+            answer.usage = {k: v + usage.get(k, 0) for k, v in result.usage.items()}
+        if on_content_token:
+            on_content_token(answer.content)
+        return answer
 
     @staticmethod
     def _parse_response(response) -> LLMResponse:
@@ -234,11 +261,13 @@ class LLMClient:
                 "total_tokens": response.usage.total_tokens,
             }
 
+        guard = ToolMarkupGuard()
         return LLMResponse(
-            content=LLMClient._sanitize_content(message.content),
+            content=guard.complete(message.content),
+            malformed_tool_text=guard.blocked,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
-            reasoning_content=reasoning_content,
+            reasoning_content=LLMClient._sanitize_content(reasoning_content),
             usage=usage,
         )
 
@@ -298,8 +327,7 @@ class LLMClient:
                 with traced_span(SpanType.LLM, name="chat_with_tools") as span:
                     span.llm_attrs = LLMAttrs(model=self.model_name)
                     async with _get_llm_semaphore():
-                        response = await self.client.chat.completions.create(**request_params)
-                    llm_response = self._parse_response(response)
+                        llm_response = await self._checked_completion(request_params)
                     if llm_response.usage:
                         span.llm_attrs.prompt_tokens = llm_response.usage.get("prompt_tokens", 0)
                         span.llm_attrs.completion_tokens = llm_response.usage.get("completion_tokens", 0)
@@ -309,8 +337,7 @@ class LLMClient:
                     return llm_response
             else:
                 async with _get_llm_semaphore():
-                    response = await self.client.chat.completions.create(**request_params)
-                return self._parse_response(response)
+                    return await self._checked_completion(request_params)
 
         except Exception as e:
             # 上游错误可能回显请求内容或鉴权信息。
@@ -451,7 +478,7 @@ class LLMClient:
         """流式读取 + 解析 chunks"""
         stream = await self.client.chat.completions.create(**request_params)
         try:
-            return await self._consume_stream(
+            response = await self._consume_stream(
                 stream, on_content_token, on_reasoning_token, on_tools_detected
             )
         finally:
@@ -465,6 +492,8 @@ class LLMClient:
                 except Exception as exc:
                     logger.warning("LLM stream cleanup failed ({})", type(exc).__name__)
 
+        return await self._recover_tool_text(request_params, response, on_content_token)
+
     @staticmethod
     async def _consume_stream(
         stream: Any, on_content_token=None, on_reasoning_token=None, on_tools_detected=None
@@ -476,9 +505,13 @@ class LLMClient:
         tools_notified = False
         usage = None
 
-        # 流式 XML 过滤状态机：防止模型将 tool call 输出为原始 <invoke> XML 文本
-        _xml_suppress = False
-        _xml_buf = ""  # 滚动窗口，跨 token 检测 <invoke / </invoke>
+        body, reasoning = ToolMarkupGuard(), ToolMarkupGuard()
+
+        def emit(text, parts, callback):
+            if text:
+                parts.append(text)
+                if callback:
+                    callback(text)
 
         async for chunk in stream:
             if hasattr(chunk, 'usage') and chunk.usage:
@@ -498,26 +531,9 @@ class LLMClient:
                 finish_reason = choice.finish_reason
 
             if delta.content:
-                content_parts.append(delta.content)
-                if on_content_token:
-                    token = delta.content
-                    _xml_buf += token
-                    # 保持滚动窗口不超过 256 字符，避免内存无限增长
-                    if len(_xml_buf) > 256:
-                        _xml_buf = _xml_buf[-128:]
-                    if not _xml_suppress and '<invoke' in _xml_buf:
-                        _xml_suppress = True
-                    if _xml_suppress:
-                        if '</invoke>' in _xml_buf:
-                            _xml_suppress = False
-                            _xml_buf = ""
-                    else:
-                        on_content_token(token)
-
-            if getattr(delta, 'reasoning_content', None):
-                reasoning_parts.append(delta.reasoning_content)
-                if on_reasoning_token:
-                    on_reasoning_token(delta.reasoning_content)
+                emit(body.feed(delta.content), content_parts, on_content_token)
+            if getattr(delta, "reasoning_content", None):
+                emit(reasoning.feed(delta.reasoning_content), reasoning_parts, on_reasoning_token)
 
             if delta.tool_calls:
                 if not tools_notified and on_tools_detected:
@@ -537,6 +553,8 @@ class LLMClient:
                         if tc_delta.function.arguments:
                             entry["arguments"] += tc_delta.function.arguments
 
+        emit(body.finish(), content_parts, on_content_token)
+        emit(reasoning.finish(), reasoning_parts, on_reasoning_token)
         parsed_tool_calls = []
         for idx in sorted(tool_call_accum.keys()):
             entry = tool_call_accum[idx]
@@ -550,11 +568,14 @@ class LLMClient:
                 arguments=args
             ))
 
-        content = "".join(content_parts) or None
+        content = "".join(content_parts).strip() or None
+        if body.blocked and (parsed_tool_calls or not on_content_token or not strip_final_marker(content or "")):
+            content = None
         reasoning_content = "".join(reasoning_parts) or None
 
         return LLMResponse(
-            content=LLMClient._sanitize_content(content),
+            content=content,
+            malformed_tool_text=body.blocked,
             tool_calls=parsed_tool_calls,
             finish_reason=finish_reason,
             reasoning_content=reasoning_content,

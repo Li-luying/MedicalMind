@@ -123,6 +123,20 @@ def _routing(r: Record) -> list[str]:
         f"- 模式命中 {r['mode_accuracy']:.2%}，Agent 精确率 {r['agent_precision']:.2%}，Agent 召回率 {r['agent_recall']:.2%}。",
         f"- Pass^{n} 为 {r['pass_all']:.2%}，完全一致率为 {r['consistency']:.2%}，无过半票 {r['no_majority']} 题。",
         f"- 规则分解 {r['sources'].get('rule', 0)} 次，模型分解 {r['sources'].get('llm', 0)} 次，执行异常 {r['errors']} 次。",
+        *(
+            [
+                f"- 其中 {sum(map(len, r['format_retries'].values()))} 票出现格式错误并各重试一次，"
+                f"{r['format_recovered']} 票恢复为有效输出。恢复后的分工仍按原标注评分，不增加票数。",
+                "- 格式重试题号和票次为 "
+                + "，".join(
+                    f"{case} 第{'、'.join(map(str, attempts))}票"
+                    for case, attempts in r["format_retries"].items()
+                )
+                + "。",
+            ]
+            if r.get("format_retries")
+            else []
+        ),
         f"- 错误分布为{_line_counts(r['failures'])}。",
         "",
         "| 待复核题目 | 参考模式与 Agent | 多数决策 | 最高票数 | 异常票次 |",
@@ -213,6 +227,14 @@ def _multiturn(r: Record) -> list[str]:
         "",
         f"- 规则通过 {r['keyword_passes']} 轮，需评审 {r['judge_required']} 轮，"
         f"含抽检共请求 Judge {r['judge_calls']} 次，评审异常 {r['judge_errors']} 次。",
+        *(
+            [
+                f"- 包含背景轮的全部对话中，发现 {r['tool_text_retries']} 次非结构化工具输出需要重答，"
+                f"其中 {r['tool_text_recovered']} 次恢复有效正文。"
+            ]
+            if r.get("tool_text_retries")
+            else []
+        ),
         f"- 已复核 {r['audited']} 个规则通过样本，发现 {r['disagreements']} 个分歧。"
         "抽检用于估计分歧，不追溯更改规则得分。尚未进行人工或临床专家复核。",
         f"- 失败分布为{_line_counts(r['failures'])}。",

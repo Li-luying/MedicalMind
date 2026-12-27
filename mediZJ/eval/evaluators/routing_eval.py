@@ -34,13 +34,16 @@ async def _run_single_routing(
         }
     )
     source = "rule"
+    retry = {}
     if tasks is None:
         source = "llm"
         assessment = await coordinator.lead_agent.assess_and_decompose(
             question, context=context
         )
+        if assessment.get("_format_retry") is True:
+            retry["format_retry"] = True
         if assessment.get("_parse_error") or assessment.get("_schema_violation"):
-            return {"error": "InvalidAssessment", "source": source}
+            return {"error": "InvalidAssessment", "source": source, **retry}
         tasks = assessment.get("subtasks")
     if not isinstance(tasks, list) or not tasks:
         return {"error": "NoSubtasks", "source": source}
@@ -53,6 +56,7 @@ async def _run_single_routing(
         "mode": "single_agent" if len(tasks) == 1 else "swarm",
         "agents": sorted(set(agents)),
         "source": source,
+        **retry,
     }
 
 
@@ -146,12 +150,20 @@ def score_routing(
     check_predictions(validate_cases("routing", cases), predictions)
     details = []
     sources: Counter[str] = Counter()
+    retried: dict[str, list[int]] = {}
+    recovered = 0
     first_correct = 0
     for case in cases:
         attempts = predictions[case["id"]]
         if not isinstance(attempts, list) or len(attempts) != runs:
             raise ValueError(f"{case['id']} 的投票次数不匹配")
         voted = _vote_routing(attempts)
+        for index, attempt in enumerate(attempts, 1):
+            if attempt.get("format_retry") is True:
+                retried.setdefault(case["id"], []).append(index)
+                recovered += int(
+                    not attempt.get("error") and attempt.get("mode") != "error"
+                )
         sources.update(attempt.get("source", "unknown") for attempt in attempts)
         single = [
             _compare_routing(case, _vote_routing([attempt]))["agent_exact_match"]
@@ -214,6 +226,11 @@ def score_routing(
         "no_majority": sum(not v["majority"] for v in votes),
         "disagreements": sum(v["distinct_votes"] > 1 for v in votes),
         "sources": dict(sources),
+        **(
+            {"format_retries": retried, "format_recovered": recovered}
+            if retried
+            else {}
+        ),
         "errors": errors,
         "threshold": threshold,
         "mode_pass": mode_accuracy >= threshold,

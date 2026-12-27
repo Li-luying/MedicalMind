@@ -165,6 +165,44 @@ const subgroups = computed(() => {
     return Object.entries(m.by_dimension).map(([label, v]) => [label, v.passed + ' / ' + v.total])
   return []
 })
+const retries = computed(() => {
+  const { routing, multiturn } = report.value?.results ?? {}
+  if (stage.value === 'routing' && routing?.format_retries) {
+    const entries = Object.entries(routing.format_retries)
+    const count = entries.reduce((n, [, attempts]) => n + attempts.length, 0)
+    return {
+      title:
+        '路由格式重试 ' + count + ' 次，恢复有效输出 ' + (routing.format_recovered ?? 0) + ' 次',
+      note: '每票最多重试一次。只按最终分工计一票，格式修复后仍可能分错。',
+      rows: entries.map(([key, attempts]) => key + ' · 第 ' + attempts.join('、') + ' 票'),
+    }
+  }
+  if (stage.value === 'multiturn' && multiturn?.tool_text_retries)
+    return {
+      title:
+        '拦截工具文本后重答 ' +
+        multiturn.tool_text_retries +
+        ' 次，恢复正文 ' +
+        (multiturn.tool_text_recovered ?? 0) +
+        ' 次',
+      note: '重答次数包含首轮。评分时每个追问只算一次。',
+      rows: multiturn.details.flatMap((item) =>
+        item.turn_results
+          .filter((turn) => turn.tool_text_retries)
+          .map(
+            (turn) =>
+              item.case_id +
+              ' · 第 ' +
+              (turn.turn_index + 1) +
+              ' 轮 · 恢复 ' +
+              (turn.tool_text_recovered ?? 0) +
+              ' / ' +
+              turn.tool_text_retries,
+          ),
+      ),
+    }
+  return null
+})
 const misses = computed(() => {
   const { routing: r, retrieval: k, multiturn: m } = report.value?.results ?? {}
   if (stage.value === 'routing' && r)
@@ -529,6 +567,16 @@ onUnmounted(() => {
               >{{ name }} {{ val }}</span
             >
           </div>
+          <details
+            v-if="retries"
+            class="rounded-lg bg-indigo-50 px-3 py-2 text-xs leading-5 text-indigo-900"
+          >
+            <summary class="cursor-pointer font-medium">{{ retries.title }}</summary>
+            <p class="my-1">{{ retries.note }}</p>
+            <ul class="max-h-40 overflow-auto">
+              <li v-for="line in retries.rows" :key="line" class="break-all">{{ line }}</li>
+            </ul>
+          </details>
           <details v-if="misses.length" class="border-t border-slate-100 pt-3" open>
             <summary class="cursor-pointer text-sm text-slate-600">
               待复核记录（{{ misses.length }}）
@@ -548,6 +596,9 @@ onUnmounted(() => {
           <p v-else class="text-sm text-emerald-700">本项暂无失败记录</p>
           <p v-if="stage === 'multiturn'" class="text-xs leading-5 text-slate-600">
             仅检查追问与前文的关联，不评价临床正确性。
+            <template v-if="!report.settings.answer_repair_sha256">
+              此次采集早于工具文本校验，首轮输出格式未单独检查。
+            </template>
             <template v-if="report.settings.judge_model === report.settings.model">
               回答和评审使用同一模型，结果可能偏高。
             </template>

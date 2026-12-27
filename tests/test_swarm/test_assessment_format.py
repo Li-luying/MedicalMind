@@ -92,3 +92,32 @@ async def test_provider_exception_does_not_leak_error_text():
     lead = LeadAgent(Mock(chat=AsyncMock(side_effect=RuntimeError("private"))))
     result = await lead.assess_and_decompose("测试分工")
     assert result["subtasks"] == [] and "private" not in result["reason"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("repair", [BODY, "{}", RuntimeError("untrusted")])
+async def test_only_invalid_assessments_get_one_schema_retry(stream, repair):
+    broken = "untrusted text"
+    chat = AsyncMock(side_effect=[repair] if stream else [broken, repair])
+    client = Mock(
+        chat=chat,
+        chat_with_tools_stream=AsyncMock(return_value=SimpleNamespace(content=broken)),
+    )
+    lead = LeadAgent(client)
+    if stream:
+        lead.set_on_thinking(Mock())
+    result = await lead.assess_and_decompose("需要做哪些准备？")
+    assert result["_format_retry"] is True
+    assert chat.await_count == (1 if stream else 2)
+    assert client.chat_with_tools_stream.await_count == int(stream)
+    redo = chat.await_args
+    assert redo.kwargs["temperature"] == 0.0
+    assert redo.kwargs["response_format"] == {"type": "json_object"}
+    assert "untrusted" not in str(redo.args) + str(result)
+    assert "需要做哪些准备" in redo.args[0][1]["content"]
+    if repair == BODY:
+        assert result["subtasks"] == _parse_assessment(BODY)["subtasks"]
+        assert not result.get("_schema_violation")
+    else:
+        assert result.get("_schema_violation") or result.get("_parse_error")
+        assert result["subtasks"][0]["assigned_agent"] == "consultation_agent"

@@ -196,3 +196,47 @@ async def test_each_conversation_uses_temporary_history_and_no_persistent_identi
         await engine.process("空", "empty")
     engine.clear()
     assert not engine._history
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+async def test_background_turn_recovery_is_counted_and_does_not_inflate_score(
+    recovered,
+):
+    from mediZJ.core.tool_markup import output_stats
+    from mediZJ.eval.report import _multiturn
+
+    async def respond(*, question, session_id):
+        stats = output_stats.get()
+        assert stats and stats.retries == 0
+        if question == ASK["content"]:
+            stats.retries += 1
+            stats.recovered += int(recovered)
+        return {"answer": REPLY}
+
+    pred = await collect_multiturn(
+        [group(FAST)], Mock(process=respond), audit_percent=0
+    )
+    assert output_stats.get() is None
+    result = score_multiturn([group(FAST)], pred, audit_percent=0)
+    assert result["tool_text_retries"] == 1
+    assert result["tool_text_recovered"] == int(recovered)
+    assert result["score"] == float(recovered)
+    assert "非结构化工具输出" in "\n".join(_multiturn(result))
+    pred["g"][0]["tool_text_recovered"] = 2
+    with pytest.raises(ValueError, match="记录无效"):
+        score_multiturn([group(FAST)], pred, audit_percent=0)
+
+
+async def test_tool_text_matching_keywords_is_never_an_answer():
+    coord = Mock(
+        process=AsyncMock(
+            side_effect=[
+                {"answer": "好的"},
+                {"answer": "< calls>< invoke name='x'>" + REPLY},
+            ]
+        )
+    )
+    pred = await collect_multiturn([group(FAST)], coord, audit_percent=0)
+    assert "answer" not in pred["g"][1]
+    result = score_multiturn([group(FAST)], pred, audit_percent=0)
+    assert result["score"] == 0 and result["errors"] == 1

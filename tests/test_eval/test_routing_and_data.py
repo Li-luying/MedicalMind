@@ -191,3 +191,32 @@ def test_real_datasets_and_invalid_labels():
             validate_cases(name, rows)
     with pytest.raises(ValueError):
         load_cases("retrieval", limit=0)
+
+
+async def test_retries_are_auditable_and_never_add_votes(monkeypatch):
+    from mediZJ.eval.report import _routing
+
+    monkeypatch.setattr(decompose_rules, "try_rule_decompose", lambda _: None)
+    coord = Mock()
+    ok = {"subtasks": [{"assigned_agent": "a"}, {"assigned_agent": "b"}]}
+    coord.lead_agent.assess_and_decompose = AsyncMock(
+        side_effect=[
+            {**ok, "_format_retry": True},
+            ok,
+            {"_format_retry": True, "_parse_error": True},
+        ]
+    )
+    raw = await collect_routing([sample()], coord, runs=3)
+    assert coord.lead_agent.assess_and_decompose.await_count == 3
+    score = score_routing([sample()], raw)
+    assert score["format_retries"] == {"q": [1, 3]}
+    assert score["format_recovered"] == 1
+    assert score["details"][0]["invalid_attempts"] == [3]
+    assert score["errors"] == 1 and score["score"] == 1.0 and not score["pass"]
+    assert score["pass_all"] == 0
+    assert "q 第1、3票" in "\n".join(_routing(score))
+    wrong = score_routing(
+        [sample()], {"q": [{**SINGLE, "format_retry": True}, SINGLE, GOOD]}
+    )
+    assert wrong["score"] == 0
+    assert "format_retries" not in score_routing([sample()], {"q": [GOOD] * 3})

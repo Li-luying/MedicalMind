@@ -278,6 +278,21 @@ class LeadAgent:
                 )
 
             result = _parse_assessment(content)
+            if result.get("_parse_error") or result.get("_schema_violation"):
+                # 仅对格式错误重试一次。不要把损坏的输出当成新指令，也不重试合法的分工。
+                try:
+                    corrected = await self.llm_client.chat(
+                        [*messages, {
+                            "role": "system",
+                            "content": PromptLoader.load("swarm/assessment_retry.j2"),
+                        }],
+                        temperature=0.0,
+                        response_format={"type": "json_object"},
+                    )
+                    result = _parse_assessment(corrected)
+                except Exception as exc:
+                    logger.warning("任务分解格式重试失败 ({})", type(exc).__name__)
+                result["_format_retry"] = True
 
             # 发射 thinking 内容：以可读文本描述分解结果
             if self.on_thinking:

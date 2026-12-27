@@ -87,6 +87,8 @@ interface RouteMetric extends Metric {
   consistency: number
   first_exact_accuracy: number
   no_majority: number
+  format_retries?: Record<string, number[]>
+  format_recovered?: number
   details: {
     case_id: string
     reason: string
@@ -113,6 +115,8 @@ interface RetrievalMetric extends Metric {
 }
 
 interface TurnMetric extends Metric {
+  tool_text_retries?: number
+  tool_text_recovered?: number
   total_checks: number
   passed_checks: number
   keyword_passes: number
@@ -126,6 +130,8 @@ interface TurnMetric extends Metric {
     dimension: string
     turn_results: {
       turn_index: number
+      tool_text_retries?: number
+      tool_text_recovered?: number
       passed: boolean | null
       error?: string
       judge?: { error: string }
@@ -144,6 +150,7 @@ export interface EvaluationReport {
     model?: string
     effort?: string
     judge_model?: string
+    answer_repair_sha256?: string
     dataset_id?: string
     dataset_name?: string
     dataset_sha256?: string

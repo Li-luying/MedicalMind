@@ -143,23 +143,38 @@ async def _run_multiturn_case(
     audit_percent: int = 20,
     timeout: float = 180,
 ) -> list[Record]:
+    from mediZJ.core.tool_markup import ToolMarkupGuard, track_output
+
     history: list[Record] = []
     predictions: list[Record] = []
     for index, turn in enumerate(turns):
         question = turn["content"]
         try:
-            reply = await asyncio.wait_for(
-                coordinator.process(question=question, session_id=session_id), timeout
-            )
-            answer = (reply.get("answer") or "").strip()
+            with track_output() as stats:
+                reply = await asyncio.wait_for(
+                    coordinator.process(question=question, session_id=session_id),
+                    timeout,
+                )
+            if stats.retries > stats.recovered:
+                raise RuntimeError("工具格式修复失败")
+            answer = ToolMarkupGuard().complete(reply.get("answer"))
             if reply.get("error") or reply.get("timeout_occurred") or not answer:
                 raise RuntimeError("本轮无有效回复")
         except Exception as exc:
-            predictions.append({"error": type(exc).__name__})
+            failure: Record = {"error": type(exc).__name__}
+            if stats.retries:
+                failure.update(
+                    tool_text_retries=stats.retries, tool_text_recovered=stats.recovered
+                )
+            predictions.append(failure)
             # 失去上游历史后不能让后续问答冒充有完整上下文的成功样本。
             predictions.extend({"error": "UpstreamFailure"} for _ in turns[index + 1 :])
             break
         row: Record = {"answer": answer}
+        if stats.retries:
+            row.update(
+                tool_text_retries=stats.retries, tool_text_recovered=stats.recovered
+            )
         if annotated(index, turn):
             kw = _check_keywords(answer, turn.get("expect_context_keywords", []))
             if not _use_keywords(turn, answer, kw) or _audit(
@@ -229,6 +244,19 @@ def _score_case(case: Record, answers: Any, audit_percent: int) -> Record:
             "method": "skip",
         }
         turns.append(mark)
+        if "tool_text_retries" in row:
+            retries, recovered = (
+                row["tool_text_retries"],
+                row.get("tool_text_recovered"),
+            )
+            if (
+                type(retries) is not int
+                or type(recovered) is not int
+                or not 0 <= recovered <= retries
+                or (retries != recovered and not row.get("error"))
+            ):
+                raise ValueError("工具格式修复记录无效")
+            mark.update(tool_text_retries=retries, tool_text_recovered=recovered)
         if row.get("error"):
             broken = True
             mark.update(
@@ -280,6 +308,8 @@ def score_multiturn(
     methods = Counter(t["method"] for t in turns)
     errors = sum("error" in t for t in turns)
     audits = [t for t in turns if t.get("audit") and "judge" in t]
+    retries = sum(t.get("tool_text_retries", 0) for t in turns)
+    recovered = sum(t.get("tool_text_recovered", 0) for t in turns)
     failures = Counter(
         t.get("error") or t["judge"]["error"] for t in turns if t["passed"] is False
     )
@@ -304,6 +334,11 @@ def score_multiturn(
         "judge_required": methods["judge"],
         "judge_calls": sum("audit" in t for t in turns),
         "judge_errors": sum(t.get("error") == "judge_error" for t in turns),
+        **(
+            {"tool_text_retries": retries, "tool_text_recovered": recovered}
+            if retries
+            else {}
+        ),
         "audited": len(audits),
         "disagreements": sum(t["judge"]["error"] != "none" for t in audits),
         "failures": dict(failures),

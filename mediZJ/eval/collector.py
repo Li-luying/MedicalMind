@@ -77,6 +77,12 @@ async def collect(directory: Path, settings: Record, data: Path) -> None:
                 effort=client.reasoning_effort or "default",
                 temperature=client.temperature,
                 routing_temperature=ROUTING_TEMPERATURE,
+                routing_repair_sha256=fingerprint(
+                    PromptLoader.load("swarm/assessment_retry.j2")
+                ),
+                answer_repair_sha256=fingerprint(
+                    PromptLoader.load("lgraph/repair_tool_output.j2")
+                ),
                 routing_prompt_sha256=fingerprint(
                     [
                         PromptLoader.load("swarm/lead_system.j2"),

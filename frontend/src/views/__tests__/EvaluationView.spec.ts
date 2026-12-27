@@ -130,6 +130,7 @@ describe('管理员评测中心', () => {
     await button('多轮上下文').trigger('click')
     expect(view.text()).toContain('细节召回')
     expect(view.text()).toContain('结果可能偏高')
+    expect(view.text()).toContain('首轮输出格式未单独检查')
     await button('离线复算').trigger('click')
     await flushPromises()
     expect(requests.post).toHaveBeenCalledWith(
@@ -137,6 +138,46 @@ describe('管理员评测中心', () => {
       { kind: 'replay', source_id: row.run_id },
       { headers: { 'X-MedicalMind-Evaluation': '1' } },
     )
+  })
+  it('单列格式重试及恢复情况，不把重试次数加到分母中', async () => {
+    const withRecovery = {
+      ...report,
+      settings: { ...report.settings, answer_repair_sha256: 'abc' },
+      results: {
+        ...report.results,
+        routing: {
+          ...report.results.routing,
+          format_retries: { route_x: [1, 2] },
+          format_recovered: 1,
+        },
+        multiturn: {
+          ...report.results.multiturn,
+          tool_text_retries: 1,
+          tool_text_recovered: 1,
+          details: [
+            {
+              case_id: 'mt_x',
+              dimension: '主体区分',
+              turn_results: [
+                { turn_index: 0, passed: null, tool_text_retries: 1, tool_text_recovered: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    }
+    requests.get.mockResolvedValueOnce(history).mockResolvedValueOnce({ data: withRecovery })
+    view = mount(EvaluationView)
+    await flushPromises()
+    expect(view.text()).toContain('格式重试 2 次，恢复有效输出 1 次')
+    expect(view.text()).toContain('route_x · 第 1、2 票')
+    expect(view.text()).toContain('每题 3 票')
+    await button('多轮上下文').trigger('click')
+    expect(view.text()).toContain('mt_x · 第 1 轮 · 恢复 1 / 1')
+    expect(view.text()).toContain('48 / 48 个追问')
+    expect(view.text()).not.toContain('首轮输出格式未单独检查')
+    await button('知识库 Recall').trigger('click')
+    expect(view.text()).not.toContain('恢复正文')
   })
   it.each([
     ['快速验证', 'quick'],
