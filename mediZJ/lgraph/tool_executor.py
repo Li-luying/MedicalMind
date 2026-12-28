@@ -41,13 +41,13 @@ _NON_COUNTED_TOOLS = frozenset({"activate_skill"})
 
 def _model_tool_result(name: str, result: Any) -> Any:
     """仅压缩发给模型的知识库载荷。完整引用仍由事件、会话和界面使用。"""
-    if not isinstance(result, dict) or (name != "search_knowledge" and "evidence_status" not in result):
+    if not isinstance(result, dict) or name not in ("search_knowledge", "clinical_guideline"):
         return result
     answer, refs = result.get("answer"), result.get("references")
     if not isinstance(answer, str) or not answer or not isinstance(refs, list):
         return result
 
-    if name in ("search_knowledge", "clinical_guideline") and "evidence_status" in result:
+    if "evidence_status" in result:
         # 编号、出处和摘录已在 answer 中。全文、评分和文件名只留在服务端引用对象。
         return {
             "answer": answer,
