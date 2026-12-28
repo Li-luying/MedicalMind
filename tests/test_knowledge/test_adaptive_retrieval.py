@@ -51,7 +51,17 @@ async def test_covered_query_one_lookup_per_request_and_revision(tool):
     assert a["evidence_status"] == "retrieved"
     a["references"][0]["index"] = 77
     assert b["references"][0]["index"] == 1
-    assert "content" not in _model_tool_result(tool, b)["references"][0]
+    payload = _model_tool_result(tool, b)
+    assert payload == {
+        "answer": b["answer"],
+        "total_found": 1,
+        "evidence_status": "retrieved",
+    }
+    assert (
+        "[1]" in payload["answer"]
+        and b["references"][0]["content"] in payload["answer"]
+    )
+    assert b["references"][0]["doc_id"] == "d"
     invalidate_index()
     await reg.execute(tool, query="高血压饮食")
     await registry(search, tool=tool).execute(tool, query="高血压饮食")
@@ -288,3 +298,43 @@ async def test_multibranch_reserves_a_slot_for_targeted_evidence():
     status = await reg.adaptive.complete_swarm("儿童哮喘运动", sources, [])
     assert status == "retrieved"
     assert "target" in sources and len(sources) == 6
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_sixth_slot_keeps_matching_supplement_even_if_not_first(parallel):
+    question = "儿童哮喘运动"
+    first = record(*[(str(i), "成人哮喘运动。") for i in range(5)])
+    search = AsyncMock(
+        side_effect=[
+            first,
+            record(("other", "一般哮喘运动。"), ("target", "儿童哮喘运动。")),
+        ]
+    )
+    reg = registry(search)
+    reg.adaptive.parallel = parallel
+    result = await reg.execute("search_knowledge", query=question)
+    sources = {r["doc_id"]: r for r in result["references"]}
+    if parallel:
+        sources["six"] = {"doc_id": "six", "content": "成人哮喘运动。"}
+        status = await reg.adaptive.complete_swarm(question, sources, [])
+    else:
+        status = result["evidence_status"]
+        assert "[6]" in result["answer"] and sources["target"]["index"] == 6
+    assert list(sources) == ["0", "1", "2", "3", "4", "target"]
+    assert status == "retrieved"
+    assert search.await_count == 2
+
+
+async def test_long_query_retains_only_short_intact_sources_without_followup():
+    question = "儿童哮喘运动" * 30
+    short = "儿童哮喘运动。"
+    search = AsyncMock(return_value=record(("a", short), ("b", "甲" * 1601)))
+    reg = registry(search)
+    reg.adaptive.question = question
+    result = await reg.execute("search_knowledge", query=question)
+    assert [r["content"] for r in result["references"]] == [short]
+    sources = {str(i): {"doc_id": str(i), "content": short} for i in range(7)}
+    status = await reg.adaptive.complete_swarm(question, sources, [])
+    assert status == "retrieved" and len(sources) == 6
+    assert all(r["content"] == short for r in sources.values())
+    search.assert_awaited_once()

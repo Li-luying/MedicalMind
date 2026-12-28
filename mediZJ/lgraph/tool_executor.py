@@ -47,6 +47,14 @@ def _model_tool_result(name: str, result: Any) -> Any:
     if not isinstance(answer, str) or not answer or not isinstance(refs, list):
         return result
 
+    if name in ("search_knowledge", "clinical_guideline") and "evidence_status" in result:
+        # 编号、出处和摘录已在 answer 中。全文、评分和文件名只留在服务端引用对象。
+        return {
+            "answer": answer,
+            "evidence_status": result["evidence_status"],
+            "total_found": len(refs),
+        }
+
     def compact(ref: Any) -> Any:
         if not isinstance(ref, dict):
             return ref

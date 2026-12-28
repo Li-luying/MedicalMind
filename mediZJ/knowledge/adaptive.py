@@ -20,6 +20,7 @@ Key = tuple[object, str, str, int]
 _SEARCH_DEFAULTS = {"search_knowledge": 5, "clinical_guideline": 1}
 # 只为本地补检留 120 ms，含查询和选段。超时直接使用首轮依据。
 _SUPPLEMENT_TIMEOUT = 0.120
+_MAX_FOCUS = 160
 _MAX_EXCERPT = 1600
 _MAX_SOURCES = 6
 
@@ -42,7 +43,8 @@ def _excerpts(query: str, refs: list[Record]) -> list[Record]:
         text = ref.get("content")
         if not isinstance(text, str) or not text.strip():
             continue
-        body = evidence_excerpt(query, text)
+        # 长问题不做词面匹配，仍可保留不需要截断的短原文。
+        body = text if len(query) > _MAX_FOCUS else evidence_excerpt(query, text)
         # 不在句中强行截断，无法安全摘录的材料不能作为已核实的来源。
         if body and len(body) <= _MAX_EXCERPT:
             selected.append(
@@ -55,14 +57,33 @@ def _excerpts(query: str, refs: list[Record]) -> list[Record]:
     return selected
 
 
-def _finalize(query: str, sources: dict[str, Record], conflict: bool) -> str:
+def _finalize(
+    query: str, sources: dict[str, Record], conflict: bool, extra: list[Record]
+) -> str:
     """限定输入规模，并用最终送给模型的原文检查覆盖。"""
+    for ref in extra:
+        add_source(sources, ref)
     refs = list(sources.values())
     if len(refs) > _MAX_SOURCES or any(
         len(r.get("content") or "") > _MAX_EXCERPT for r in refs
     ):
+        refs = _excerpts(query, refs)
+        kept = refs[:_MAX_SOURCES]
+        if extra and len(refs) > _MAX_SOURCES:
+            # 不改首查前五篇的顺序。最后一个位置优先给覆盖缺失条件的补检依据。
+            by_doc = {ref["doc_id"]: ref for ref in refs}
+            candidates = [by_doc[r["doc_id"]] for r in extra if r["doc_id"] in by_doc]
+            if candidates:
+                priority = candidates[0]
+                if not conflict:
+                    priority = next(
+                        (r for r in candidates if plan_followup(query, [r]) is None),
+                        priority,
+                    )
+                if priority not in kept:
+                    kept[-1] = priority
         sources.clear()
-        for ref in _excerpts(query, refs)[:_MAX_SOURCES]:
+        for ref in kept:
             add_source(sources, ref)
     if conflict:
         return "conflict"
@@ -169,7 +190,7 @@ class AdaptiveRetrieval:
         # 模型生成的工具参数可能省略人群、并发症或用药限制。单问用原问题再核对。
         focus = (
             self.question
-            if 0 < len(self.question) <= 160 and not self.parallel
+            if 0 < len(self.question) <= _MAX_FOCUS and not self.parallel
             else query
         )
         refs = await asyncio.to_thread(
@@ -183,10 +204,8 @@ class AdaptiveRetrieval:
         if plan and not self.parallel and index_revision() is revision:
             extra = await self._supplement(name, plan, query, limit)
             if extra:
-                for ref in extra:
-                    add_source(sources, ref)
                 status = await asyncio.to_thread(
-                    _finalize, focus, sources, plan[0] == "conflict"
+                    _finalize, focus, sources, plan[0] == "conflict", extra
                 )
         if index_revision() is not revision:
             return _format(query, {}, "missing")
@@ -208,6 +227,7 @@ class AdaptiveRetrieval:
         )
         if disagreement and disagreement[0] == "conflict":
             plan = disagreement
+        extra = []
         if plan and self._authorized and index_revision() is revision:
             name = (
                 "search_knowledge"
@@ -215,19 +235,10 @@ class AdaptiveRetrieval:
                 else "clinical_guideline"
             )
             extra = await self._supplement(name, plan, question, _SEARCH_DEFAULTS[name])
-            for ref in extra:
-                add_source(sources, ref)
-            # 多个 Worker 可能已占满可送审的六篇，在统一编号之前给补检留一个位置。
-            if extra and len(sources) > _MAX_SOURCES:
-                priority = extra[0]["doc_id"]
-                if priority not in list(sources)[:_MAX_SOURCES]:
-                    previous = list(sources.items())
-                    sources.clear()
-                    sources.update(previous[: _MAX_SOURCES - 1])
-                    sources[priority] = dict(previous)[priority]
+        status = await asyncio.to_thread(
+            _finalize, question, sources, bool(plan and plan[0] == "conflict"), extra
+        )
         if revision is not None and index_revision() is not revision:
             sources.clear()
             return "missing"
-        return await asyncio.to_thread(
-            _finalize, question, sources, bool(plan and plan[0] == "conflict")
-        )
+        return status
