@@ -24,6 +24,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send, interrupt
 from langgraph.checkpoint.memory import MemorySaver
 
+from mediZJ.core.education_search import index_revision
 from mediZJ.core.prompt_loader import PromptLoader
 from mediZJ.knowledge.adaptive import add_source
 from mediZJ.lgraph.supervisor_state import SupervisorState, WorkerInput
@@ -32,7 +33,10 @@ from mediZJ.lgraph.tool_registry import ToolRegistry, prefetch_education
 from mediZJ.swarm.turn_policy import QUICK_TOPICS, clear_followup, urgent_answers, urgent_input, review_reason
 from mediZJ.swarm.citations import normalize_citations
 from mediZJ.swarm.answer_review import review_answer
-from mediZJ.lgraph.decompose_rules import confirmed_consultation, first_turn_education, try_rule_decompose
+from mediZJ.lgraph.decompose_rules import (
+    confirmed_consultation, first_turn_education, public_evidence_question, try_rule_decompose,
+)
+from mediZJ.lgraph.evidence_tasks import evidence_tasks
 from mediZJ.swarm.events import Event, EventType
 from mediZJ.swarm.intent_classifier import IntentClassifier, is_plain_chat, try_rule_classify
 from mediZJ.swarm.lead_agent import _QUESTION_TOOL_SCHEMA
@@ -44,6 +48,12 @@ try:
     TRACE_AVAILABLE = True
 except ImportError:
     TRACE_AVAILABLE = False
+
+
+_LOOKUP_TIMEOUT = 8.0
+_EVIDENCE_SYNTHESIS_TIMEOUT = 12.0
+_WEB_WORKER_TIMEOUT = 30.0
+_WEB_SYNTHESIS_TIMEOUT = 25.0
 
 
 def _memory_budget_seconds() -> float:
@@ -174,8 +184,10 @@ def build_supervisor_graph(
 
     review_enabled = getattr(coordinator, "review_answers", False) is True and not temporary
     adaptive = tool_registry.adaptive if isinstance(tool_registry, ToolRegistry) and not temporary else None
+    initial_revision = index_revision()
+    short_budget = review_enabled and getattr(coordinator.llm_client, "reasoning_effort", None) in ("low", "none")
 
-    async def finalize_body(state, answer, refs, usage, reason, agent_id):
+    async def finalize_body(state, answer, refs, usage, reason, agent_id, *, excerpts=False):
         # 先复核，再产生可见正文、摘要与历史。用户不会先收到高风险草稿。
         if not review_enabled:
             return normalize_citations(answer, refs), True
@@ -185,6 +197,7 @@ def build_supervisor_graph(
             ))
         checked, keep_followups = await review_answer(
             coordinator.llm_client, state, reason, answer, refs, usage,
+            allow_excerpts=excerpts,
         )
         if reason and event_callback:
             event_callback(Event(
@@ -195,6 +208,12 @@ def build_supervisor_graph(
 
     def _get_worker_by_id(agent_id: str):
         return coordinator.get_worker(agent_id)
+
+    def _is_evidence_plan(state: SupervisorState) -> bool:
+        return bool(
+            review_enabled and state.get("evidence_plan") is True
+            and public_evidence_question(state) and state.get("subtasks") == evidence_tasks()
+        )
 
     # ===== 节点函数 =====
 
@@ -407,14 +426,21 @@ def build_supervisor_graph(
         if collected_text:
             context_text += f"\n\n## 已收集信息\n{collected_text}"
 
-        messages = [
-            {"role": "system", "content": lead_agent._get_clarify_system_prompt()},
-            {"role": "user", "content": _PL.render(
-                "swarm/lead_clarify_user.j2",
-                question=state["question"],
-                context=context_text,
-            )},
-        ]
+        plan_candidate = review_enabled and public_evidence_question(state)
+        if plan_candidate:
+            messages = [
+                {"role": "system", "content": _PL.load("swarm/evidence_plan.j2")},
+                {"role": "user", "content": state["question"]},
+            ]
+        else:
+            messages = [
+                {"role": "system", "content": lead_agent._get_clarify_system_prompt()},
+                {"role": "user", "content": _PL.render(
+                    "swarm/lead_clarify_user.j2",
+                    question=state["question"],
+                    context=context_text,
+                )},
+            ]
         think_start = time.monotonic()
         _emit_clarify_thinking("正在判断当前信息是否足以支持后续医疗分析。")
         try:
@@ -423,7 +449,7 @@ def build_supervisor_graph(
                     messages=messages,
                     tools=[_QUESTION_TOOL_SCHEMA],
                     tool_choice="auto",
-                    temperature=0.3,
+                    temperature=0 if plan_candidate else 0.3,
                     on_reasoning_token=lambda token: _emit_clarify_thinking(token),
                 )
             else:
@@ -431,7 +457,7 @@ def build_supervisor_graph(
                     messages=messages,
                     tools=[_QUESTION_TOOL_SCHEMA],
                     tool_choice="auto",
-                    temperature=0.3,
+                    temperature=0 if plan_candidate else 0.3,
                 )
         except Exception as e:
             logger.error(f"LeadAgent clarify LLM error: {e}")
@@ -446,6 +472,11 @@ def build_supervisor_graph(
             return {
                 "clarify_complete": True,
                 "direct_consultation": confirmed_consultation(state, response.content),
+                "evidence_plan": (
+                    plan_candidate and response.finish_reason == "stop"
+                    and not response.malformed_tool_text
+                    and (response.content or "").strip() == "指南与实践"
+                ),
                 "collected_info": _merge_clarify_info(
                     state.get("clarify_rounds", [])
                 ),
@@ -581,6 +612,8 @@ def build_supervisor_graph(
 
     async def _assess_decompose(state: SupervisorState) -> dict:
         """节点: 任务分解（替代 coordinator._do_assess_decompose）"""
+        if review_enabled and state.get("evidence_plan") is True and public_evidence_question(state):
+            return {"subtasks": evidence_tasks()}
         # 独立科普、单点追问直接交给咨询 Worker。
         # 有历史不代表在延续旧问题。换题、补充症状及用药风险重新判断分工。
         rule_subtasks = (
@@ -813,10 +846,11 @@ def build_supervisor_graph(
                 content=state["question"],
             )
             memory = coordinator.short_term_memory
-            if getattr(memory, "storage_type", None) == "redis":
+            if review_enabled or getattr(memory, "storage_type", None) == "redis":
                 # 单 Agent 回答也走异步追加和压缩检查，避免同步 Redis 调用阻塞主图。
                 await memory.add_message(state["session_id"], "assistant", final_answer)
-                await asyncio.to_thread(memory.clear_session, sub_session_id)
+                if not review_enabled:
+                    await asyncio.to_thread(memory.clear_session, sub_session_id)
             else:
                 memory.merge_sub_session(
                     main_session_id=state["session_id"],
@@ -934,6 +968,7 @@ def build_supervisor_graph(
         if review_enabled:
             # 此处已注入主会话上下文，子任务的中间草稿无需写入短期记忆。
             worker.short_term_memory = None
+            worker.evidence_only = state.get("evidence_only") is True
 
         if adaptive:
             adaptive.parallel = True
@@ -957,6 +992,9 @@ def build_supervisor_graph(
         if _ctx:
             _ctx.__enter__()
 
+        timeout = _WEB_WORKER_TIMEOUT if short_budget else 90.0
+        if review_enabled and worker.evidence_only:
+            timeout = _LOOKUP_TIMEOUT
         try:
             subgraph = build_agent_subgraph(
                 worker=worker,
@@ -969,7 +1007,6 @@ def build_supervisor_graph(
                 on_content_token=worker.on_content_token,
             )
 
-            # Swarm 90s 超时
             result = await asyncio.wait_for(
                 subgraph.ainvoke({
                     "agent_id": agent_id,
@@ -984,12 +1021,12 @@ def build_supervisor_graph(
                     "max_iterations": worker.config.get('max_iterations', 10),
                     "max_tool_calls": 1,
                 }),
-                timeout=90.0,
+                timeout=timeout,
             )
 
             timeout_occurred = False
         except asyncio.TimeoutError:
-            logger.warning(f"Worker {agent_id} 超时 (90s)")
+            logger.warning(f"Worker {agent_id} 超时 ({timeout}s)")
             result = {
                 "final_answer": f"[{agent_id}] 分析超时，未能完成。",
                 "references": [],
@@ -1005,6 +1042,9 @@ def build_supervisor_graph(
             if event_callback:
                 _cleanup_worker_callbacks(worker)
 
+        status = "timeout" if timeout_occurred else "completed"
+        if status == "completed" and result.get("error"):
+            status = "failed"
         # 发射 AGENT_COMPLETE
         if event_callback:
             event_callback(Event(
@@ -1012,7 +1052,8 @@ def build_supervisor_graph(
                 source_agent=agent_id,
                 data={
                     "subtask_id": subtask.get("id", ""),
-                    "answer_preview": result.get("final_answer", "")[:200],
+                    "status": status,
+                    "answer_preview": "" if review_enabled else result.get("final_answer", "")[:200],
                 },
             ))
 
@@ -1031,7 +1072,7 @@ def build_supervisor_graph(
                 }]
             },
             "swarm_subtasks_status": {
-                subtask.get("id", ""): "timeout" if timeout_occurred else "completed"
+                subtask.get("id", ""): status
             },
             "timeout_occurred": timeout_occurred,
         }
@@ -1040,6 +1081,7 @@ def build_supervisor_graph(
         """节点: 综合 Worker 结果（Reduce 阶段，替代 coordinator 中的 synthesize + 引用统一 + 章节追加）"""
         contributions = state.get("swarm_contributions", {})
         session_id = state["session_id"]
+        evidence_only = _is_evidence_plan(state)
 
         # 注入 thinking 回调
         if event_callback:
@@ -1090,14 +1132,18 @@ def build_supervisor_graph(
                 refs = contrib["result"].get("references", [])
                 for ref in refs:
                     doc_id = ref.get("doc_id", "")
-                    if doc_id and adaptive:
+                    if doc_id and (adaptive or evidence_only):
                         add_source(all_refs, ref)
                     elif doc_id and doc_id not in all_refs:
                         all_refs[doc_id] = ref
 
+        evidence_status = None
         if adaptive:
             answers = [c["result"].get("answer", "") for group in contributions.values() for c in group]
             evidence_status = await adaptive.complete_swarm(state["question"], all_refs, answers)
+        if evidence_only and initial_revision is not index_revision():
+            # 两路取证跨过知识库更新时，避免拼接两个版本的资料。
+            all_refs.clear()
 
         # Step 2: 按原始 index 排序后重新编号
         sorted_refs = sorted(all_refs.values(), key=lambda r: r.get("index", 0))
@@ -1112,8 +1158,19 @@ def build_supervisor_graph(
         # 每个子任务的引用编号独立，同一 Worker 的不同子任务都可能从 [1] 开始。
         from mediZJ.swarm.shared_context import SharedContext
         shared_ctx = SharedContext(session_id=session_id)
+        shared_ctx.data["review_required"] = review_enabled
         if adaptive:
             shared_ctx.data["evidence_status"] = evidence_status
+        if evidence_only:
+            shared_ctx.data["evidence_only"] = True
+            # 低档只在通用生活方式问答中快速整理原文，不降低问诊或高档请求的推理设置。
+            shared_ctx.data["quick_extract"] = (
+                getattr(coordinator.llm_client, "reasoning_effort", None) == "low"
+                and not state.get("timeout_occurred") and evidence_status != "conflict"
+                and len(contributions) == 2
+                and all(c["result"].get("references") for group in contributions.values() for c in group)
+            )
+        if adaptive or evidence_only:
             shared_ctx.data["evidence"] = swarm_citations
         for agent_id, contribs in contributions.items():
             shared_ctx.agent_contributions[agent_id] = []
@@ -1130,16 +1187,39 @@ def build_supervisor_graph(
 
         timeout_occurred = state.get("timeout_occurred", False)
         reason = review_reason(state, swarm=True) if review_enabled else ""
-        final_answer = await lead_agent.synthesize_results(
-            question=state["question"],
-            shared_context=shared_ctx,
-            timeout_occurred=timeout_occurred,
-            event_callback=None if reason else event_callback,
-        )
-
-        if event_callback:
-            lead_agent.set_on_thinking(None)
-            lead_agent.set_on_thinking_done(None)
+        # 无原文的指南查询不能让模型编造依据。超时也不发送半截草稿。
+        final_answer = ""
+        synthesis_started = time.monotonic()
+        try:
+            if not evidence_only or swarm_citations:
+                synthesis = lead_agent.synthesize_results(
+                    question=state["question"],
+                    shared_context=shared_ctx,
+                    timeout_occurred=timeout_occurred,
+                    event_callback=None if reason else event_callback,
+                )
+                if review_enabled:
+                    budget = _WEB_SYNTHESIS_TIMEOUT if short_budget else 90.0
+                    if short_budget and evidence_only:
+                        budget = _EVIDENCE_SYNTHESIS_TIMEOUT
+                    final_answer = await asyncio.wait_for(synthesis, timeout=budget)
+                else:
+                    final_answer = await synthesis
+        except asyncio.TimeoutError:
+            if not review_enabled:
+                raise
+            timeout_occurred = True
+            logger.warning("网页问答汇总超时，舍弃未完成的草稿")
+            if event_callback:
+                event_callback(Event(
+                    type=EventType.AGENT_THINKING_DONE, source_agent="lead_agent",
+                    data={"iteration": 2, "phase": "synthesize", "status": "failed",
+                          "elapsed_seconds": round(time.monotonic() - synthesis_started, 1)},
+                ))
+        finally:
+            if event_callback:
+                lead_agent.set_on_thinking(None)
+                lead_agent.set_on_thinking_done(None)
 
         # 剥离 followups 标记块（正文不得含标记，建议区单独使用）
         from mediZJ.swarm.swarm_coordinator import (
@@ -1149,6 +1229,7 @@ def build_supervisor_graph(
         final_answer, followups = parse_followups(final_answer)
         final_answer, keep_followups = await finalize_body(
             state, final_answer, swarm_citations, swarm_usage, reason, "lead_agent",
+            excerpts=evidence_only and evidence_status != "conflict",
         )
 
         # 只保留正文真正引用过的来源：模型没标注 [N] 就不挂参考资料
@@ -1182,7 +1263,8 @@ def build_supervisor_graph(
                 content=final_answer,
             )
 
-            # 清理 Worker 子会话（综合回复已保存，子会话不再需要）
+        # 开启复核时，Worker 没有写入子会话，也不需要再逐个访问 Redis 清理它们。
+        if not temporary and not review_enabled:
             for agent_id, contribs in contributions.items():
                 for contrib in contribs:
                     sub_session_id = f"{session_id}:{agent_id}:{contrib.get('subtask_id', '')}"
@@ -1250,6 +1332,7 @@ def build_supervisor_graph(
         session_id = state["session_id"]
         logger.info(f"[SupervisorGraph] Send fan-out: {len(subtasks)} Workers")
 
+        evidence_only = _is_evidence_plan(state)
         sends = []
         for st in subtasks:
             agent_id = st.get("assigned_agent", "consultation_agent")
@@ -1260,6 +1343,7 @@ def build_supervisor_graph(
                 node="worker_executor",
                 arg={
                     "subtask": st,
+                    "evidence_only": evidence_only,
                     "agent_id": agent_id,
                     "sub_session_id": sub_session_id,
                     "session_id": session_id,

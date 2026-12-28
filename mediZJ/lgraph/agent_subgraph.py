@@ -22,6 +22,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langchain_core.messages import convert_to_openai_messages
 
 from mediZJ.lgraph.agent_state import AgentState
+from mediZJ.lgraph.evidence_tasks import collect_excerpts, prepare_lookup
 from mediZJ.lgraph.tool_registry import ToolRegistry, default_skill_prompt, is_education_lookup
 from mediZJ.lgraph.tool_executor import make_tool_execution_node, _extract_tool_calls
 from mediZJ.core.llm_client import LLMResponse, ToolCall
@@ -70,6 +71,25 @@ def build_agent_subgraph(
         max_tool_calls=max_tool_calls,
         on_tool_step=on_tool_step,
     )
+
+    if getattr(worker, "evidence_only", False) is True:
+        if max_tool_calls != 1:
+            raise ValueError("evidence tasks require one tool call")
+
+        def lookup(state: AgentState) -> dict:
+            return prepare_lookup(worker, tool_registry, state)
+
+        graph = StateGraph(AgentState)
+        graph.add_node("prepare_lookup", lookup)
+        graph.add_node("tool_execution", _tool_execution_node)
+        graph.add_node("collect_excerpts", collect_excerpts)
+        graph.add_edge(START, "prepare_lookup")
+        graph.add_conditional_edges(
+            "prepare_lookup", lambda s: END if s.get("error") else "tool_execution",
+        )
+        graph.add_edge("tool_execution", "collect_excerpts")
+        graph.add_edge("collect_excerpts", END)
+        return graph.compile()
 
     # ===== 节点函数 =====
 

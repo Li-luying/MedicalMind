@@ -431,8 +431,9 @@ class LeadAgent:
 **注意**：由于系统响应超时，以下分析模块未能完成：{', '.join(incomplete_tasks)}
 以下是基于已完成的 {len(completed_agents)} 个 Agent 的部分分析结果。"""
 
+        evidence_only = bool(shared_context.data.get("evidence_only"))
         synthesis_prompt = PromptLoader.render(
-            "swarm/synthesis.j2",
+            "swarm/evidence_summary.j2" if evidence_only else "swarm/synthesis.j2",
             question=question,
             contributions_text=contributions_text,
             evidence_status=shared_context.data.get("evidence_status"),
@@ -446,7 +447,17 @@ class LeadAgent:
             instructions = self.channel_instructions + self.answer_instructions
             if instructions:
                 messages.insert(0, {"role": "system", "content": instructions})
-            if event_callback:
+            if evidence_only:
+                # 分片读取以便上层及时取消。未复核的草稿和半截输出均不进入 SSE。
+                options = {"reasoning_effort": "none"} if shared_context.data.get("quick_extract") else {}
+                response = await self.llm_client.chat_with_tools_stream(
+                    messages=messages, tools=None, temperature=0.1, **options,
+                )
+                if response.finish_reason != "stop" or response.tool_calls or response.malformed_tool_text:
+                    response_text = ""
+                else:
+                    response_text = response.content or ""
+            elif event_callback:
                 def _on_content_token(token: str) -> None:
                     event_callback(Event(
                         type=EventType.AGENT_CONTENT_DELTA,
@@ -479,8 +490,8 @@ class LeadAgent:
             return response_text
 
         except Exception as e:
-            logger.error(f"Synthesis error: {e}")
+            logger.error("Synthesis error ({})", type(e).__name__)
             if self.on_thinking_done:
                 elapsed = round(time.monotonic() - think_start, 1)
                 self.on_thinking_done(iteration=iteration, elapsed_seconds=elapsed)
-            return f"汇总结果时出错：{e}"
+            return "" if shared_context.data.get("review_required") else "暂时无法汇总分析结果，请稍后重试。"

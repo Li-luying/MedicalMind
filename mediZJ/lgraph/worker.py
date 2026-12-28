@@ -75,6 +75,7 @@ class Worker:
         self.allowed_skills: Optional[frozenset[str]] = None
         self.channel_instructions = ""
         self.education_mode: Optional[Literal["brief", "medication"]] = None
+        self.evidence_only = False
         self.config = {
             "temperature": 0.7,
             "max_iterations": 5,

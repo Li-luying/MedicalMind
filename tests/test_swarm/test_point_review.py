@@ -174,3 +174,47 @@ async def test_only_reviewed_lines_can_be_published_and_followups_are_discarded(
         )
     )
     assert [VALID in r[0][0] for r in result] == [True, False] * 3
+
+
+@pytest.mark.parametrize("decision", ["keep", "revise", "points"])
+async def test_general_sources_must_not_be_attributed_to_guidelines(decision):
+    claim = "指南建议选菜时记录食材名称[1]。"
+    verdict = {"decision": decision}
+    if decision == "points":
+        verdict["points"] = [claim]
+    elif decision == "revise":
+        verdict["answer"] = claim
+    client = reviewer(verdict)
+    refs = [{**REFS[0], "type": "lifestyle"}, {**REFS[1], "type": "clinical_guideline"}]
+    assert await review_answer(client, STATE, "complex", claim, refs, {}) == (
+        _FALLBACK["complex"],
+        False,
+    )
+    payload = client.with_reasoning_effort.return_value.chat_with_tools.call_args.kwargs
+    sent = json.loads(payload["messages"][-1]["content"])
+    assert [s["type"] for s in sent["sources"]] == ["general", "clinical_guideline"]
+    refs[0]["type"] = "clinical_guideline"
+    text, _ = await review_answer(client, STATE, "complex", claim, refs, {})
+    assert claim in text
+
+
+async def test_general_points_survive_with_source_limit():
+    result, _ = await check([VALID, "指南建议记录运动时间[2]。"])
+    assert VALID in result[0] and "未核实到对应的指南原文" in result[0]
+    assert "指南建议记录运动时间" not in result[0]
+
+
+@pytest.mark.parametrize(
+    ("text", "missing"),
+    [
+        ("记录运动时间为10至20分钟[1]。", False),
+        ("记录运动时间为5至20分钟[1]。", True),
+        ("记录运动时间为10～30分钟[1]。", True),
+        ("记录运动时间为20分钟[1]。", True),
+    ],
+)
+def test_both_ends_of_numeric_range_must_match(text, missing):
+    from mediZJ.swarm.answer_review import screen_evidence
+
+    refs = [{"index": 1, "content": "记录运动时间为10-20分钟。"}]
+    assert screen_evidence(text, refs)[1] is missing

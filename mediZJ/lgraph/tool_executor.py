@@ -212,7 +212,8 @@ def make_tool_execution_node(
                     result = {"success": False, "error": "工具执行失败", "tool": tc.name}
 
             # 收集知识库引用
-            if isinstance(result, dict) and "references" in result:
+            if (isinstance(result, dict) and result.get("success") is not False
+                    and not result.get("error") and "references" in result):
                 for ref in result.get("references") or []:
                     if not isinstance(ref, dict):
                         continue

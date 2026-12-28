@@ -13,7 +13,16 @@ from mediZJ.swarm.citations import CITATION_RE, citation_spans, filter_used_cita
 from mediZJ.swarm.turn_policy import WARNING, review_reason, urgent_input
 
 _REVIEW_TIMEOUT = 8.0
-_NUMBER_UNIT = re.compile(r"(?<![\d.])\d+(?:\.\d+)?\s*(?:mg|ml|mmhg|毫克|毫升|微克|%|％|片|粒|小时|分钟|克|次)", re.I)
+_NUMBER_UNIT = re.compile(
+    r"(?<![\d.])\d+(?:\.\d+)?(?:\s*[-~～–—至到]\s*\d+(?:\.\d+)?)?\s*"
+    r"(?:mg|ml|mmhg|μg|kg|g\b|毫克|毫升|微克|%|％|片|粒|小时|分钟|克|次|天)", re.I,
+)
+_GUIDELINE = re.compile(r"指南|共识")
+_GUIDELINE_GAP = re.compile(
+    r"(?:未能查到|未能核实|未能核对|未找到|未检索到|未核实|未查到|无法核实|缺少|没有找到|不能确认)[^，,。]{0,16}(?:指南|共识)"
+    r"|(?:指南|共识)(?:原文|资料|中|里)?(?:未提供|未涉及|未明确|未列出|未提及|未给出|不足|没有提供|没有提到)"
+)
+_SOURCE_LIMIT = "本轮引用的是一般资料，未核实到对应的指南原文。"
 _UNCERTAIN = "部分资料不足以核实对应说法，相关引用已移除。"
 _PARTIAL = "部分建议缺少可核实的依据，已省略。"
 _DEPENDENT = re.compile(r"前述|以上所述|上述|前者|后者|同上|该方法|这种情况|否则|如上|另见|第[一二三四五六\d]+[项条点]")
@@ -27,7 +36,10 @@ _FALLBACK = {
 
 
 def _quantities(text: str) -> set[str]:
-    return {"".join(m.group().lower().split()).replace("％", "%") for m in _NUMBER_UNIT.finditer(text)}
+    return {
+        re.sub(r"[~～–—至到]", "-", "".join(m.group().lower().split()).replace("％", "%"))
+        for m in _NUMBER_UNIT.finditer(text)
+    }
 
 
 def _terms(text: str) -> set[str]:
@@ -83,7 +95,8 @@ def _select_sources(draft: str, refs: list[dict[str, Any]]) -> list[dict[str, An
             windows = (body[i:i+1200] for i in range(0, len(body), 950))
             body = max(windows, key=lambda chunk: len(keywords.intersection(_terms(chunk))))
         if body.strip():
-            excerpts.append({"index": index, "content": body})
+            kind = "clinical_guideline" if ref.get("type") == "clinical_guideline" else "general"
+            excerpts.append({"index": index, "type": kind, "content": body})
     return excerpts
 
 
@@ -99,6 +112,17 @@ def _review_payload(state: Mapping[str, Any], reason: str, draft: str, refs: lis
         "sources": refs,
         "draft": draft,
     }, ensure_ascii=False)
+
+
+def _claims_unverified_guideline(text: str, refs: list[dict[str, Any]]) -> bool:
+    """一条资料能支持日常做法，不代表它能证明这是指南建议。"""
+    for sentence in re.split(r"[。！？\n]", text):
+        if not _GUIDELINE.search(sentence) or _GUIDELINE_GAP.search(sentence):
+            continue
+        cited = filter_used_citations(sentence, refs)
+        if not any(ref.get("type") == "clinical_guideline" for ref in cited):
+            return True
+    return False
 
 
 def _reviewed_points(
@@ -123,7 +147,7 @@ def _reviewed_points(
         claims = CITATION_RE.sub("", point).strip("。！？ ")
         markers = list(citation_spans(point))
         terms = _terms(claims)
-        if (missing or not cited or not markers or not terms
+        if (missing or not cited or not markers or not terms or _claims_unverified_guideline(text, refs)
                 or point[markers[-1][1]:].strip("。！？ ") or re.search("[。！？]", claims)
                 or any(len(terms & _terms(r["content"])) < min(2, len(terms)) for r in cited)
                 or _quantities(text) - _quantities(draft)
@@ -140,25 +164,102 @@ def _reviewed_points(
     return body + "\n\n" + _PARTIAL if partial else body
 
 
+def _candidate_lines(refs: list[dict[str, Any]]) -> list[tuple[int, str]]:
+    """不剪切原句，不从长文截取片段后直接展示，不允许用药、数字与依赖上下文的行。"""
+    lines: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for ref in refs[:6]:
+        body = ref.get("content", "")
+        if not body or len(body) > 1600:
+            continue
+        for raw in body.splitlines():
+            line = re.sub(r"^(?:[-*] |[0-9]{1,2}[.、] *)", "", raw.strip())
+            if (not 8 <= len(line) <= 110 or line in seen or _UNSAFE_FORMAT.search(line)
+                    or _DEPENDENT.search(line) or line.endswith(("：", ":", "，", "…"))
+                    or re.match(r"(?:类型|方式|频率|强度|剂量|注意|方法|时间|适用|禁忌|其他|例如|如)[：:]", line)
+                    or re.search(r"[0-9a-zA-Z０-９#@\[\]【】|]|药|治疗|剂量|处方|诊断|急性|手术|每日|每天|每周", line)
+                    or review_reason({"question": line})):
+                continue
+            seen.add(line)
+            lines.append((ref["index"], line))
+            if len(lines) >= 36:
+                return lines
+    return lines
+
+
+async def review_excerpts(
+    client: LLMClient, state: Mapping[str, Any], refs: list[dict[str, Any]], usage: dict[str, int],
+) -> tuple[str, bool]:
+    """通用科普汇总超时后，复核员只能选取服务端已有整行，不能新写临床结论。"""
+    if not public_evidence_question(state) or state.get("timeout_occurred"):
+        return _FALLBACK[review_reason(state, swarm=True)], False
+    if not refs:
+        return "本轮没有找到可核对的本地依据。请补充指南名称或适用人群后再试。", False
+    try:
+        lines = _candidate_lines(refs)
+        if not lines:
+            return _FALLBACK["complex"], False
+        payload = json.dumps({
+            "question": state["question"],
+            "sources": [{"index": r["index"], "content": r["content"]} for r in refs[:6]
+                        if len(r.get("content", "")) <= 1600],
+            "candidates": [{"id": i, "source": n, "text": text}
+                           for i, (n, text) in enumerate(lines, 1)],
+        }, ensure_ascii=False)
+        response = await asyncio.wait_for(
+            client.with_reasoning_effort("none").chat_with_tools(
+                messages=[
+                    {"role": "system", "content": PromptLoader.load("swarm/review_excerpts.j2")},
+                    {"role": "user", "content": payload},
+                ],
+                tools=None, temperature=0, max_tokens=100, response_format={"type": "json_object"},
+            ), timeout=_REVIEW_TIMEOUT,
+        )
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            usage[key] = usage.get(key, 0) + (response.usage or {}).get(key, 0)
+        verdict = json.loads(response.content or "")
+        ids = verdict["use"]
+        if (response.finish_reason != "stop" or response.tool_calls or response.malformed_tool_text
+                or set(verdict) != {"use"} or not isinstance(ids, list) or not 1 <= len(ids) <= 3
+                or any(type(i) is not int or i < 1 or i > len(lines) for i in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("invalid excerpt verdict")
+        body = "\n".join(f"- {line} [{n}]" for n, line in (lines[i-1] for i in ids))
+        return "暂时无法汇总，以下为已核对的本地资料摘录。\n\n" + body, False
+    except Exception as exc:
+        logger.warning("资料摘录复核未完成 ({})", type(exc).__name__)
+        return _FALLBACK["complex"], False
+
+
 async def review_answer(
     client: LLMClient, state: Mapping[str, Any], reason: str, draft: str,
     refs: list[dict[str, Any]], usage: dict[str, int],
+    *, allow_excerpts: bool = False,
 ) -> tuple[str, bool]:
     """返回可展示正文和原追问能否保留。高风险复核失败时不放行未核实的草稿。"""
+    public = reason == "complex" and public_evidence_question(state)
+    recover = allow_excerpts and public and state.get("evidence_plan") is True
+    if reason and not draft.strip():
+        if recover:
+            return await review_excerpts(client, state, refs, usage)
+        return _FALLBACK[reason], False
+    original_refs = refs
     if reason:
         refs = _select_sources(draft, refs)
     text, missing = screen_evidence(draft, refs)
     if not reason:
         return (text + "\n\n" + _UNCERTAIN if missing else text), not missing
 
+    draft_risk = review_reason({"question": draft}) if public else ""
+    full_sources = public and bool(refs) and not state.get("timeout_occurred")
+    independent = full_sources and not draft_risk
+    deadline = asyncio.get_running_loop().time() + _REVIEW_TIMEOUT
+    decision = None
     try:
-        independent = (
-            reason == "complex" and bool(refs) and public_evidence_question(state)
-            and not state.get("timeout_occurred")
-            and not review_reason({"question": draft})
-        )
         reviewer = client.with_reasoning_effort("none")
         policy = PromptLoader.load("swarm/answer_review.j2")
+        if public:
+            policy += "\n" + PromptLoader.load("swarm/review_sources.j2")
         if independent:
             policy += "\n" + PromptLoader.load("swarm/review_points.j2")
         response = await asyncio.wait_for(reviewer.chat_with_tools(
@@ -170,7 +271,7 @@ async def review_answer(
         ), timeout=_REVIEW_TIMEOUT)
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
             usage[key] = usage.get(key, 0) + (response.usage or {}).get(key, 0)
-        if response.finish_reason != "stop" or response.tool_calls:
+        if response.finish_reason != "stop" or response.tool_calls or response.malformed_tool_text:
             raise ValueError("incomplete review")
         verdict = json.loads(response.content or "")
         decision = verdict["decision"]
@@ -188,6 +289,13 @@ async def review_answer(
                 raise ValueError("unverified addition")
         else:
             raise ValueError("unexpected verdict")
+        if public:
+            if _claims_unverified_guideline(text, refs):
+                raise ValueError("unsupported guideline attribution")
+            cited = filter_used_citations(text, refs)
+            if (cited and not any(r["type"] == "clinical_guideline" for r in cited)
+                    and not _GUIDELINE_GAP.search(text)):
+                text = _SOURCE_LIMIT + "\n\n" + text
         if reason == "medication":
             evidence = " ".join(ref["content"] for ref in filter_used_citations(text, refs))
             if _quantities(text) - _quantities(evidence):
@@ -200,4 +308,15 @@ async def review_answer(
         return text, decision == "keep"
     except Exception as exc:
         logger.warning("医疗建议复核未完成 ({})", type(exc).__name__)
+        # 编号错配等导致整份改写不可用时，只有通用问题可利用剩余时间核实原文整行。
+        # 不重试超时、服务异常或不完整回复，不让复核预算叠加。
+        remaining = deadline - asyncio.get_running_loop().time()
+        if (recover and full_sources and draft_risk in ("", "complex") and isinstance(exc, ValueError)
+                and decision in ("keep", "revise", "points") and remaining >= 1.5):
+            try:
+                return await asyncio.wait_for(
+                    review_excerpts(client, state, original_refs, usage), timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                pass
         return _FALLBACK[reason], False
