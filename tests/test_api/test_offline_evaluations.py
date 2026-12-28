@@ -12,6 +12,7 @@ from mediZJ.api.main import app
 from mediZJ.api.services import evaluation_jobs as jobs
 from mediZJ.eval.archive import new_id, read_json, write_private
 from mediZJ.eval.evaluators.multiturn_eval import score_multiturn
+from mediZJ.eval.helpers import DOCUMENTS
 from mediZJ.eval.report import finish
 from mediZJ.memory.session_db import SessionDB
 from tests.test_api.auth_helpers import login_payload
@@ -340,9 +341,15 @@ def test_templates_roundtrip_versioned_custom_and_builtin_are_isolated(client, f
     login(client, "admin")
     prefix = URL + "/datasets"
     resources = client.get(prefix + "/resources").json()
-    assert len(resources["documents"]) == 94 and all(
-        set(d) == {"id", "title"} for d in resources["documents"]
-    )
+    docs = resources["documents"]
+    ids = {d["id"] for d in docs}
+    assert len(ids) == len(docs) == len(list(DOCUMENTS.glob("*.txt")))
+    assert all(set(d) == {"id", "title"} and d["title"] for d in docs)
+    assert {
+        "lifestyle_05_symptoms_emergency",
+        "lifestyle_52_medication_布洛芬",
+        "lifestyle_53_medication_对乙酰氨基酚",
+    } <= ids
     original = client.get(prefix + "/builtin").json()
     assert original["turns"] == 164 and original["checks"] == 114
     assert (

@@ -75,3 +75,26 @@ def test_clean_cannot_be_combined_with_incremental_import(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         importer.main()
     assert exc.value.code == 2
+
+
+def test_incremental_entrypoint_never_cleans_or_bulk_imports(monkeypatch, documents):
+    from mediZJ.knowledge import milvus_kb
+
+    kb = Mock()
+    kb.get_document_chunks.return_value = []
+    kb.document_exists_by_hash.return_value = False
+    monkeypatch.setattr(milvus_kb, "MedicalKnowledgeBase", lambda: kb)
+    monkeypatch.setattr(importer, "load_documents_from_directory", lambda path: documents)
+    monkeypatch.setattr("sys.argv", ["import", "--add-medication"])
+    importer.main()
+    assert kb.add_unique_document.call_count == 2
+    kb.delete_collection.assert_not_called()
+    kb.add_documents.assert_not_called()
+    kb.search.assert_not_called()
+
+
+def test_missing_documents_is_not_a_successful_migration(monkeypatch):
+    monkeypatch.setattr(importer, "load_documents_from_directory", lambda path: [])
+    monkeypatch.setattr("sys.argv", ["import", "--add-medication"])
+    with pytest.raises(ValueError, match="为空"):
+        importer.main()
