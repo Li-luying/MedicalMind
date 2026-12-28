@@ -28,6 +28,8 @@ Pytest discovers `test_*.py`, `Test*`, and `test_*`; mark external-service tests
 
 Use Angular-style commits seen in history, such as `feat(concurrency): isolate user profiles` or `fix(agent-loop): prevent tool-limit loops`. Keep each commit focused. Pull requests should summarize behavior changes, list verification commands, link related issues, call out configuration or migration impacts, and include screenshots for UI changes.
 
+For Codex tasks in this repository, commit and push each completed, verified change to its corresponding branch on `origin` unless the user asks to hold the push. Include only the files or hunks for that task, describe the changes and verification in the commit message, and check the remote commit after pushing. Keep unfinished work local. Deployment requires a separate request.
+
 ## Security & Configuration
 
 Copy `.env.example` to `.env` for local setup. Never commit API keys, credentials, patient data, or production endpoints. Preserve medical safety warnings and validation constraints when changing prompts or agent routing.
