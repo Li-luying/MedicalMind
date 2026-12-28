@@ -37,6 +37,8 @@ _SOURCES = [
     ("怎样改善睡眠质量", "", "", None),
     ("怎样改善睡眠质量", "", "用户选择详细解释。", None),
     ("怎样改善睡眠质量", "", "", "既往情况"),
+    ("怎样改善睡眠质量", "", "用户选择详细解释。", "既往情况"),
+    ("怎样改善睡眠质量", "", "", "已验证诊疗策略：保留适用条件"),
 ])
 async def test_stream_memory_and_sources_use_checked_body(
     monkeypatch, question, reason, preference, profile, adaptive,
@@ -95,15 +97,17 @@ async def test_stream_memory_and_sources_use_checked_body(
         instructions = kwargs["worker"].channel_instructions
         assert ("evidence_status" in instructions) == adaptive
         prompt = kwargs["worker"].get_base_system_prompt_stable()
-        brief = not (reason or preference or profile)
-        assert ("每条一句，避免铺垫" in prompt) == brief
+        # 有档案时保留完整问诊系统提示，最后一轮仍须遵循网页的短答偏好。
+        brief = not (reason or preference)
+        assert (kwargs["worker"].education_mode == "brief") == brief
+        assert ("每条一句，避免铺垫" in prompt) == (brief and not profile)
         assert preference in prompt and kwargs["worker"].user_context == profile
         medication = reason == "medication" and not (preference or profile)
         assert ("用药科普助手" in prompt) == medication
         if medication:
             assert "具体剂量" in prompt and "立即就医" in prompt
             assert "原文直接依据" in prompt and "## 可用 Skills" not in prompt
-        if brief:
+        if brief and not profile:
             assert "就医" in prompt
             assert "## 可用 Skills" not in prompt and "<!--followups:" in prompt
 

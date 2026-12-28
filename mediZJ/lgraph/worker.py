@@ -113,7 +113,8 @@ class Worker:
         """系统提示词 + Skill 目录（KV cache 前缀稳定部分）"""
         if self.education_mode == "medication":
             return PromptLoader.load("agents/medication_education.j2") + self.channel_instructions
-        if self.education_mode == "brief":
+        # 有档案或已验证经验时保留完整问诊提示，仅在最后一轮要求短答。
+        if self.education_mode == "brief" and not self.user_context:
             # 独立科普已经确定唯一工具，作答时无须再传技能目录、选工具步骤及完整问诊模板。
             return PromptLoader.load("agents/quick_education.j2") + self.channel_instructions
         if self.parallel_analysis:

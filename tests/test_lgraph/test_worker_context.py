@@ -14,6 +14,7 @@ from mediZJ.core.llm_client import LLMResponse
 from mediZJ.core.skill_registry import SkillParameter
 from mediZJ.lgraph.agent_subgraph import build_agent_subgraph
 from mediZJ.lgraph.tool_registry import ToolRegistry, VisibleTool
+from mediZJ.lgraph.worker import create_worker
 
 
 class _CapturingLLMClient:
@@ -319,3 +320,24 @@ async def test_public_answer_size_does_not_override_safety_or_manual_style(mode,
         assert guide in prompt
     else:
         assert "100 字" not in prompt and "150 字" not in prompt
+
+
+@pytest.mark.parametrize("profile", ["个人信息：轮班工作", "已验证诊疗策略：注意作息限制"])
+async def test_brief_education_keeps_profile_and_full_consultation_prompt(profile):
+    client = _CapturingLLMClient()
+    worker = create_worker("consultation_agent", client)
+    worker.default_skill = "search_knowledge"
+    worker.user_context = profile
+    original = worker.get_base_system_prompt_stable()
+    worker.education_mode = "brief"
+    graph = build_agent_subgraph(worker, _make_registry(), max_tool_calls=1)
+    await graph.ainvoke({
+        "question": "怎样改善睡眠质量", "agent_id": worker.agent_id,
+        "subtask_type": "education", "subtask_id": "rule",
+    })
+    assert len(client.calls) == 1
+    messages = client.calls[0]["messages"]
+    assert messages[0]["content"] == original
+    assert any(profile in m["content"] for m in messages if m["role"] == "system")
+    prompt = messages[-1]["content"]
+    assert "100 字" in prompt and "危险信号" in prompt and "不编造引用" in prompt

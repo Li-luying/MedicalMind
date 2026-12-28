@@ -744,12 +744,12 @@ def build_supervisor_graph(
         if (
             review_enabled and agent_id == "consultation_agent"
             and task.get("id") == "rule" and task.get("type") == "education"
-            and compact_allowed(worker.channel_instructions) and not worker.user_context
+            and compact_allowed(worker.channel_instructions)
         ):
             topic = first_turn_education(state)
             if not reason and topic in QUICK_TOPICS:
                 worker.education_mode = "brief"
-            elif reason == "medication" and topic == "medication":
+            elif reason == "medication" and topic == "medication" and not worker.user_context:
                 worker.education_mode = "medication"
         if adaptive:
             worker.channel_instructions += "\n\n" + PromptLoader.render("swarm/adaptive_worker.j2", parallel=False)
