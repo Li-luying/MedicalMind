@@ -9,15 +9,25 @@
 
 用法：
   python knowledge/scripts/import_hardcoded_data.py          # 追加导入
+  python knowledge/scripts/import_hardcoded_data.py --add-medication  # 仅补齐内置用药资料
   python knowledge/scripts/import_hardcoded_data.py --clean  # 清空后重新导入
 """
+import argparse
 import hashlib
 import sys
 from pathlib import Path
+from typing import Any
 from loguru import logger
 
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+
+# 只允许项目内明确维护的文件使用这两个来源名称。
+MEDICATION_SOURCES = {
+    "52_medication_布洛芬.txt": "NHS 成人布洛芬用药资料（中文整理）",
+    "53_medication_对乙酰氨基酚.txt": "FDA 对乙酰氨基酚用药资料（中文整理）",
+}
 
 
 def load_documents_from_directory(doc_dir: Path) -> list:
@@ -49,7 +59,10 @@ def load_documents_from_directory(doc_dir: Path) -> list:
             # 确定文档类型和元数据
             # 优先使用文件名中的类型关键词（更可靠）
             type_from_name = parts[1] if len(parts) > 1 else ""
-            if type_from_name == "lifestyle":
+            if txt_file.name in MEDICATION_SOURCES:
+                doc_type = "lifestyle"
+                source = MEDICATION_SOURCES[txt_file.name]
+            elif type_from_name == "lifestyle":
                 doc_type = "lifestyle"
                 source = "生活方式建议数据库"
             elif type_from_name == "symptoms":
@@ -109,9 +122,30 @@ def extract_documents_by_type(documents: list, doc_type: str) -> list:
     return [doc for doc in documents if doc["metadata"]["type"] == doc_type]
 
 
-def main():
+def add_missing_medication(kb: Any, documents: list[dict]) -> int:
+    """给已有索引补齐公开资料。同名或内容重复时跳过，不覆盖管理员的编辑。"""
+    selected = [doc for doc in documents if doc["metadata"]["filename"] in MEDICATION_SOURCES]
+    if (
+        {doc["metadata"]["filename"] for doc in selected} != set(MEDICATION_SOURCES)
+        or any(not doc["content"].strip() for doc in selected)
+    ):
+        raise ValueError("内置用药资料不完整，请检查数据目录")
+    added = 0
+    for doc in selected:
+        if kb.get_document_chunks(doc["id"]) or kb.document_exists_by_hash(doc["metadata"]["content_hash"]):
+            continue
+        kb.add_unique_document(doc)
+        added += 1
+    return added
+
+
+def main() -> None:
     """主函数：加载文档并导入到 Milvus"""
-    clean = "--clean" in sys.argv
+    parser = argparse.ArgumentParser(description="导入内置医学知识")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--clean", action="store_true", help="清空并重建索引")
+    mode.add_argument("--add-medication", action="store_true", help="只追加缺失的内置用药资料")
+    args = parser.parse_args()
 
     logger.info("=" * 70)
     logger.info("开始导入医学知识文档到 Milvus 知识库")
@@ -121,6 +155,8 @@ def main():
     doc_dir = Path(__file__).parent.parent / "data" / "documents"
 
     if not doc_dir.exists():
+        if args.add_medication:
+            raise FileNotFoundError("找不到内置用药资料目录")
         logger.error(f"Documents directory not found: {doc_dir}")
         logger.error("Please create the directory and add txt files")
         return
@@ -130,6 +166,8 @@ def main():
     all_docs = load_documents_from_directory(doc_dir)
 
     if not all_docs:
+        if args.add_medication:
+            raise ValueError("内置用药资料为空")
         logger.error("No documents loaded. Please add txt files to knowledge/data/documents/")
         return
 
@@ -151,7 +189,10 @@ def main():
     kb = MedicalKnowledgeBase()
 
     # 清空旧数据
-    if clean:
+    if args.add_medication:
+        logger.info("新增 {} 篇用药资料，原有条目保留", add_missing_medication(kb, all_docs))
+        return
+    if args.clean:
         logger.info("\n🗑️  清空旧数据...")
         kb.delete_collection()
         logger.info("已清空并重建 collection")

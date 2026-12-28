@@ -108,3 +108,48 @@ def test_never_promote_weak_single_path_or_absent_candidates(rel, entity, rrf):
         == {}
     )
     enc.encode.assert_not_called()
+
+
+def _passage_hit(key, doc, distance, relevance, text):
+    return {
+        "_doc_id": doc,
+        "_relevance": relevance,
+        "distance": distance,
+        "_text": text,
+        "id": key,
+    }
+
+
+def test_matching_alternate_chunk_gets_an_independent_score_in_same_batch():
+    hits = [
+        _passage_hit(1, "a", 0.032, 0.61, "病种甲的症状介绍"),
+        _passage_hit(2, "a", 1 / 61, 0.63, "病种甲的检查步骤"),
+        _passage_hit(3, "b", 1 / 62, 0.64, "病种甲的无关内容"),
+        _passage_hit(4, "a", 1 / 63, 0.59, "病种甲的其他内容"),
+    ]
+    idx, enc = Mock(), Mock()
+    idx._extract_entities.return_value = ["病种甲"]
+    enc.encode.return_value = [vec(0.59), vec(0.71)]
+    scores = verify_passages("病种甲检查", QV, hits, {"a": 1, "b": 1}, 0.65, idx, enc)
+    assert scores == pytest.approx({"1": 0.59, "2": 0.71})
+    enc.encode.assert_called_once_with(
+        ["病种甲的症状介绍", "病种甲的检查步骤"], normalize_embeddings=True
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [_passage_hit(3, "b", 0.03, 0.66, "病种甲的检查步骤")],
+        [_passage_hit(3, "a", 1 / 61, 0.64, "不涉及相关主题")],
+        [_passage_hit(3, "a", 1 / 61, 0.64, "病种甲的症状介绍")],
+        [_passage_hit(3, "a", 1 / 61, 0.60, "病种甲的检查步骤")],
+    ],
+)
+def test_no_redundant_or_unrelated_second_passage(extra):
+    hits = [_passage_hit(1, "a", 0.032, 0.61, "病种甲的症状介绍"), *extra]
+    idx, enc = Mock(), Mock()
+    idx._extract_entities.return_value = ["病种甲"]
+    enc.encode.return_value = [vec(0.59)]
+    assert verify_passages("病种甲", QV, hits, {"a": 1}, 0.65, idx, enc) == {"1": 0.59}
+    enc.encode.assert_called_once_with(["病种甲的症状介绍"], normalize_embeddings=True)

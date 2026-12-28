@@ -65,6 +65,9 @@ mediZJ/memory/profile/*
 
 # 医学知识文档（由生成脚本管理，不纳入版本控制）
 mediZJ/knowledge/data/documents/*
+# 随项目维护的公开药品资料，不包含用户上传文档
+!mediZJ/knowledge/data/documents/52_medication_布洛芬.txt
+!mediZJ/knowledge/data/documents/53_medication_对乙酰氨基酚.txt
 
 # 图片上传
 mediZJ/data/uploads/*

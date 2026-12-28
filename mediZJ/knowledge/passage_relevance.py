@@ -67,11 +67,12 @@ def verify_passages(
     index: MedicalEntityIndex,
     encoder: Any,
 ) -> dict[str, float]:
-    """每篇至多复核一个块，整次查询批量编码一次，失败时保留原有门槛。"""
+    """优先逐篇复核，整次查询最多批量编码一次，失败时保留原有门槛。"""
     if not entity_scores or not hits or query_vector is None or threshold <= 0:
         return {}
     eligible = set()
     candidates: dict[str, tuple[float, str, str]] = {}
+    singles: dict[str, tuple[float, str, str]] = {}
     for hit in hits:
         doc = hit["_doc_id"]
         rel = hit["_relevance"]
@@ -83,11 +84,12 @@ def verify_passages(
             or not math.isfinite(rel)
             or threshold - rel > 0.10
             or entity_scores.get(doc, 0.0) < 0.8
-            or hit["distance"] <= 1 / (RRF_K + 1)
+            or not hit["distance"] > 0
         ):
             continue
-        if doc not in candidates or rel > candidates[doc][0]:
-            candidates[doc] = (rel, str(hit["id"]), hit["_text"])
+        group = candidates if hit["distance"] > 1 / (RRF_K + 1) else singles
+        if doc not in group or rel > group[doc][0]:
+            group[doc] = (rel, str(hit["id"]), hit["_text"])
 
     remaining = [item for doc, item in candidates.items() if doc not in eligible]
     if not remaining:
@@ -99,6 +101,22 @@ def verify_passages(
             parts[key] = section
         if len(parts) == MAX_PASSAGES:
             break
+    # 没有整块过线时，用空余名额核验同篇更接近问题的段落。短文挤占
+    # BM25 名次后，同一长文的最佳语义块可能只在向量一路入围。
+    # 必须已有双路近阈值的主题段落，绝不借用其他文档的分数或改写排名。
+    if not eligible and 0 < len(parts) < MAX_PASSAGES:
+        alternates = [
+            item
+            for doc, item in singles.items()
+            if doc in candidates
+            and candidates[doc][1] in parts
+            and item[0] > candidates[doc][0]
+        ]
+        for _, key, text in sorted(alternates, key=lambda row: -row[0]):
+            if (section := _section(text, terms)) and section not in parts.values():
+                parts[key] = section
+            if len(parts) == MAX_PASSAGES:
+                break
     if not parts:
         return {}
     try:
