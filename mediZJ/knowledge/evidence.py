@@ -1,6 +1,7 @@
 """本地证据选段与一次补检建议。只判断词面覆盖，不能据此判定医学结论正确。"""
 
 import re
+from collections.abc import Iterator
 from itertools import islice
 
 # 标准检索最多 5 篇，留出并行分支与一次补检的余量。拒绝超限文本，不截断后冒充全文。
@@ -41,6 +42,7 @@ _FACETS = tuple(
         "不良反应|副作用",
         "剂量|用量|每次|毫克|mg",
         "饮食|膳食|食物|吃什么",
+        "低盐|限盐|控盐|减盐|低钠",
         "运动|锻炼",
         "诊断标准|诊断依据|诊断条件",
         "预防|防治",
@@ -51,7 +53,7 @@ _FILLER = re.compile(
     r"使用|服用|相关|建议|这个|情况|问题|指南|疾病|治疗|改善|方面|平时|事项|"
     r"我有|我|现在|今天|得了|多少|几片|几粒|能不能|该不该|给我|用药|吃药|人群|适合|能吃|期间|"
     r"国际|的|属于|查询|对应|查一下|是多少|编号|名称|方法|合适|日常|合并|伴有|联合|和|与|"
-    r"上要|常见|每天|每日|个小时|才能|提高|提升|同时|患有|能用|用于|(?:能|要|可)(?=\s|$)"
+    r"具体做法|分别|上要|常见|每天|每日|个小时|才能|提高|提升|同时|患有|能用|用于|(?:能|要|可)(?=\s|$)"
 )
 
 
@@ -198,17 +200,117 @@ def _conflict(texts: list[str], terms: set[str]) -> bool:
     return False
 
 
-def _coded_subject(text: str, subjects: set[str]) -> bool:
-    """接受同条或“疾病名称… / ICD 编码…”相邻字段，避免借用同篇其他疾病的编码。"""
+# 编码表按记录关联，不把整篇的病名、章节范围、另一疾病的编号拼在一起。
+_ICD_VERSION = re.compile(r"icd\s*[-－]?\s*(10(?:-cm)?|11)", re.I)
+_CODE_FIELD = re.compile(
+    r"(?:icd(?:\s*[-－]?\s*(?:10(?:-cm)?|11))?\s*(?:编码|代码|编号)?|编码|代码|编号)$",
+    re.I,
+)
+_CODE_FILLER = re.compile(
+    r"^(?:病案编码中[，,]?|(?:[一-鿿]{1,5}科)?病历[中上]|请问|请查一下|想核对|查询|请查|查一下)|"
+    r"(?:各用哪个|分别|各自|各是|怎么查|怎么|如何|哪一个|哪个|是什么|是多少号?|什么|多少|"
+    r"对应|国际疾病分类号?|疾病分类|疾病编码|分类代码|编码|编号|代码|的|吗|呢|呀|码)"
+)
+
+
+def _code_records(text: str) -> Iterator[tuple[str, str, str]]:
+    """只接收同一行或紧邻的名称、编号字段。跨段缺失的名称不可沿用。"""
     previous = ""
-    for line in re.split(r"[。！？\n]+", text):
-        if match := _CODE_VALUE.search(line):
-            prefix = _CODE_QUERY.sub("", line[: match.start()])
-            record = line if re.search(r"[一-鿿a-z]", prefix) else previous + " " + line
-            if _covers(record, subjects):
-                return True
-        previous = line
-    return False
+    for line in text.splitlines():
+        stripped = line.strip().rstrip("。；;")
+        if stripped.endswith(("）", ")")):
+            pair = re.fullmatch(r"([\w·-]{2,64})[（(]([^）)]{3,12})[）)]", stripped)
+            if pair and _CODE_VALUE.fullmatch(pair[2]):
+                yield pair[1], pair[2], ""
+        parts = re.split("[:：]", stripped, maxsplit=1)
+        if len(parts) != 2:
+            previous = ""
+            continue
+        label, value = (part.strip() for part in parts)
+        if label in ("疾病名称", "病名"):
+            previous = value
+            continue
+        if _CODE_VALUE.fullmatch(value):
+            name = _CODE_FIELD.sub("", label).strip()
+            version = _ICD_VERSION.search(label)
+            if not name and label:
+                name = previous
+            if name:
+                yield name, value, version[1] if version else ""
+        previous = ""
+
+
+def _code_scope(raw: str, texts: list[str]) -> tuple[str, list[str]]:
+    """问句指定章节时，仅核对该章，不把章节名算成第二个待查病名。"""
+    for text in texts:
+        title = re.match(r"([一-鿿]{2,24})\s*icd", text)
+        if not title:
+            continue
+        chapter = title[1]
+        for term in (chapter, chapter.removesuffix("疾病")):
+            if len(term) < 2:
+                continue
+            topic, count = re.subn(
+                rf"^{term}(?:中的|分类里[，,]?|(?=\s*icd.{{0,12}}表))|属于{term}(?:疾病)?",
+                " ",
+                raw,
+                count=1,
+            )
+            if count:
+                return topic.replace("表里", " "), [
+                    t for t in texts if t.startswith(chapter)
+                ]
+    return raw, texts
+
+
+def _code_followup(question: str, texts: list[str]) -> tuple[str, str] | None:
+    """独立查询可逐病核验。组合诊断、特定人群、版本和明示代码不能拆散。"""
+    raw = question.lower()
+    version = _ICD_VERSION.search(raw)
+    requested = set(_CODE_VALUE.findall(raw))
+    topic, texts = _code_scope(raw, texts)
+    topic = _CODE_FILLER.sub(" ", topic)
+    topic = _CODE_QUERY.sub(" ", _CODE_VALUE.sub(" ", topic))
+    names = set(re.findall(r"[\w·（）()-]+", re.sub("以及|和|与|及", " ", topic)))
+    missing = ("missing", question + _SUFFIXES[2])
+    if not names or len(names) > 8 or (requested and len(names) > 1):
+        return missing
+    # 类别问题可以用同章标题和范围回答，绝不把章范围当作单病编码。
+    if len(names) == 1 and "分类" in raw and not requested:
+        target = next(iter(names))
+        for text in texts:
+            heading = re.match(r"([一-鿿、]{2,40})\s*icd-10\s*编码", text)
+            if (
+                heading
+                and target in heading[1].split("、")
+                and (not version or version[1] == "10")
+            ):
+                if re.search(
+                    r"(?:第[^\n]{1,6}章|类别[:：])[^\n]{0,40}[（(][a-z]\d{2}-[a-z]\d{2}[）)]",
+                    text[:160],
+                ):
+                    return None
+    matches: dict[str, set[str]] = {name: set() for name in names}
+    for text in texts:
+        for name, code, edition in _code_records(text):
+            if name in matches and (not version or edition == version[1]):
+                matches[name].add(code)
+    if any(len(codes) > 1 for codes in matches.values()):
+        return "conflict", question + _SUFFIXES[1]
+    uncovered = [
+        name for name, codes in matches.items() if not codes or requested - codes
+    ]
+    if not uncovered:
+        return None
+    # 只用问题本身的独立病名缩小补查范围，不从检索内容提取指令。
+    if (
+        len(uncovered) == 1
+        and len(names) > 1
+        and not re.search("合并|伴有|并发|孕|儿童|新生儿", raw)
+    ):
+        focus = uncovered[0] + (" ICD-" + version[1] if version else "")
+        return "missing", focus + _SUFFIXES[2]
+    return missing
 
 
 def plan_followup(query: str, references: list[dict]) -> tuple[str, str] | None:
@@ -242,6 +344,9 @@ def plan_followup(query: str, references: list[dict]) -> tuple[str, str] | None:
                     )
                     break
 
+    if coding:
+        return _code_followup(question, texts)
+
     # 限定词本身不能证明疾病或药物主题相同，避免跨文档拼接出不存在的覆盖。
     subjects = _subjects(question, facets)
     if not subjects and not re.search("饮食|膳食|运动|锻炼", question):
@@ -250,13 +355,9 @@ def plan_followup(query: str, references: list[dict]) -> tuple[str, str] | None:
     # 长句常把动词和修饰语并入主体。多个短语未能逐字对齐，不能据此认定缺资料。
     # 已有候选且没有明确缺失的限定时，把这类不确定问题交给原有回答与复核流程。
     ambiguous = len(subjects) > 2 or any(len(word) > 6 for word in subjects)
-    if texts and not relevant and ambiguous and not coding:
+    if texts and not relevant and ambiguous:
         if any(all(rule.search(text) for rule in facets) for text in texts):
             return None
-    if coding:
-        relevant = [text for text in relevant if _coded_subject(text, subjects)]
-        if not relevant:
-            return "missing", question + _SUFFIXES[2]
     if _conflict(relevant, subjects or terms):
         return "conflict", question + _SUFFIXES[1]
     if not relevant or not any(

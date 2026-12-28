@@ -338,3 +338,26 @@ async def test_long_query_retains_only_short_intact_sources_without_followup():
     assert status == "retrieved" and len(sources) == 6
     assert all(r["content"] == short for r in sources.values())
     search.assert_awaited_once()
+
+
+async def test_followup_targets_missing_independent_code_and_keeps_both_records():
+    query = "甲样病和乙样病各用哪个 ICD-10 码？"
+    first = record(
+        ("first", "甲样病 ICD-10编码：X01"), *[(str(i), "无关。") for i in range(4)]
+    )
+    extra = record(
+        ("other", "其他病 ICD-10编码：X03"), ("second", "乙样病 ICD-10编码：X02")
+    )
+    search = AsyncMock(side_effect=[first, extra])
+    result = await registry(search).execute("search_knowledge", query=query)
+    assert result["evidence_status"] == "retrieved"
+    assert [r["doc_id"] for r in result["references"]] == [
+        "first",
+        "0",
+        "1",
+        "2",
+        "3",
+        "second",
+    ]
+    followup = search.await_args.kwargs["query"]
+    assert "甲样病" not in followup and "乙样病" in followup and "ICD-10" in followup

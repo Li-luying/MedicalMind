@@ -234,3 +234,92 @@ def test_bounded_work_and_no_unsafe_slicing():
 )
 def test_conversational_grammar_does_not_become_a_search_requirement(query, text):
     assert plan_followup(query, [{"content": text}]) is None
+
+
+def test_each_code_must_be_bound_to_its_own_record():
+    first = {"content": "疾病名称：甲样病\nICD-10编码：X01"}
+    second = {"content": "疾病名称：乙样病\nICD-10编码：X02.1"}
+    q = "病案编码中，甲样病和乙样病各用哪个 ICD-10 码？"
+    assert plan_followup(q, [first, second]) is None
+    assert (
+        plan_followup(q, [{"content": first["content"] + "\n" + second["content"]}])
+        is None
+    )
+    for mismatch in [
+        "说明：另有乙样病。",
+        "疾病名称：乙样病\n…\nICD-10编码：X02",
+        "疾病名称：非乙样病\nICD-10编码：X02",
+        "疾病名称：乙样病\n疾病名称：丙样病\nICD-10编码：X03",
+        "疾病名称：乙样病\nICD-11编码：X02",
+        "疾病名称：乙样病\nICD-10编码：暂无\n所属章节：X02",
+    ]:
+        assert plan_followup(q, [first, {"content": mismatch}])[0] == "missing"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "甲样病与乙样病分别如何编码？",
+        "甲样病、乙样病的国际疾病分类号",
+        "病历上甲样病和乙样病的疾病编码",
+        "想核对甲样病和乙样病的分类代码",
+        "请查一下甲样病和乙样病的ICD-10编号",
+    ],
+)
+def test_conversational_code_lookups_preserve_all_named_conditions(question):
+    refs = [{"content": "甲样病 ICD-10编码：X01\n乙样病 ICD-10编码：X02"}]
+    assert plan_followup(question, refs) is None
+    assert plan_followup(question, [{"content": "甲样病：X01"}])[0] == "missing"
+
+
+def test_code_specificity_and_conflict_are_not_lost():
+    matched = {"content": "疾病名称：样例病\nICD-10编码：X01.2"}
+    assert plan_followup("样例病编码 X01.2", [matched]) is None
+    for question in ("样例病编码 X01.3", "样例病 ICD-11编码", "儿童样例病ICD编码"):
+        assert plan_followup(question, [matched])[0] == "missing"
+    conflict = {"content": "疾病名称：样例病\nICD-10编码：X02"}
+    assert plan_followup("样例病的ICD编码", [matched, conflict])[0] == "conflict"
+    assert plan_followup("样例病的ICD编码", [matched, matched]) is None
+
+
+def test_combinations_are_not_equivalent_to_independent_lookup():
+    refs = [{"content": "甲样病：X01\n乙样病：X02"}]
+    assert plan_followup("甲样病合并乙样病的ICD编码", refs)[0] == "missing"
+    assert plan_followup("甲样病、乙样病和丙样病分别如何编码", refs)[0] == "missing"
+    assert plan_followup("甲样病的ICD编码和治疗方法", refs)[0] == "missing"
+
+
+def test_scope_and_edition_cannot_come_from_unrelated_sources():
+    query = "甲科系统 ICD-10 表里怎么查乙样病的编码？"
+    right = {"content": "甲科系统疾病 ICD-10\n疾病名称：乙样病\nICD-10编码：X02"}
+    other = {"content": "乙科系统疾病 ICD-10\n疾病名称：乙样病\nICD-10编码：X03"}
+    assert plan_followup(query, [right, other]) is None
+    assert (
+        plan_followup(query, [other, {"content": "甲科系统疾病 ICD-10"}])[0]
+        == "missing"
+    )
+    assert plan_followup("乙样病属于甲科系统的哪个疾病编码？", [right]) is None
+
+
+def test_diet_specific_condition_survives_language_cleanup():
+    question = "样例病低盐饮食的具体做法"
+    assert (
+        plan_followup(question, [{"content": "样例病的常见饮食问题。"}])[0] == "missing"
+    )
+    assert (
+        plan_followup(question, [{"content": "样例病管理\n饮食建议\n限盐措施。"}])
+        is None
+    )
+
+
+def test_codes_in_parentheses_and_chapter_ranges_have_different_scope():
+    header = "样例传染病ICD-10编码\n类别：样例传染病（X00-X99）"
+    data = [{"content": header + "\n甲样病（X00.1）"}]
+    assert plan_followup("样例传染病分类编码", data) is None
+    assert plan_followup("甲样病的编码", data) is None
+    assert plan_followup("甲样病编码", [{"content": header}])[0] == "missing"
+    assert plan_followup("样例传染病的编码", data)[0] == "missing"
+    assert (
+        plan_followup("甲样病的编码", [{"content": "甲样病（X00-X99）"}])[0]
+        == "missing"
+    )

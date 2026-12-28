@@ -73,13 +73,16 @@ def _finalize(
             # 不改首查前五篇的顺序。最后一个位置优先给覆盖缺失条件的补检依据。
             by_doc = {ref["doc_id"]: ref for ref in refs}
             candidates = [by_doc[r["doc_id"]] for r in extra if r["doc_id"] in by_doc]
-            if candidates:
+            if candidates and (conflict or plan_followup(query, kept)):
+                # 多项独立编码可能分布于不同记录。与已保留的前五篇共同检查。
                 priority = candidates[0]
                 if not conflict:
-                    priority = next(
-                        (r for r in candidates if plan_followup(query, [r]) is None),
-                        priority,
-                    )
+                    for ref in candidates:
+                        if ref not in kept and not plan_followup(
+                            query, [*kept[:-1], ref]
+                        ):
+                            priority = ref
+                            break
                 if priority not in kept:
                     kept[-1] = priority
         sources.clear()
