@@ -34,6 +34,35 @@ const questionnaire: QuestionnaireData = {
 }
 
 describe('QuestionnaireCard', () => {
+  it('选中危险信号立即提醒，不强制填写其他题，提交失败保留提醒', async () => {
+    const wrapper = mount(QuestionnaireCard, {
+      props: {
+        questionnaire: {
+          ...questionnaire,
+          questions: [
+            {
+              ...questionnaire.questions[0],
+              options: [{ label: '有', urgent: true }, { label: '无' }],
+            },
+            ...questionnaire.questions.slice(1),
+          ],
+        },
+      },
+    })
+    await wrapper.get('input[value="有"]').setValue(true)
+    expect(wrapper.get('[role="alert"]').text()).toContain('立即呼叫急救')
+    expect(wrapper.text()).toContain('1 / 3')
+    expect(wrapper.emitted('submit')).toBeUndefined()
+    await wrapper.get('.qc-submit-btn').trigger('click')
+    expect(wrapper.emitted('submit')).toEqual([[{ severity: '有' }]])
+    await wrapper.setProps({ error: '请求失败' })
+    expect(wrapper.get('[role="alert"]').text()).toContain('请勿等待')
+    await wrapper.get('input[value="无"]').setValue(true)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('2 / 3')
+    expect(wrapper.find('.qc-submit-btn').exists()).toBe(false)
+  })
+
   it('选择非末题的单选答案后自动进入下一题', async () => {
     const wrapper = mount(QuestionnaireCard, { props: { questionnaire } })
 

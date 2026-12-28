@@ -189,6 +189,7 @@ export interface HealthTaskEventData {
 export interface QuestionOption {
   label: string
   description?: string
+  urgent?: boolean
 }
 
 export interface QuestionnaireQuestion {

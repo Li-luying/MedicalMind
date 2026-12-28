@@ -38,7 +38,8 @@ from mediZJ.lgraph.decompose_rules import (
     confirmed_consultation, first_turn_education, general_lifestyle_request, public_evidence_question,
     required_parallel_tasks, try_rule_decompose,
 )
-from mediZJ.lgraph.evidence_tasks import evidence_tasks
+from mediZJ.lgraph.evidence_tasks import evidence_tasks, symptom_tasks
+from mediZJ.lgraph.symptom_intake import confirmed_symptoms, grounded_draft, intake_topic, questionnaire
 from mediZJ.swarm.events import Event, EventType
 from mediZJ.swarm.intent_classifier import IntentClassifier, is_plain_chat, try_rule_classify
 from mediZJ.swarm.lead_agent import _QUESTION_TOOL_SCHEMA
@@ -74,6 +75,7 @@ async def retrieve_memories_with_intent_gate(
     intent: str = "medical",
     *,
     state: Optional[SupervisorState] = None,
+    allow_intake: bool = False,
 ) -> Dict[str, Any]:
     """先确认本轮历史。仅在需要澄清或分解时等待相似案例，保留个人档案。"""
     recent_history = await coordinator.short_term_memory.get_recent_messages(
@@ -81,6 +83,7 @@ async def retrieve_memories_with_intent_gate(
     )
     # 仅澄清与分解使用 similar_memories，直达咨询时不等待无消费者的远程检索。
     skip = intent == "others"
+    topic = ""
     if state is not None:
         # 唯一历史若只是一次独立寒暄，首个白名单科普问题仍可直接检索。
         # 只精简此次模型上下文，不改用户会话或手动推理档位。
@@ -91,7 +94,9 @@ async def retrieve_memories_with_intent_gate(
                 and first_turn_education({**state, "recent_history": []}) in QUICK_TOPICS):
             recent_history = []
         current = {**state, "recent_history": recent_history}
-        skip = skip or urgent_input(question) or bool(first_turn_education(current)) or _semantic_education(current) or (
+        if allow_intake:
+            topic = intake_topic(current)
+        skip = skip or bool(topic) or urgent_input(question) or bool(first_turn_education(current)) or _semantic_education(current) or (
             _clear_followup(current) and try_rule_decompose(current) is not None
         )
     similar_memories: List[Dict[str, Any]] = []
@@ -109,6 +114,7 @@ async def retrieve_memories_with_intent_gate(
         "recent_history": recent_history,
         "similar_memories": similar_memories,
         "skip_long_term_retrieval": skip,
+        "intake_topic": topic,
     }
 
 
@@ -223,6 +229,12 @@ def build_supervisor_graph(
             and public_evidence_question(state) and state.get("subtasks") == evidence_tasks()
         )
 
+    def _is_symptom_plan(state: SupervisorState) -> bool:
+        return bool(
+            review_enabled and hitl_enabled and confirmed_symptoms(state)
+            and state.get("subtasks") == symptom_tasks()
+        )
+
     # ===== 节点函数 =====
 
     async def _intent_classify(state: SupervisorState) -> dict:
@@ -301,6 +313,12 @@ def build_supervisor_graph(
                 "recent_history": list(temporary_history or ()), "similar_memories": [],
                 "skip_long_term_retrieval": True, "personal_profile": "",
             }
+        personal_text = coordinator.personal_profile.to_text()
+        profile = personal_text if personal_text != "暂无" else ""
+        allow_intake = bool(
+            review_enabled and hitl_enabled and coordinator.questionnaire_manager
+            and not profile and not (state.get("context") or {}).get("verified_experiences")
+        )
         try:
             result = await retrieve_memories_with_intent_gate(
                 coordinator=coordinator,
@@ -308,6 +326,7 @@ def build_supervisor_graph(
                 question=state["question"],
                 intent=state.get("intent", "medical"),
                 state=state,
+                allow_intake=allow_intake,
             )
         except Exception as exc:
             logger.warning(f"记忆检索失败，使用空记忆继续: {exc}")
@@ -327,8 +346,10 @@ def build_supervisor_graph(
         verified = context.get("verified_experiences", "")
         coordinator._refresh_worker_profiles(verified)
 
-        personal_text = coordinator.personal_profile.to_text()
-        result["personal_profile"] = personal_text if personal_text != "暂无" else ""
+        result["personal_profile"] = profile
+        if verified:
+            # 延迟读取的应答策略仍须交给常规澄清结合背景判断。
+            result["intake_topic"] = ""
 
         logger.info(
             f"[SupervisorGraph] 记忆检索完成: "
@@ -340,6 +361,30 @@ def build_supervisor_graph(
 
     # clarify 最大轮数（LLM 自决 + 硬上限）
     _CLARIFY_MAX_ROUNDS = 3
+
+    def _ask_questionnaire(data: dict, iteration: int) -> dict:
+        """本地与模型问卷共用事件、唯一 ID 和同一个可恢复的挂起点。"""
+        questionnaire_id = str(uuid.uuid4())
+        questions = data["questions"]
+        payload = {"questionnaire_id": questionnaire_id, "questionnaire_data": data}
+        if event_callback:
+            event_callback(Event(
+                type=EventType.AGENT_TOOL_STEP, source_agent=lead_agent.agent_id,
+                data={
+                    "tool_name": "question_for_user",
+                    "arguments": {"round": iteration, "question_count": len(questions),
+                                  "question_titles": [q["header"] for q in questions]},
+                    "result": "等待用户回答", "success": True, "iteration": iteration,
+                    "phase": "clarify", "status": "waiting",
+                },
+            ))
+            event_callback(Event(
+                type=EventType.AGENT_QUESTIONNAIRE, source_agent=lead_agent.agent_id, data=payload,
+            ))
+        return {
+            "clarify_pending": {**payload, "type": "questionnaire", "source_agent": lead_agent.agent_id},
+            "clarify_complete": False,
+        }
 
     async def _clarify_decide(state: SupervisorState) -> dict:
         """节点: 澄清决策——LLM 判断是否需要（继续）发问卷
@@ -393,6 +438,17 @@ def build_supervisor_graph(
             return {"clarify_complete": True, "collected_info": _merge_clarify_info(
                 state.get("clarify_rounds", [])
             )}
+
+        topic = state.get("intake_topic")
+        if review_enabled and topic:
+            think_start = time.monotonic()
+            if current_round == 0:
+                pending = _ask_questionnaire(questionnaire(topic), iteration)
+                _emit_clarify_done("waiting")
+                return pending
+            if confirmed_symptoms(state):
+                _emit_clarify_done()
+                return {"clarify_complete": True, "collected_info": _merge_clarify_info(state["clarify_rounds"])}
 
         # 硬上限：先查再调 LLM，保证第 MAX_ROUNDS+1 次 LLM 不会被调用
         if current_round >= _CLARIFY_MAX_ROUNDS:
@@ -471,7 +527,7 @@ def build_supervisor_graph(
             logger.error(f"LeadAgent clarify LLM error: {e}")
             _emit_clarify_thinking("信息澄清判断失败，结束澄清并继续后续分析。", "failed")
             _emit_clarify_done("failed")
-            return {"clarify_complete": True, "collected_info": ""}
+            return {"clarify_complete": True, "collected_info": collected_text}
 
         if not response.has_tool_calls():
             logger.info("[SupervisorGraph] clarify: 无需额外信息，结束澄清")
@@ -516,54 +572,10 @@ def build_supervisor_graph(
                 ),
             }
 
-        questionnaire_id = str(uuid.uuid4())
-        questionnaire_data = _build_questionnaire_data(questions)
-
-        logger.info(
-            f"[SupervisorGraph] 发送问卷 {questionnaire_id} "
-            f"(round {current_round + 1})，共 {len(questions)} 个问题"
-        )
-
-        # 发射 AGENT_QUESTIONNAIRE 事件（结构与前端依赖一致）
-        if event_callback:
-            event_callback(Event(
-                type=EventType.AGENT_TOOL_STEP,
-                source_agent=lead_agent.agent_id,
-                data={
-                    "tool_name": "question_for_user",
-                    "arguments": {
-                        "round": iteration,
-                        "question_count": len(questions),
-                        "question_titles": [question.header for question in questions],
-                    },
-                    "result": "等待用户回答",
-                    "success": True,
-                    "iteration": iteration,
-                    "phase": "clarify",
-                    "status": "waiting",
-                },
-            ))
-            event_callback(Event(
-                type=EventType.AGENT_QUESTIONNAIRE,
-                source_agent=lead_agent.agent_id,
-                data={
-                    "questionnaire_id": questionnaire_id,
-                    "questionnaire_data": questionnaire_data,
-                },
-            ))
+        pending = _ask_questionnaire(_build_questionnaire_data(questions), iteration)
         _emit_clarify_thinking(f"需要补充 {len(questions)} 项信息，已发起问卷。", "waiting")
         _emit_clarify_done("waiting")
-
-        # 存 payload 到 state，由 clarify_ask 节点 interrupt 挂起
-        return {
-            "clarify_pending": {
-                "type": "questionnaire",
-                "questionnaire_id": questionnaire_id,
-                "questionnaire_data": questionnaire_data,
-                "source_agent": lead_agent.agent_id,
-            },
-            "clarify_complete": False,
-        }
+        return pending
 
     async def _clarify_ask(state: SupervisorState) -> dict:
         """节点: 澄清挂起点——唯一的 interrupt()；resume 返回用户 answers
@@ -606,11 +618,11 @@ def build_supervisor_graph(
         merged = dict(state.get("clarify_answers", {}))
         merged.update(answers)
 
-        prev_rounds = state.get("clarify_rounds", []) or []
         return {
             "clarify_round": round_no,
             "clarify_answers": merged,
-            "clarify_rounds": prev_rounds + [{
+            # SupervisorState 的 operator.add 已经保留旧轮次，只返回增量。
+            "clarify_rounds": [{
                 "round": round_no,
                 "payload": pending,
                 "answers": answers,
@@ -626,6 +638,8 @@ def build_supervisor_graph(
             required = required_parallel_tasks(state)
             if required:
                 return {"subtasks": required}
+            if hitl_enabled and confirmed_symptoms(state):
+                return {"subtasks": symptom_tasks()}
         # 独立科普、单点追问直接交给咨询 Worker。
         # 有历史不代表在延续旧问题。换题、补充症状及用药风险重新判断分工。
         rule_subtasks = (
@@ -741,6 +755,14 @@ def build_supervisor_graph(
             reason = "complex"
         # 只精简网页独立科普的提示，不改变工具权限、手选篇幅、个人资料或医疗复核。
         worker.education_mode = None
+        # 已确认单项科普时，再核对原句和上下文后沿用标准工具节点。
+        # 不让 Worker 重复决定工具，也不把这种开放问句送入公共缓存。
+        worker.direct_knowledge = bool(
+            review_enabled and not reason and state.get("direct_consultation")
+            and agent_id == "consultation_agent" and task.get("id") == "rule"
+            and not worker.user_context and not state.get("similar_memories")
+            and confirmed_consultation(state, "单项科普")
+        )
         if (
             review_enabled and agent_id == "consultation_agent"
             and task.get("id") == "rule" and task.get("type") == "education"
@@ -1101,7 +1123,8 @@ def build_supervisor_graph(
         """节点: 综合 Worker 结果（Reduce 阶段，替代 coordinator 中的 synthesize + 引用统一 + 章节追加）"""
         contributions = state.get("swarm_contributions", {})
         session_id = state["session_id"]
-        evidence_only = _is_evidence_plan(state)
+        symptom_plan = _is_symptom_plan(state)
+        evidence_only = _is_evidence_plan(state) or symptom_plan
 
         # 注入 thinking 回调
         if event_callback:
@@ -1160,7 +1183,9 @@ def build_supervisor_graph(
         evidence_status = None
         if adaptive:
             answers = [c["result"].get("answer", "") for group in contributions.values() for c in group]
-            evidence_status = await adaptive.complete_swarm(state["question"], all_refs, answers)
+            # 词面核对使用与本轮检索一致的主诉和已选择的伴随症状，避免把口语当成资料缺失。
+            focus = confirmed_symptoms(state) if symptom_plan else state["question"]
+            evidence_status = await adaptive.complete_swarm(focus, all_refs, answers)
         if evidence_only and initial_revision is not index_revision():
             # 两路取证跨过知识库更新时，避免拼接两个版本的资料。
             all_refs.clear()
@@ -1179,7 +1204,7 @@ def build_supervisor_graph(
         from mediZJ.swarm.shared_context import SharedContext
         shared_ctx = SharedContext(session_id=session_id)
         shared_ctx.data["review_required"] = review_enabled
-        if review_enabled and not evidence_only:
+        if review_enabled and (not evidence_only or symptom_plan):
             shared_ctx.data["confirmed"] = state.get("collected_info") or ""
             shared_ctx.data["recent"] = [
                 {"role": m["role"], "content": m["content"]}
@@ -1192,9 +1217,10 @@ def build_supervisor_graph(
             shared_ctx.data["evidence_status"] = evidence_status
         if evidence_only:
             shared_ctx.data["evidence_only"] = True
+            shared_ctx.data["symptom_plan"] = symptom_plan
             # 低档只在通用生活方式问答中快速整理原文，不降低问诊或高档请求的推理设置。
             shared_ctx.data["quick_extract"] = (
-                getattr(coordinator.llm_client, "reasoning_effort", None) == "low"
+                not symptom_plan and getattr(coordinator.llm_client, "reasoning_effort", None) == "low"
                 and compact_allowed(lead_agent.answer_instructions)
                 and not state.get("timeout_occurred") and evidence_status != "conflict"
                 and len(contributions) == 2
@@ -1238,10 +1264,21 @@ def build_supervisor_graph(
             if conflict and conflict[0] == "conflict":
                 review_notes_directly = False
         # 无原文的指南查询不能让模型编造依据。超时也不发送半截草稿。
-        final_answer = ""
+        local_draft = ""
+        if (symptom_plan and short_budget and compact_allowed(lead_agent.answer_instructions)
+                and not notes and not timeout_occurred and evidence_status in (None, "retrieved")
+                and state.get("swarm_subtasks_status") == {"assess_risk": "completed", "search_knowledge": "completed"}):
+            local_draft = grounded_draft(state, swarm_citations)
+        final_answer = local_draft
         synthesis_started = time.monotonic()
         try:
-            if not review_notes_directly and (not review_enabled or (swarm_citations if evidence_only else notes)):
+            can_synthesize = not review_enabled or bool(swarm_citations if evidence_only else notes)
+            if symptom_plan:
+                # 无可用原文时只能说明限制、提醒就医。风险检查失败不能当作通过。
+                can_synthesize = state.get("swarm_subtasks_status", {}).get("assess_risk") == "completed"
+                if not can_synthesize:
+                    reason = "safety"
+            if not local_draft and not review_notes_directly and can_synthesize:
                 synthesis = lead_agent.synthesize_results(
                     question=state["question"],
                     shared_context=shared_ctx,
@@ -1250,7 +1287,7 @@ def build_supervisor_graph(
                 )
                 if review_enabled:
                     budget = _WEB_SYNTHESIS_TIMEOUT if short_budget else 90.0
-                    if short_budget and evidence_only:
+                    if short_budget and evidence_only and not symptom_plan:
                         budget = _EVIDENCE_SYNTHESIS_TIMEOUT
                     final_answer = await asyncio.wait_for(synthesis, timeout=budget)
                 else:
@@ -1283,9 +1320,12 @@ def build_supervisor_graph(
             final_answer = "\n\n".join(parse_followups(part)[0] for part in notes)
             if len(final_answer) > 4800:
                 final_answer = ""
+        if local_draft:
+            # 本地草稿只引用已核过适用条件的原文，编码表等其他材料无需重复送审。
+            swarm_citations = filter_used_citations(local_draft, swarm_citations)
         final_answer, keep_followups = await finalize_body(
             state, final_answer, swarm_citations, swarm_usage, reason, "lead_agent",
-            excerpts=evidence_only and evidence_status != "conflict",
+            excerpts=evidence_only and not symptom_plan and evidence_status != "conflict",
             merge_notes=merge_notes,
         )
 
@@ -1389,12 +1429,17 @@ def build_supervisor_graph(
         session_id = state["session_id"]
         logger.info(f"[SupervisorGraph] Send fan-out: {len(subtasks)} Workers")
 
-        evidence_only = _is_evidence_plan(state)
+        symptoms = confirmed_symptoms(state) if _is_symptom_plan(state) else ""
+        evidence_only = _is_evidence_plan(state) or bool(symptoms)
         sends = []
         for st in subtasks:
             agent_id = st.get("assigned_agent", "consultation_agent")
             subtask_id = st["id"]
             sub_session_id = f"{session_id}:{agent_id}:{subtask_id}"
+            question = symptoms or state["question"]
+            if symptoms and agent_id == "diagnostic_agent":
+                answers = state["clarify_rounds"][0]["answers"]
+                question = f"{symptoms},{answers['q1']},{answers['q2']}"
 
             sends.append(Send(
                 node="worker_executor",
@@ -1404,9 +1449,9 @@ def build_supervisor_graph(
                     "agent_id": agent_id,
                     "sub_session_id": sub_session_id,
                     "session_id": session_id,
-                    "question": state["question"],
-                    "collected_info": state.get("collected_info", ""),
-                    "recent_history": state.get("recent_history", []),
+                    "question": question,
+                    "collected_info": "" if symptoms else state.get("collected_info", ""),
+                    "recent_history": [] if symptoms else state.get("recent_history", []),
                 }
             ))
 

@@ -76,6 +76,7 @@ class Worker:
         self.channel_instructions = ""
         self.education_mode: Optional[Literal["brief", "medication"]] = None
         self.evidence_only = False
+        self.direct_knowledge = False
         self.parallel_analysis = False
         self.config = {
             "temperature": 0.7,

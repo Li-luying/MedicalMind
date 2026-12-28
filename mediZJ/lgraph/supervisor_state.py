@@ -68,6 +68,7 @@ class SupervisorState(TypedDict, total=False):
     general_education: bool          # 分流提出的科普候选，独立于已核验结果
     direct_consultation: bool       # 澄清模型明确建议单项健康咨询
     evidence_plan: bool             # 仅由澄清节点确认，不能由客户端 context 开启
+    intake_topic: str              # 独立主诉的服务器问卷，非客户端参数
 
     # === 任务分解 ===
     subtasks: List[Dict[str, Any]]  # LeadAgent JSON 格式

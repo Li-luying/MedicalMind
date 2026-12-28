@@ -9,6 +9,7 @@ from loguru import logger
 from mediZJ.core.llm_client import LLMClient
 from mediZJ.core.prompt_loader import PromptLoader
 from mediZJ.lgraph.decompose_rules import public_evidence_question
+from mediZJ.lgraph.symptom_intake import confirmed_symptoms
 from mediZJ.swarm.citations import CITATION_RE, citation_spans, filter_used_citations, normalize_citations, used_citation_indexes
 from mediZJ.swarm.turn_policy import WARNING, review_reason, urgent_input
 
@@ -276,7 +277,8 @@ async def review_answer(
     try:
         reviewer = client.with_reasoning_effort("none")
         policy = PromptLoader.render("swarm/answer_style.j2", style=answer_style)
-        policy += "\n" + PromptLoader.load("swarm/answer_review.j2")
+        symptoms = confirmed_symptoms(state)
+        policy += "\n" + PromptLoader.render("swarm/answer_review.j2", symptoms=symptoms)
         if public:
             policy += "\n" + PromptLoader.load("swarm/review_sources.j2")
         if independent:
@@ -315,6 +317,16 @@ async def review_answer(
                 raise ValueError("unverified addition")
         else:
             raise ValueError("unexpected verdict")
+        if symptoms:
+            # 未报告问卷中的危险信号不能证明低危。复核改写同样不能补出病情。
+            if re.search(r"低危|低风险|风险(?:很|较)?低|无须就医|无需就医", text):
+                raise ValueError("unsupported risk assessment")
+            if "恶心" not in symptoms and any(
+                re.search(r"(?:你|您|头痛|头疼)(?:还|也)?(?:伴有?|有|出现)恶心", clause)
+                and not re.search(r"如果|若|一旦|是否|有无|可能|[?？]", clause)
+                for clause in re.split(r"[。！；\n]", text)
+            ):
+                raise ValueError("unconfirmed symptoms")
         if public:
             if _claims_unverified_guideline(text, refs):
                 raise ValueError("unsupported guideline attribution")

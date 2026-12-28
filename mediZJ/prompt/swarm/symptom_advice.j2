@@ -1,0 +1,10 @@
+{% if topic == "头痛" -%}
+{% if not mild %}头痛已影响日常活动，建议尽快就医[{{ index }}]。{% elif not recent %}头痛持续数天，建议就医查明原因。{% endif -%}
+{% if nausea %}仅凭头痛和恶心还不能判断病因。{% endif -%}
+可以先休息、放松，注意补水[{{ index }}]。{% if mild and recent %}如果头痛加重或影响日常活动，请及时就医[{{ index }}]。{% endif -%}
+如果突然剧烈头痛，或出现肢体无力、说话不清、高热伴颈部僵硬，请立即去急诊[{{ index }}]。
+{%- elif topic == "腹痛" -%}
+{% if not recent %}腹痛已持续数天，请及时就医[{{ index }}]。{% endif -%}
+记下疼痛部位、疼痛的感觉和其他不适[{{ index }}]。{% if recent %}如果腹痛持续或加重，请及时就医[{{ index }}]。{% endif -%}
+如果突然剧烈腹痛，或出现呕血、便血或黑便，请立即去急诊[{{ index }}]。
+{%- endif %}

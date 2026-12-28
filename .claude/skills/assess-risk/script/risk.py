@@ -2,7 +2,8 @@
 Assess Risk Skill
 风险评估 Skill（依赖 RAG 知识库）
 """
-from typing import Dict, Any, List
+import asyncio
+from typing import Dict, Any
 from loguru import logger
 
 # 全局知识库实例（避免重复加载模型）
@@ -32,7 +33,7 @@ async def assess_risk(symptoms: str) -> Dict[str, Any]:
             "recommendation": "就医建议"
         }
     """
-    logger.info(f"Assessing risk: symptoms={symptoms}")
+    logger.info("Assessing symptom risk")
 
     # 将症状字符串转换为列表
     symptom_list = [s.strip() for s in symptoms.split(",") if s.strip()]
@@ -77,18 +78,17 @@ async def assess_risk(symptoms: str) -> Dict[str, Any]:
     # 从 RAG 知识库获取风险相关的医学建议
     kb_advice = None
     try:
-        kb = get_knowledge_base()
-        # 根据风险等级查询相关医学知识
         risk_query = f"{symptoms} 紧急程度 风险评估 就医建议"
-        results = kb.search(
-            query=risk_query,
-            top_k=1,
-            filter_type=None
-        )
+
+        def search():
+            return get_knowledge_base().search(query=risk_query, top_k=1, filter_type=None)
+
+        # 索引初始化和同步检索不能阻塞同一事件循环上的其他会话和超时。
+        results = await asyncio.to_thread(search)
         if results:
             kb_advice = results[0]["content"][:300]  # 限制长度
     except Exception as e:
-        logger.warning(f"Failed to get KB advice: {e}")
+        logger.warning("Failed to get KB advice ({})", type(e).__name__)
 
     return {
         "answer": format_assessment(symptoms, risk_level, reasons, recommendation, kb_advice),
@@ -98,7 +98,9 @@ async def assess_risk(symptoms: str) -> Dict[str, Any]:
     }
 
 
-def format_assessment(symptoms: str, level: str, reasons: list, recommendation: str, kb_advice: str = None) -> str:
+def format_assessment(
+    symptoms: str, level: str, reasons: list[str], recommendation: str, kb_advice: str | None = None,
+) -> str:
     """格式化风险评估结果"""
     level_map = {
         "low": "低危 🟢",
@@ -108,7 +110,7 @@ def format_assessment(symptoms: str, level: str, reasons: list, recommendation: 
     }
 
     output = [
-        f"【症状风险评估】",
+        "【症状风险评估】",
         f"\n症状描述：{symptoms}",
         f"\n风险等级：{level_map.get(level, level)}",
     ]
@@ -134,5 +136,4 @@ def format_assessment(symptoms: str, level: str, reasons: list, recommendation: 
 
 
 def assess_risk_sync(symptoms: str) -> Dict[str, Any]:
-    import asyncio
     return asyncio.run(assess_risk(symptoms))

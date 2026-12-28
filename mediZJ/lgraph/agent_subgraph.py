@@ -227,7 +227,8 @@ def build_agent_subgraph(
         # 完成权限、计数、异常和引用处理，不再为选择同一工具等一次模型。
         direct_lookup = (
             iteration == 1 and max_tool_calls == 1
-            and is_education_lookup(state)
+            and (is_education_lookup(state) or getattr(worker, "direct_knowledge", False) is True)
+            and (getattr(worker, "allowed_skills", None) is None or active_skill in worker.allowed_skills)
             and tool_registry.is_visible("search_knowledge", active_skill, state.get("agent_id"))
         )
         started_at = time.monotonic()

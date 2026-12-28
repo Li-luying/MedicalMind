@@ -435,7 +435,9 @@ class LeadAgent:
         evidence_only = bool(shared_context.data.get("evidence_only"))
         review_required = bool(shared_context.data.get("review_required"))
         template = "swarm/synthesis.j2"
-        if evidence_only:
+        if shared_context.data.get("symptom_plan"):
+            template = "swarm/symptom_summary.j2"
+        elif evidence_only:
             template = "swarm/evidence_summary.j2"
         elif review_required:
             template = "swarm/parallel_summary.j2"

@@ -1,4 +1,4 @@
-"""已澄清的通用指南问题。两个本地取证任务，共用现有工具权限和引用编号。"""
+"""由服务端确认的双路本地任务，共用现有工具权限和引用编号。"""
 
 import json
 from typing import Any
@@ -12,17 +12,29 @@ _LOOKUPS = {
     "research_agent": ("clinical_guideline", "指南依据与适用条件"),
     "consultation_agent": ("search_knowledge", "日常做法与注意事项"),
 }
+_SYMPTOM_LOOKUPS = {
+    "diagnostic_agent": ("assess_risk", "检查已确认症状的风险信号"),
+    "consultation_agent": ("search_knowledge", "查找就医提示与缓解措施"),
+}
 
 
 def evidence_tasks() -> list[dict[str, str]]:
+    return _tasks("public_evidence", _LOOKUPS)
+
+
+def symptom_tasks() -> list[dict[str, str]]:
+    return _tasks("symptom_evidence", _SYMPTOM_LOOKUPS)
+
+
+def _tasks(kind: str, lookups: dict[str, tuple[str, str]]) -> list[dict[str, str]]:
     return [
         {
             "id": name,
-            "type": "public_evidence",
+            "type": kind,
             "assigned_agent": role,
             "description": title,
         }
-        for role, (name, title) in _LOOKUPS.items()
+        for role, (name, title) in lookups.items()
     ]
 
 
@@ -31,12 +43,14 @@ def prepare_lookup(
 ) -> dict[str, Any]:
     """工具和条数由服务端确定，不接收模型或请求指定的工具名、参数。"""
     role = state.get("agent_id", "")
-    if role != worker.agent_id or role not in _LOOKUPS:
+    kind = state.get("subtask_type")
+    lookups = _SYMPTOM_LOOKUPS if kind == "symptom_evidence" else _LOOKUPS
+    if role != worker.agent_id or role not in lookups:
         raise ValueError("invalid evidence role")
-    name = _LOOKUPS[role][0]
+    name = lookups[role][0]
     if (
         state.get("subtask_id") != name
-        or state.get("subtask_type") != "public_evidence"
+        or kind not in ("public_evidence", "symptom_evidence")
         or state.get("recent_history")
         or state.get("collected_info")
     ):
@@ -48,16 +62,15 @@ def prepare_lookup(
         or not registry.is_visible(name, skill, role)
     ):
         return {"error": "unavailable", "completed": True}
-    # 原问题保留适用条件。两路合计至多六篇。
+    # 只把服务端确定的检索词交给工具。问卷和个人资料不进入检索词。
+    args = ({"symptoms": state["question"]} if name == "assess_risk"
+            else {"query": state["question"], "max_results": 3})
     call = {
         "id": f"lookup_{role}",
         "type": "function",
         "function": {
             "name": name,
-            "arguments": json.dumps(
-                {"query": state["question"], "max_results": 3},
-                ensure_ascii=False,
-            ),
+            "arguments": json.dumps(args, ensure_ascii=False),
         },
     }
     return {
@@ -70,6 +83,21 @@ def prepare_lookup(
 
 def collect_excerpts(state: AgentState) -> dict[str, Any]:
     """仅传原文与元数据。保留相邻句，不按固定字数截断安全条件。"""
+    if state.get("subtask_id") == "assess_risk":
+        # 工具的低风险默认值不能排除急症，也不能直接作为结论发给用户。
+        # 只允许已完成的检查进入简短答复，规则告警或异常一律保守处理。
+        messages = state.get("messages") or []
+        message = messages[-1] if messages else {}
+        content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+        try:
+            result = json.loads(content) if isinstance(content, str) else None
+        except ValueError:
+            result = None
+        if (not isinstance(result, dict) or result.get("error") or result.get("success") is False
+                or result.get("risk_level") not in ("low", "medium")):
+            return {"completed": True, "error": "risk_check", "references": []}
+        note = "需尽快就医评估" if result["risk_level"] == "medium" else ""
+        return {"completed": True, "iterations": 1, "references": [], "final_answer": note}
     refs = []
     for ref in state.get("references", []):
         content = ref.get("content")

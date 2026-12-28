@@ -287,8 +287,9 @@ class TestClarifyInterrupt:
         coordinator.lead_agent.assess_and_decompose.assert_awaited_once()
         context = coordinator.lead_agent.assess_and_decompose.call_args.kwargs.get("context", {})
         collected = context.get("collected_info", "")
-        assert "35" in collected       # 第一轮答案（年龄）
-        assert "头痛一天" in collected  # 第二轮答案（症状描述）
+        assert [entry["round"] for entry in resumed["clarify_rounds"]] == [1, 2]
+        assert collected.count("35") == 1
+        assert collected.count("头痛一天") == 1
 
         clear_answer_queue("s-multi")
         release_runtime("s-multi")

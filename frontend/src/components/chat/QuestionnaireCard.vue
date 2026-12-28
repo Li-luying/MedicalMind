@@ -30,6 +30,14 @@ const total = computed(() => props.questionnaire.questions.length)
 const currentQ = computed(() => props.questionnaire.questions[activeTab.value])
 const keyFor = (idx: number) => props.questionnaire.questions[idx]?.id || `q${idx}`
 const currentKey = computed(() => keyFor(activeTab.value))
+// 本地首筛中的危险情况选项。提醒不依赖提交成功，也不必先填完其余问题。
+const urgent = computed(() =>
+  props.questionnaire.questions.some(
+    (question, index) =>
+      question.type === 'enum' &&
+      question.options.some((option) => option.urgent && option.label === answers[keyFor(index)]),
+  ),
+)
 
 // 初始化答案
 for (let i = 0; i < total.value; i++) {
@@ -75,13 +83,13 @@ function next() {
   if (activeTab.value < total.value - 1) activeTab.value++
 }
 
-function handleEnumChange(key: string) {
+function handleEnumChange(key: string, isUrgent = false) {
   otherTexts[key] = ''
-  next()
+  if (!isUrgent) next()
 }
 
 function handleSubmit() {
-  if (!allRequiredAnswered() || submitted.value) return
+  if (submitted.value || (!urgent.value && !allRequiredAnswered())) return
   submitted.value = true
   // 合并 otherTexts 到 answers
   const merged = { ...answers }
@@ -100,7 +108,12 @@ function handleSubmit() {
       merged[key] = other
     }
   }
-  emit('submit', merged)
+  emit(
+    'submit',
+    urgent.value
+      ? Object.fromEntries(Object.entries(merged).filter(([, value]) => value.length))
+      : merged,
+  )
 }
 </script>
 
@@ -160,7 +173,7 @@ function handleSubmit() {
               :value="opt.label"
               v-model="answers[currentKey]"
               class="sr-only"
-              @change="handleEnumChange(currentKey)"
+              @change="handleEnumChange(currentKey, opt.urgent)"
             />
             <span class="qc-radio" />
             <span class="qc-opt-text">
@@ -229,6 +242,10 @@ function handleSubmit() {
       </div>
     </div>
 
+    <p v-if="urgent" class="qc-alert" role="alert">
+      请立即呼叫急救或前往急诊。无需填完问卷，请勿等待在线回复。
+    </p>
+
     <!-- 底部导航 -->
     <div class="qc-footer">
       <button class="qc-nav-btn" :disabled="activeTab === 0" @click="prev">
@@ -255,13 +272,13 @@ function handleSubmit() {
 
       <!-- 最后一题：显示提交按钮 -->
       <button
-        v-if="activeTab === total - 1"
+        v-if="urgent || activeTab === total - 1"
         class="qc-nav-btn qc-submit-btn"
-        :class="{ disabled: !allRequiredAnswered() || submitted }"
-        :disabled="!allRequiredAnswered() || submitted"
+        :class="{ disabled: (!urgent && !allRequiredAnswered()) || submitted }"
+        :disabled="(!urgent && !allRequiredAnswered()) || submitted"
         @click="handleSubmit"
       >
-        {{ submitted ? '已提交' : '提交' }}
+        {{ submitted ? '已提交' : urgent ? '提交当前选择' : '提交' }}
       </button>
       <!-- 非最后一题：下一题 -->
       <button v-else class="qc-nav-btn qc-next-btn" @click="next">
@@ -288,6 +305,14 @@ function handleSubmit() {
 </template>
 
 <style scoped>
+.qc-alert {
+  margin: 0 1rem 0.75rem;
+  padding: 0.75rem;
+  background: #fff1f2;
+  color: #991b1b;
+  border-radius: 0.5rem;
+  font-weight: 600;
+}
 .qc-card {
   background: linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%);
   border: 1px solid #bae6fd;

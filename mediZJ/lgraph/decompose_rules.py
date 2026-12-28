@@ -29,7 +29,7 @@ _HIGH_RISK_WORDS = frozenset({
 _BLOCKING_WORDS = _CONJUNCTIONS | _EVIDENCE_WORDS | _HIGH_RISK_WORDS
 
 
-def _standalone(state: Mapping[str, Any]) -> bool:
+def standalone_question(state: Mapping[str, Any]) -> bool:
     """问卷、任务、附件、历史等上下文均不能按孤立科普问题处理。"""
     if state.get("intent") != "medical" or any(state.get(key) for key in (
         "recent_history", "clarify_round", "clarify_rounds", "collected_info",
@@ -44,7 +44,7 @@ def _standalone(state: Mapping[str, Any]) -> bool:
 
 
 def first_turn_education(state: Mapping[str, Any]) -> Optional[str]:
-    if not _standalone(state):
+    if not standalone_question(state):
         return None
     return education_topic(state.get("question") or "")
 
@@ -63,7 +63,7 @@ _PERSONAL_OR_RISK = re.compile(
 
 def public_evidence_question(state: Mapping[str, Any]) -> bool:
     """只标记独立的指南与生活方式双重诉求，仍须经过澄清和最终复核。"""
-    if (not _standalone(state) or state.get("personal_profile")
+    if (not standalone_question(state) or state.get("personal_profile")
             or state.get("similar_memories") or state.get("clarify_answers")
             or (state.get("context") or {}).get("verified_experiences")
             or review_reason(state)):
@@ -81,7 +81,7 @@ def public_evidence_question(state: Mapping[str, Any]) -> bool:
 
 def general_lifestyle_request(state: Mapping[str, Any]) -> bool:
     """仅用于决定完整、多角色分析笔记能否直接送审，不用于跳过任何专业分支。"""
-    if (not _standalone(state) or state.get("personal_profile") or state.get("similar_memories")
+    if (not standalone_question(state) or state.get("personal_profile") or state.get("similar_memories")
             or state.get("clarify_answers") or (state.get("context") or {}).get("verified_experiences")
             or review_reason(state) in ("medication", "safety")):
         return False
@@ -100,7 +100,7 @@ def general_lifestyle_request(state: Mapping[str, Any]) -> bool:
 
 def confirmed_consultation(state: Mapping[str, Any], reply: Optional[str]) -> bool:
     """仅复用澄清模型已给出的单项科普分工，不跳过澄清，不替 Worker 选择工具。"""
-    if (reply or "").strip() != "单项科普" or not _standalone(state):
+    if (reply or "").strip() != "单项科普" or not standalone_question(state):
         return False
     question = (state.get("question") or "").strip().rstrip("？?。")
     if not re.fullmatch(r"[一-鿿]{3,40}", question):

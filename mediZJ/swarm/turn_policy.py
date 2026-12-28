@@ -7,7 +7,12 @@ from mediZJ.swarm.intent_classifier import QUICK_TOPICS as QUICK_TOPICS
 from mediZJ.swarm.intent_classifier import is_plain_chat, try_rule_classify
 
 # 共用分诊词表。只产生条件式提醒，未命中不能据此判为无风险。
-_URGENT = re.compile("|".join(re.escape(term) for rule in RED_FLAG_RULES for term in rule.terms))
+_URGENT = re.compile(
+    "|".join(re.escape(term) for rule in RED_FLAG_RULES for term in rule.terms)
+    + r"|雷击样头[痛疼]|(?:突发|突然)(?:剧烈|猛烈)(?:头|腹)[痛疼]"
+    + r"|(?:头|肚子|腹部)突然(?:剧烈[疼痛]|[痛疼]得厉害)"
+    + r"|(?:突发|突然)(?:视力丧失|看不见|说话不清|说不清话|单侧肢体无力)|无法吞咽|咽不下口水"
+)
 _NEGATED = re.compile(r"(?:没有|无|未见|并无|否认|不伴|排除)(?:出现|明显|任何|持续|发生)?$")
 _GENERAL = re.compile(
     rf"(?:请问)?(?:(?:什么是|科普|介绍一下|翻译|如何预防)(?:{_URGENT.pattern})|"
@@ -27,6 +32,7 @@ _CONTINUE = re.compile(
     r"(?:想|能不能|可以)?吃(?:点|什么)药(?:缓解)?(?:可以吃点什么|吗)?|要吃多久|需要去医院吗|可以详细说说吗|能再解释一下吗)"
 )
 WARNING = "如果提到的危险情况正在发生，请立即寻求当地急救服务，不要等待在线回复。"
+URGENT_CHOICE = "有上述危险信号"
 
 
 def urgent_input(text: str) -> bool:
@@ -40,7 +46,7 @@ def urgent_answers(answers: Any) -> bool:
     """只检查已选中或填写的答案，不把问卷题干或未选中的选项当成症状。"""
     if not isinstance(answers, dict):
         return False
-    return any(urgent_input(item) for value in answers.values()
+    return any(item == URGENT_CHOICE or urgent_input(item) for value in answers.values()
                for item in (value if isinstance(value, list) else [value]) if isinstance(item, str))
 
 
