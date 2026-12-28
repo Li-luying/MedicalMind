@@ -1,4 +1,4 @@
-"""自动档只影响新会话中的独立寒暄及明确的低风险科普。"""
+"""低档和自动档只加速新会话中的独立寒暄及明确的低风险科普。"""
 
 import pytest
 
@@ -15,6 +15,8 @@ from mediZJ.swarm.intent_classifier import try_rule_classify
 ])
 def test_auto_standalone_whitelist(question):
     assert _resolve_effort(ChatRequest(question=question, reasoning_effort="auto")) == "none"
+    assert _resolve_effort(ChatRequest(question=question)) == "none"
+    assert _resolve_effort(ChatRequest(question=question, reasoning_effort="low")) == "none"
     rule = try_rule_classify(question)
     assert rule is not None
     assert rule.intent == ("others" if question in {"你好！", "你能做什么？", "谢谢你"} else "medical")
@@ -26,7 +28,8 @@ def test_auto_standalone_whitelist(question):
     "怎么改善睡眠质量，另外帮我看看用药", "高血压患者平时饮食要注意什么？我头晕",
     "孕妇每天应该喝多少水", "如何预防近视以及怎么治疗", "请写一个排序算法", "那我呢？",
 ])
-def test_auto_uncertain_or_personal_stays_high(question):
+def test_uncertain_or_personal_keeps_selected_budget(question):
+    assert _resolve_effort(ChatRequest(question=question)) == "low"
     assert _resolve_effort(ChatRequest(question=question, reasoning_effort="auto")) == "high"
 
 
@@ -38,9 +41,15 @@ def test_auto_uncertain_or_personal_stays_high(question):
 def test_auto_requires_standalone_turn(extra):
     request = ChatRequest(question="怎样改善睡眠质量", reasoning_effort="auto", **extra)
     assert _resolve_effort(request) == "high"
+    assert _resolve_effort(ChatRequest(question=request.question, **extra)) == "low"
 
 
-@pytest.mark.parametrize("effort", [None, "none", "low", "medium", "high", "xhigh"])
-def test_preserves_legacy_default_and_manual_override(effort):
+@pytest.mark.parametrize("effort", ["none", "medium", "high", "xhigh"])
+def test_preserves_fixed_effort(effort):
     for question in ("怎样改善睡眠质量", "我头晕"):
         assert _resolve_effort(ChatRequest(question=question, reasoning_effort=effort)) == effort
+
+
+def test_old_clients_sending_null_get_same_policy_as_omission():
+    for question, expected in (("你好", "none"), ("我头晕", "low")):
+        assert _resolve_effort(ChatRequest(question=question, reasoning_effort=None)) == expected

@@ -5,6 +5,9 @@ from pydantic import BaseModel, Field, model_validator
 from mediZJ.core.llm_client import ReasoningEffort
 
 
+DEFAULT_CHAT_EFFORT: ReasoningEffort = "low"
+
+
 class Citation(BaseModel):
     """知识库引用"""
     index: int
@@ -22,7 +25,7 @@ class ChatRequest(BaseModel):
     """问答请求"""
     question: str
     answer_style: Literal["auto", "concise", "detailed"] = "auto"
-    reasoning_effort: Optional[Literal["auto"] | ReasoningEffort] = None
+    reasoning_effort: Optional[Literal["auto"] | ReasoningEffort] = DEFAULT_CHAT_EFFORT
     session_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
     context: Optional[Dict[str, Any]] = None
     # 用户标识：用于隔离个人健康档案，缺省为 default（单用户兼容行为）

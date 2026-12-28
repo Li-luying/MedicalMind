@@ -21,7 +21,7 @@ from mediZJ.swarm.turn_policy import QUICK_TOPICS, WARNING, urgent_answers, urge
 from mediZJ.api.services.chat_context import ChatContextError, question_with_task
 from mediZJ.api.services.chat_progress import ChatProgress, PUBLIC_EVENTS
 from mediZJ.api.services.image_analyzer import ImageAnalysisError
-from mediZJ.api.models.chat import ChatRequest, ChatResponse, Citation
+from mediZJ.api.models.chat import DEFAULT_CHAT_EFFORT, ChatRequest, ChatResponse, Citation
 from mediZJ.api.services.session_runtime import SessionRuntime
 from mediZJ.core.questionnaire_manager import QuestionnaireManager
 from mediZJ.memory.session_summary import DEFAULT_SESSION_SUMMARY_DIR
@@ -238,15 +238,17 @@ async def _use_adaptive_rag() -> bool:
         return False
 
 
-def _resolve_effort(request: ChatRequest) -> Optional[ReasoningEffort]:
-    """在创建本次会话的协调器前解析自动档。未指定档位的旧客户端沿用服务端配置。"""
-    if request.reasoning_effort != "auto":
-        return request.reasoning_effort
+def _resolve_effort(request: ChatRequest) -> ReasoningEffort:
+    """低档与自动档共用独立简单问题的快速分流，其他请求分别使用低档和高档。"""
+    effort = request.reasoning_effort or DEFAULT_CHAT_EFFORT
+    if effort not in ("auto", "low"):
+        return effort
+    fallback: ReasoningEffort = "high" if effort == "auto" else "low"
     if request.session_id or request.images or request.context:
-        return "high"
+        return fallback
     if is_plain_chat(request.question) or education_topic(request.question) in QUICK_TOPICS:
         return "none"
-    return "high"
+    return fallback
 
 
 def _preload_medical(request: ChatRequest) -> bool:

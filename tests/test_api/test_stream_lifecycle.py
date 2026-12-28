@@ -441,8 +441,14 @@ async def test_per_turn_effort_flows_through_both_endpoints(stream_env, monkeypa
     await chat.chat_non_stream(ChatRequest(question="你好", reasoning_effort="auto"))
     gen = chat.chat_stream(ChatRequest(question="服用布洛芬有哪些注意事项", reasoning_effort="auto"), stream_env)
     assert [json.loads(line) async for line in gen][-1]["event"] == "done"
-    assert received == ["low", "xhigh", "none", "high"]
-    assert ChatRequest(question="默认").reasoning_effort is None
+    await chat.chat_non_stream(ChatRequest(question="新对话"))
+    gen = chat.chat_stream(ChatRequest(question="服用布洛芬有哪些注意事项"), stream_env)
+    assert [json.loads(line) async for line in gen][-1]["event"] == "done"
+    await chat.chat_non_stream(ChatRequest(question="你好"))
+    gen = chat.chat_stream(ChatRequest(question="怎样改善睡眠质量"), stream_env)
+    assert [json.loads(line) async for line in gen][-1]["event"] == "done"
+    assert received == ["low", "xhigh", "none", "high", "low", "low", "none", "none"]
+    assert ChatRequest(question="默认").reasoning_effort == "low"
     for invalid in ("unlimited", "HIGH", 1, [], {"value": "high"}):
         with pytest.raises(ValueError):
             ChatRequest(question="拒绝", reasoning_effort=invalid)

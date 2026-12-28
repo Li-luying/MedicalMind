@@ -28,12 +28,16 @@ _SOURCES = [
 
 
 @pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize(("question", "reason"), [
-    ("服用布洛芬有哪些注意事项", "medication"),
-    ("高血压合并糖尿病，饮食和运动应该注意什么？", "complex"),
-    ("怎样改善睡眠质量", ""),
+@pytest.mark.parametrize(("question", "reason", "preference", "profile"), [
+    ("服用布洛芬有哪些注意事项", "medication", "", None),
+    ("高血压合并糖尿病，饮食和运动应该注意什么？", "complex", "", None),
+    ("怎样改善睡眠质量", "", "", None),
+    ("怎样改善睡眠质量", "", "用户选择详细解释。", None),
+    ("怎样改善睡眠质量", "", "", "既往情况"),
 ])
-async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question, reason, adaptive):
+async def test_stream_memory_and_sources_use_checked_body(
+    monkeypatch, question, reason, preference, profile, adaptive,
+):
     swarm = reason == "complex"
     events = []
     history = []
@@ -57,11 +61,18 @@ async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question,
         {"id": "b", "description": "运动", "assigned_agent": "diagnostic_agent"},
     ]
     lead.assess_and_decompose = AsyncMock(return_value={"subtasks": tasks if swarm else tasks[:1]})
+
+    def get_worker(name):
+        worker = create_worker(name, client)
+        worker.channel_instructions = preference
+        worker.user_context = profile
+        return worker
+
     coordinator = SimpleNamespace(
         review_answers=True,
         llm_client=client,
         lead_agent=lead,
-        get_worker=lambda name: create_worker(name, client),
+        get_worker=get_worker,
         questionnaire_manager=None,
         intent_classifier=SimpleNamespace(classify=AsyncMock(return_value=IntentResult("medical", 1.0, "rule"))),
         short_term_memory=SimpleNamespace(
@@ -78,7 +89,15 @@ async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question,
     )
 
     def build_subgraph(*, on_content_token, **kwargs):
-        assert ("evidence_status" in kwargs["worker"].channel_instructions) == adaptive
+        instructions = kwargs["worker"].channel_instructions
+        assert ("evidence_status" in instructions) == adaptive
+        prompt = kwargs["worker"].get_base_system_prompt_stable()
+        brief = not (reason or preference or profile)
+        assert ("每条一句，避免铺垫" in prompt) == brief
+        assert preference in prompt and kwargs["worker"].user_context == profile
+        if brief:
+            assert "就医" in prompt
+            assert "## 可用 Skills" not in prompt and "<!--followups:" in prompt
 
         async def invoke(state):
             # 如果上层错误地接通高风险草稿的流式通道，这里会立刻泄漏到正文。

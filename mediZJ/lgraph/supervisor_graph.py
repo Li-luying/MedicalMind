@@ -691,11 +691,18 @@ def build_supervisor_graph(
         if review_enabled:
             # 此处已注入主会话上下文，子任务的中间草稿无需写入短期记忆。
             worker.short_term_memory = None
-        if adaptive:
-            worker.channel_instructions += "\n\n" + PromptLoader.render("swarm/adaptive_worker.j2", parallel=False)
         reason = review_reason(state) if review_enabled else ""
         if review_enabled and agent_id == "diagnostic_agent" and not reason:
             reason = "complex"
+        # 只精简网页独立科普的提示，不改变工具权限、手选篇幅、个人资料或医疗复核。
+        worker.brief_education = bool(
+            review_enabled and not temporary and not reason and agent_id == "consultation_agent"
+            and task.get("id") == "rule" and task.get("type") == "education"
+            and not worker.channel_instructions and not worker.user_context
+            and first_turn_education(state) in QUICK_TOPICS
+        )
+        if adaptive:
+            worker.channel_instructions += "\n\n" + PromptLoader.render("swarm/adaptive_worker.j2", parallel=False)
 
         sub_session_id = f"{state['session_id']}:{agent_id}:{task.get('id', 'single')}"
 

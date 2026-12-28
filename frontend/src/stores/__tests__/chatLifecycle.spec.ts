@@ -275,24 +275,24 @@ describe('推理强度按账号保留', () => {
     })
     auth.user = one
     const chat = useChatStore()
-    expect(chat.effort).toBe('auto')
-    chat.effort = 'low'
+    expect(chat.effort).toBe('low')
+    chat.effort = 'auto'
     const send = vi.fn().mockResolvedValue(new Response('{"event":"done","data":{"answer":"OK"}}'))
     vi.stubGlobal('fetch', send)
     await chat.sendMessage('测试')
-    expect(JSON.parse(send.mock.calls[0][1].body).reasoning_effort).toBe('low')
+    expect(JSON.parse(send.mock.calls[0][1].body).reasoning_effort).toBe('auto')
     auth.user = two
     expect(chat.messages).toEqual([])
-    expect(chat.effort).toBe('auto')
+    expect(chat.effort).toBe('low')
     chat.effort = 'none'
     auth.user = one
-    expect(chat.effort).toBe('low')
+    expect(chat.effort).toBe('auto')
     setActivePinia(createPinia())
     useAuthStore().user = two
     expect(useChatStore().effort).toBe('none')
   })
 
-  it('无偏好时显式发送自动档，恢复已保存的高档时不改写存储', async () => {
+  it('无偏好时显式发送低档，恢复已保存的高档时不改写存储', async () => {
     const { useAuthStore } = await import('../auth')
     const auth = useAuthStore()
     const preferences = new Map([
@@ -309,17 +309,17 @@ describe('推理强度按账号保留', () => {
       .mockImplementation(async () => new Response('{"event":"done","data":{"answer":"OK"}}'))
     vi.stubGlobal('fetch', fetch)
     const chat = useChatStore()
-    expect(chat.effort).toBe('auto')
+    expect(chat.effort).toBe('low')
     const account = (id: string) => ({ user_id: id, username: id, role: 'user' as const })
     auth.user = account('new')
     await chat.sendMessage('你好')
-    expect(JSON.parse(fetch.mock.calls[0][1].body).reasoning_effort).toBe('auto')
+    expect(JSON.parse(fetch.mock.calls[0][1].body).reasoning_effort).toBe('low')
     auth.user = account('existing')
     expect(chat.effort).toBe('high')
     await chat.sendMessage('你好')
     expect(JSON.parse(fetch.mock.calls[1][1].body).reasoning_effort).toBe('high')
     auth.user = account('invalid')
-    expect(chat.effort).toBe('auto')
+    expect(chat.effort).toBe('low')
     expect(setItem).not.toHaveBeenCalled()
     auth.user = account('existing')
     chat.effort = 'auto'
@@ -337,7 +337,7 @@ describe('推理强度按账号保留', () => {
     useAuthStore().user = { user_id: 'test', username: 'tester', role: 'user' }
     vi.stubGlobal('localStorage', undefined)
     const chat = useChatStore()
-    expect(chat.effort).toBe('auto')
+    expect(chat.effort).toBe('low')
     chat.effort = 'xhigh'
     expect(chat.effort).toBe('xhigh')
   })

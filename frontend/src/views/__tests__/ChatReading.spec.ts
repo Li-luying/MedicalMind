@@ -255,7 +255,7 @@ describe('问答的阅读和追问', () => {
     auth.user = account('one')
     const chat = useChatStore(pinia)
     chat.answerStyle = 'concise'
-    expect(chat.effort).toBe('auto')
+    expect(chat.effort).toBe('low')
     auth.user = account('two')
     expect(chat.answerStyle).toBe('auto')
     chat.answerStyle = 'detailed'
