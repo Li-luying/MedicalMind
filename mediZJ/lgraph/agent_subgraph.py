@@ -375,6 +375,7 @@ def build_agent_subgraph(
         force_prompt = PromptLoader.render(
             "lgraph/force_answer.j2",
             education=state.get("subtask_type") == "education",
+            compact=getattr(worker, "education_mode", None),
             has_sources=bool(state.get("references")),
         )
         messages.append({"role": "user", "content": force_prompt})

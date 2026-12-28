@@ -295,3 +295,25 @@ async def test_final_stream_failure_does_not_replay_partial_text(partial):
         assert "请" in result["final_answer"] or "重试" in result["final_answer"]
         assert "internal" not in result["final_answer"]
         assert body == []
+
+
+@pytest.mark.parametrize(("mode", "question", "guide"), [
+    ("brief", "怎样改善睡眠质量", "150 字"),
+    ("medication", "服用布洛芬有哪些注意事项", "200 字"),
+    (None, "服用布洛芬有哪些注意事项", None),
+])
+async def test_public_answer_size_does_not_override_safety_or_manual_style(mode, question, guide):
+    worker = _FakeWorker("search_knowledge")
+    worker.education_mode = mode
+    graph = build_agent_subgraph(worker, _make_registry(), max_tool_calls=1)
+    await graph.ainvoke({
+        "question": question, "agent_id": worker.agent_id,
+        "subtask_type": "education", "subtask_id": "rule",
+    })
+    assert len(worker.llm_client.calls) == 1
+    prompt = worker.llm_client.calls[0]["messages"][-1]["content"]
+    assert "禁忌" in prompt and "危险信号" in prompt and "不编造引用" in prompt
+    if guide:
+        assert guide in prompt
+    else:
+        assert "150 字" not in prompt and "200 字" not in prompt

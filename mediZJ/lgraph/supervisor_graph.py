@@ -695,12 +695,17 @@ def build_supervisor_graph(
         if review_enabled and agent_id == "diagnostic_agent" and not reason:
             reason = "complex"
         # 只精简网页独立科普的提示，不改变工具权限、手选篇幅、个人资料或医疗复核。
-        worker.brief_education = bool(
-            review_enabled and not temporary and not reason and agent_id == "consultation_agent"
+        worker.education_mode = None
+        if (
+            review_enabled and agent_id == "consultation_agent"
             and task.get("id") == "rule" and task.get("type") == "education"
             and not worker.channel_instructions and not worker.user_context
-            and first_turn_education(state) in QUICK_TOPICS
-        )
+        ):
+            topic = first_turn_education(state)
+            if not reason and topic in QUICK_TOPICS:
+                worker.education_mode = "brief"
+            elif reason == "medication" and topic == "medication":
+                worker.education_mode = "medication"
         if adaptive:
             worker.channel_instructions += "\n\n" + PromptLoader.render("swarm/adaptive_worker.j2", parallel=False)
 

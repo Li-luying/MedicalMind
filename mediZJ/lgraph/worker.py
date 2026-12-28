@@ -9,7 +9,7 @@ Worker 不再是独立 Agent 类，而是承载 AgentSubGraph 执行所需配置
 系统提示词、用户输入格式化、结果后处理、LLM 参数均保持原样。
 """
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Literal, Optional
 from loguru import logger
 
 from mediZJ.core.llm_client import LLMClient
@@ -74,7 +74,7 @@ class Worker:
         self.default_skill = default_skill
         self.allowed_skills: Optional[frozenset[str]] = None
         self.channel_instructions = ""
-        self.brief_education = False
+        self.education_mode: Optional[Literal["brief", "medication"]] = None
         self.config = {
             "temperature": 0.7,
             "max_iterations": 5,
@@ -109,7 +109,9 @@ class Worker:
 
     def get_base_system_prompt_stable(self) -> str:
         """系统提示词 + Skill 目录（KV cache 前缀稳定部分）"""
-        if self.brief_education:
+        if self.education_mode == "medication":
+            return PromptLoader.load("agents/medication_education.j2") + self.channel_instructions
+        if self.education_mode == "brief":
             # 独立科普已经确定唯一工具，作答时无须再传技能目录、选工具步骤及完整问诊模板。
             return PromptLoader.load("agents/quick_education.j2") + self.channel_instructions
         base = PromptLoader.load(self._system_prompt_template)

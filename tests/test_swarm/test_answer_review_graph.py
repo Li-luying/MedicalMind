@@ -30,6 +30,9 @@ _SOURCES = [
 @pytest.mark.parametrize("adaptive", [False, True])
 @pytest.mark.parametrize(("question", "reason", "preference", "profile"), [
     ("服用布洛芬有哪些注意事项", "medication", "", None),
+    ("服用对乙酰氨基酚有哪些注意事项？", "medication", "", None),
+    ("服用布洛芬有哪些注意事项", "medication", "用户选择详细解释。", None),
+    ("服用布洛芬有哪些注意事项", "medication", "", "有个人档案"),
     ("高血压合并糖尿病，饮食和运动应该注意什么？", "complex", "", None),
     ("怎样改善睡眠质量", "", "", None),
     ("怎样改善睡眠质量", "", "用户选择详细解释。", None),
@@ -95,6 +98,11 @@ async def test_stream_memory_and_sources_use_checked_body(
         brief = not (reason or preference or profile)
         assert ("每条一句，避免铺垫" in prompt) == brief
         assert preference in prompt and kwargs["worker"].user_context == profile
+        medication = reason == "medication" and not (preference or profile)
+        assert ("用药科普助手" in prompt) == medication
+        if medication:
+            assert "具体剂量" in prompt and "立即就医" in prompt
+            assert "原文直接依据" in prompt and "## 可用 Skills" not in prompt
         if brief:
             assert "就医" in prompt
             assert "## 可用 Skills" not in prompt and "<!--followups:" in prompt
