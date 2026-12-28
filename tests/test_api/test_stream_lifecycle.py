@@ -438,8 +438,41 @@ async def test_per_turn_effort_flows_through_both_endpoints(stream_env, monkeypa
     rows = [json.loads(line) async for line in gen]
     assert rows[-1]["data"]["answer"] == "完整回答"
     assert "trace_id" not in str(rows) and "total_tokens" not in str(rows)
-    assert received == ["low", "xhigh"]
+    await chat.chat_non_stream(ChatRequest(question="你好", reasoning_effort="auto"))
+    gen = chat.chat_stream(ChatRequest(question="服用布洛芬有哪些注意事项", reasoning_effort="auto"), stream_env)
+    assert [json.loads(line) async for line in gen][-1]["event"] == "done"
+    assert received == ["low", "xhigh", "none", "high"]
     assert ChatRequest(question="默认").reasoning_effort is None
     for invalid in ("unlimited", "HIGH", 1, [], {"value": "high"}):
         with pytest.raises(ValueError):
             ChatRequest(question="拒绝", reasoning_effort=invalid)
+
+
+@pytest.mark.parametrize("initial", [True, False])
+async def test_urgent_alert_precedes_long_work_or_questionnaire_resume(stream_env, initial):
+    from mediZJ.api.services.chat_progress import public_replay
+    from mediZJ.swarm.turn_policy import WARNING
+
+    sid = "urgent-entry" if initial else "urgent-followup"
+    request = ChatRequest(question="现在胸痛" if initial else "我的问题", session_id=sid, user_id="fixture")
+    gen = chat.chat_stream(request, stream_env)
+    try:
+        rows = [json.loads(await anext(gen))]
+        if initial:
+            rows.append(json.loads(await anext(gen)))
+            assert rows[-1] == {"event": "immediate_warning", "data": {"message": WARNING}}
+        item = json.loads(await anext(gen))
+        assert item["event"] == "agent_questionnaire"
+        rows.append(item)
+        req = AnswerRequest(session_id=sid, questionnaire_id="form-one", answers={"q0": "胸痛"})
+        assert (await submit_answer(req, {"user_id": "fixture"})).success
+        rows.extend([json.loads(line) async for line in gen])
+        events = [row["event"] for row in rows]
+        assert events.count("immediate_warning") == 1
+        assert events.index("immediate_warning") < events.index("agent_content_delta")
+        assert public_replay([{"event": "immediate_warning", "data": {"message": "private"}}]) == [
+            {"event": "immediate_warning", "data": {"message": WARNING}}
+        ]
+    finally:
+        await gen.aclose()
+    assert_released(sid)

@@ -64,6 +64,7 @@ class SupervisorState(TypedDict, total=False):
     skip_long_term_retrieval: bool  # 是否跳过 Mem0 长期记忆检索
     chat_mode: bool                 # others 意图时直接聊天回应，跳过任务分解
 
+    general_education: bool          # 分流提出的科普候选，独立于已核验结果
     direct_consultation: bool       # 澄清模型明确建议单项健康咨询
 
     # === 任务分解 ===

@@ -22,10 +22,9 @@ from langgraph.graph.state import CompiledStateGraph
 from langchain_core.messages import convert_to_openai_messages
 
 from mediZJ.lgraph.agent_state import AgentState
-from mediZJ.lgraph.tool_registry import ToolRegistry
+from mediZJ.lgraph.tool_registry import ToolRegistry, default_skill_prompt, is_education_lookup
 from mediZJ.lgraph.tool_executor import make_tool_execution_node, _extract_tool_calls
 from mediZJ.core.llm_client import LLMResponse, ToolCall
-from mediZJ.swarm.intent_classifier import education_topic
 from mediZJ.core.prompt_loader import PromptLoader
 from mediZJ.core.stream_token_router import FINAL_MARKER, StreamTokenRouter, strip_final_marker
 
@@ -85,19 +84,12 @@ def build_agent_subgraph(
 
         # 默认 Skill 预激活：把指令正文放进前缀，首轮 LLM 即可见其工具，
         # 省掉一次纯 activate_skill 的 LLM 往返。
-        default_skill = getattr(worker, "default_skill", None)
-        if not isinstance(default_skill, str) or not default_skill:
-            default_skill = None
-        skill_instructions = (
-            tool_registry.get_skill_instructions(default_skill) if default_skill else None
-        )
-        if isinstance(skill_instructions, str) and skill_instructions:
+        default_skill, skill_instructions = default_skill_prompt(tool_registry, worker)
+        if skill_instructions:
             messages.append({
                 "role": "system",
                 "content": f"## 技能说明：{default_skill}\n{skill_instructions}",
             })
-        else:
-            default_skill = None
 
         # 用户档案
         user_context = worker.user_context
@@ -209,11 +201,7 @@ def build_agent_subgraph(
         # 完成权限、计数、异常和引用处理，不再为选择同一工具等一次模型。
         direct_lookup = (
             iteration == 1 and max_tool_calls == 1
-            and state.get("agent_id") == "consultation_agent"
-            and state.get("subtask_id") == "rule"
-            and state.get("subtask_type") == "education"
-            and not state.get("recent_history") and not state.get("collected_info")
-            and education_topic(state.get("question", ""))
+            and is_education_lookup(state)
             and tool_registry.is_visible("search_knowledge", active_skill, state.get("agent_id"))
         )
         started_at = time.monotonic()
@@ -380,7 +368,11 @@ def build_agent_subgraph(
         usage = dict(state.get("usage", {}))
 
         # 添加强制总结提示
-        force_prompt = PromptLoader.render("lgraph/force_answer.j2")
+        force_prompt = PromptLoader.render(
+            "lgraph/force_answer.j2",
+            education=state.get("subtask_type") == "education",
+            has_sources=bool(state.get("references")),
+        )
         messages.append({"role": "user", "content": force_prompt})
 
         # 最后一轮已经禁用了工具，正文不再需要等待工具选择结果。

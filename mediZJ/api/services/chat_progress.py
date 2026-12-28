@@ -2,6 +2,7 @@
 from typing import Any, Optional
 
 from mediZJ.swarm.intent_classifier import EDUCATION_TOPICS
+from mediZJ.swarm.turn_policy import WARNING
 
 # 用户端只需要回答、问卷和健康任务事件。内部推理原文、工具入参、
 # 跟踪信息和并行分支的草稿都不进入用户端的流。
@@ -16,7 +17,7 @@ _WORK = {
 }
 _TOPICS = EDUCATION_TOPICS | {"advice"}
 _STAGES = _TOPICS | set(_WORK.values()) | {
-    "image", "analyze", "medical", "chat", "clarify", "confirmed", "decompose", "followup",
+    "verify", "safety", "image", "analyze", "medical", "chat", "clarify", "confirmed", "decompose", "followup",
     "search", "searched", "unavailable", "compose", "synthesize",
 }
 
@@ -80,6 +81,9 @@ def public_replay(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     result = []
     for item in events:
         if not isinstance(item, dict) or not isinstance(item.get("data"), dict):
+            continue
+        if item.get("event") == "immediate_warning":
+            result.append({"event": "immediate_warning", "data": {"message": WARNING}})
             continue
         step = tracker.observe(item.get("event", ""), item["data"])
         if step:

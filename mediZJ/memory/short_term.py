@@ -640,6 +640,13 @@ class ShortTermMemory:
 
     # ===== 会话恢复 =====
 
+    async def has_working_messages(self, session_id: str) -> bool:
+        """在加载整段 SQLite 历史前检查热会话。缺失时仍由恢复写入原子复检。"""
+        if self.storage_type == "redis" and self.redis_client:
+            return bool(await asyncio.to_thread(self.redis_client.exists, self._wm_key(session_id)))
+        history = self.get_session(session_id)
+        return bool(history and history.messages)
+
     async def restore_session(
             self,
             session_id: str,

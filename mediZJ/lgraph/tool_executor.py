@@ -15,7 +15,7 @@ from typing import Dict, Any, List, Optional, Callable
 from loguru import logger
 
 from mediZJ.lgraph.agent_state import AgentState
-from mediZJ.lgraph.tool_registry import ToolRegistry
+from mediZJ.lgraph.tool_registry import ToolRegistry, is_education_lookup
 
 # 约束验证（可选）
 try:
@@ -37,6 +37,31 @@ except ImportError:
 
 # 不消耗 Worker 工具调用配额的系统交互工具（激活技能 / 前端问卷）
 _NON_COUNTED_TOOLS = frozenset({"activate_skill"})
+
+
+def _model_tool_result(name: str, result: Any) -> Any:
+    """仅压缩发给模型的知识库载荷。完整引用仍由事件、会话和界面使用。"""
+    if name != "search_knowledge" or not isinstance(result, dict):
+        return result
+    answer, refs = result.get("answer"), result.get("references")
+    if not isinstance(answer, str) or not answer or not isinstance(refs, list):
+        return result
+
+    def compact(ref: Any) -> Any:
+        if not isinstance(ref, dict):
+            return ref
+        content = ref.get("content")
+        if not isinstance(content, str) or not content or content not in answer:
+            return ref
+        metadata = ref.copy()
+        del metadata["content"]
+        snippet = ref.get("snippet")
+        if isinstance(snippet, str) and content.startswith(snippet.removesuffix("...")):
+            del metadata["snippet"]
+        return metadata
+
+    return {**result, "references": [compact(ref) for ref in refs]}
+
 
 class _ToolCall:
     """LLM 返回的单个工具调用"""
@@ -165,7 +190,15 @@ def make_tool_execution_node(
                     tool_call_count += 1
                 try:
                     with (traced_span(SpanType.TOOL, name=tc.name) if TRACE_AVAILABLE else nullcontext()):
-                        result = await tool_registry.execute(tc.name, **tc.arguments)
+                        if (
+                            isinstance(tool_registry, ToolRegistry)
+                            and tc.id == "call_knowledge" and tc.name == "search_knowledge"
+                            and limit == 1 and is_education_lookup(state)
+                            and tc.arguments == {"query": state.get("question")}
+                        ):
+                            result = await tool_registry.execute_education(state["question"])
+                        else:
+                            result = await tool_registry.execute(tc.name, **tc.arguments)
                 except Exception as exc:
                     logger.error("工具执行异常 [{}] ({})", tc.name, type(exc).__name__)
                     result = {"success": False, "error": "工具执行失败", "tool": tc.name}
@@ -220,13 +253,17 @@ def make_tool_execution_node(
                 "role": "tool",
                 "tool_call_id": tc.id,
                 "name": tc.name,
-                "content": json.dumps(result, ensure_ascii=False, default=str),
+                "content": json.dumps(_model_tool_result(tc.name, result), ensure_ascii=False, default=str),
             })
 
         # 整理引用列表
-        reference_list = sorted(collected_refs.values(), key=lambda r: r.get("index", 0))
-        for new_idx, ref in enumerate(reference_list, 1):
-            ref["index"] = new_idx
+        # 已有编号与工具正文一一对应，去重后也不能擅自填补空号或修改原始结果。
+        reference_list = list(collected_refs.values())
+        indexes = [ref.get("index") for ref in reference_list]
+        if all(type(i) is int and i > 0 for i in indexes) and len(set(indexes)) == len(indexes):
+            reference_list.sort(key=lambda ref: ref["index"])
+        else:
+            reference_list = [dict(ref, index=i) for i, ref in enumerate(reference_list, 1)]
 
         return {
             "messages": tool_results,

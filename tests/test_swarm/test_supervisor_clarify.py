@@ -455,7 +455,7 @@ class TestClarifyShortCircuit:
                                        hitl_enabled=True)
 
         result = await graph.ainvoke(
-            {"question": "想吃点药缓解可以吃点什么", "session_id": "s-shortcut"},
+            {"question": "那需要忌口吗", "session_id": "s-shortcut"},
             {"configurable": {"thread_id": "s-shortcut"}},
         )
 
@@ -582,3 +582,33 @@ async def test_standalone_education_avoids_only_unneeded_calls(question, reply, 
     assert coordinator.lead_agent.assess_and_decompose.await_count == int(decompose)
     assert coordinator.long_term_memory.search_similar_sessions.await_count == int(clarify)
     assert result["skip_long_term_retrieval"] is (not clarify)
+
+
+@pytest.mark.parametrize(("previous", "question"), [
+    ("你好", "现在胃疼怎么办"), ("胃疼", "今天又出现头疼"), ("我发烧了", "想吃点药缓解可以吃点什么"),
+    ("我今天头疼", "孩子咳嗽怎么办"),
+])
+async def test_high_confidence_does_not_skip_clarification_for_changed_topic(previous, question):
+    from mediZJ.lgraph.supervisor_graph import build_supervisor_graph
+
+    coordinator = TestClarifyShortCircuit()._coordinator(0.98, [{"role": "user", "content": previous}])
+    graph = build_supervisor_graph(coordinator, tool_registry=MagicMock(), hitl_enabled=True)
+    result = await graph.ainvoke(
+        {"question": question, "session_id": "changed"}, {"configurable": {"thread_id": "changed"}},
+    )
+    assert "__interrupt__" in result
+
+
+async def test_red_flag_on_resume_does_not_start_another_form():
+    from langgraph.types import Command
+    from mediZJ.lgraph.supervisor_graph import build_supervisor_graph
+
+    coordinator = _make_coordinator(MagicMock(), [_questionnaire_response(), _questionnaire_response()])
+    graph = build_supervisor_graph(coordinator, tool_registry=MagicMock(), hitl_enabled=True)
+    config = {"configurable": {"thread_id": "risk"}}
+    initial = await graph.ainvoke({"question": "我头痛", "session_id": "risk"}, config)
+    assert "__interrupt__" in initial
+    result = await graph.ainvoke(Command(resume={"q0": "突然胸痛"}), config)
+    assert "__interrupt__" not in result
+    assert "突然胸痛" in result["collected_info"]
+    coordinator.lead_agent.llm_client.chat_with_tools.assert_awaited_once()

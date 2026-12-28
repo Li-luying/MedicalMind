@@ -27,6 +27,7 @@ from pymilvus import (
     AnnSearchRequest, RRFRanker,
     Function, FunctionType,
 )
+from mediZJ.core.education_search import EducationSearchCache, index_revision, invalidate_index, public_query
 from mediZJ.knowledge.entity_index import MedicalEntityIndex
 from mediZJ.knowledge.passage_relevance import ENTITY_BONUS, RRF_K, verify_passages
 from mediZJ.memory.embedding import load_embedding_model
@@ -293,6 +294,8 @@ class MedicalKnowledgeBase:
         return rows
 
     def _insert_rows(self, rows: List[Dict[str, Any]]) -> List[int]:
+        # 新增和替换文档共用此路径，调用方已持有 _client_lock。
+        self._invalidate_search_cache()
         result = self.milvus_client.insert(self.collection_name, rows)
         ids = list(result.get("ids", []))
         try:
@@ -304,6 +307,10 @@ class MedicalKnowledgeBase:
                 self.milvus_client.delete(collection_name=self.collection_name, ids=ids)
             raise
         return ids
+
+    def _invalidate_search_cache(self) -> None:
+        invalidate_index()
+        self._education_cache = EducationSearchCache()
 
     @_serialized
     def add_unique_document(self, doc: Dict[str, Any]) -> int:
@@ -420,6 +427,15 @@ class MedicalKnowledgeBase:
         threshold = (
             _DEFAULT_MIN_RELEVANCE if min_relevance is None else min_relevance
         )
+        # 与查询共用 _serialized 读写锁。同问并发时，后续请求只读取首个请求的结果。
+        cache_key = None
+        if query and public_query.get() == query:
+            if not hasattr(self, "_education_cache"):
+                self._education_cache = EducationSearchCache()
+            cache_key = (index_revision(), self.collection_name, query, top_k, filter_type, threshold)
+            cached = self._education_cache.get(cache_key)
+            if cached is not None:
+                return cached
         logger.debug(
             f"Hybrid search: query_length={len(query)} top_k={top_k} "
             f"filter_type={filter_type} min_relevance={threshold}"
@@ -523,6 +539,8 @@ class MedicalKnowledgeBase:
                 t.tool_attrs.success = len(top_docs) > 0
 
             logger.debug(f"Found {len(top_docs)} unique documents")
+            if cache_key is not None:
+                self._education_cache.put(cache_key, top_docs)
             return top_docs
 
     # ------------------------------------------------------------------
@@ -532,10 +550,12 @@ class MedicalKnowledgeBase:
     @_serialized
     def delete_collection(self):
         """删除并重建 collection（用于重建）"""
+        self._invalidate_search_cache()
         if self.milvus_client.has_collection(self.collection_name):
             self.milvus_client.drop_collection(self.collection_name)
             logger.info(f"Deleted collection: {self.collection_name}")
         self._create_collection()
+        self.entity_index = MedicalEntityIndex()
 
     @_serialized
     def is_ready(self) -> bool:
@@ -658,6 +678,7 @@ class MedicalKnowledgeBase:
 
         filter_expr = f'doc_id == {json.dumps(doc_id, ensure_ascii=False)}'
         try:
+            self._invalidate_search_cache()
             self.milvus_client.delete(
                 collection_name=self.collection_name,
                 filter=filter_expr,

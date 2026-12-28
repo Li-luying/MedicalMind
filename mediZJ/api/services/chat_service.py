@@ -14,7 +14,9 @@ from starlette.requests import Request as StarletteRequest
 
 from mediZJ.swarm.swarm_coordinator import SwarmCoordinator, split_marker_stream
 from mediZJ.swarm.events import Event
-from mediZJ.swarm.intent_classifier import try_rule_classify
+from mediZJ.swarm.intent_classifier import education_topic, is_plain_chat, try_rule_classify
+from mediZJ.core.llm_client import ReasoningEffort
+from mediZJ.swarm.turn_policy import QUICK_TOPICS, WARNING, urgent_answers, urgent_input
 from mediZJ.api.services.chat_context import ChatContextError, question_with_task
 from mediZJ.api.services.chat_progress import ChatProgress, PUBLIC_EVENTS
 from mediZJ.api.services.image_analyzer import ImageAnalysisError
@@ -103,11 +105,14 @@ async def _restore_short_term(session_id: str, user_id: str) -> None:
     从权威源 SQLite 重建完整消息历史，供 _retrieve_memories 节点消费。
     """
     from mediZJ.memory.short_term import ShortTermMemory
+    memory = ShortTermMemory()
+    if await memory.has_working_messages(session_id):
+        return
     messages = await asyncio.to_thread(
         _session_db.get_recent_turns, session_id, user_id or "default", None
     )
     if messages:
-        await ShortTermMemory().restore_session(session_id, messages)
+        await memory.restore_session(session_id, messages)
 
 
 def _cleanup_one(session_id: str):
@@ -223,8 +228,22 @@ async def chat_non_stream(request: ChatRequest) -> ChatResponse:
         ) from None
 
 
+def _resolve_effort(request: ChatRequest) -> Optional[ReasoningEffort]:
+    """在创建本次会话的协调器前解析自动档。未指定档位的旧客户端沿用服务端配置。"""
+    if request.reasoning_effort != "auto":
+        return request.reasoning_effort
+    if request.session_id or request.images or request.context:
+        return "high"
+    if is_plain_chat(request.question) or education_topic(request.question) in QUICK_TOPICS:
+        return "none"
+    return "high"
+
+
 def _preload_medical(request: ChatRequest) -> bool:
     """确定是医疗输入时可并行预取。开放问题等分流结果，非医疗问题不查经验。"""
+    # 独立科普的经验读取移到检索预取之后，两者并发执行。
+    if not request.session_id and not request.context and not request.images and education_topic(request.question):
+        return False
     rule = try_rule_classify(request.question)
     context = request.context or {}
     return bool(
@@ -240,6 +259,11 @@ def _read_experiences(request: ChatRequest) -> Dict[str, Any]:
 
 async def _prepare_context(request: ChatRequest, session_id: str) -> Dict[str, Any]:
     context = dict(request.context or {})
+    # 新会话的 ID 由服务端刚生成，无需回填。续聊已在会话锁内复核用户归属。
+    if not request.session_id:
+        if _preload_medical(request):
+            context.update(await asyncio.to_thread(_read_experiences, request))
+        return context
     restore = _restore_short_term(session_id, request.user_id or "default")
     if not _preload_medical(request):
         await restore
@@ -274,7 +298,9 @@ async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> Chat
     coordinator = SwarmCoordinator(
         questionnaire_manager=manager,
         defer_medical=True,
-        reasoning_effort=request.reasoning_effort,
+        reasoning_effort=_resolve_effort(request),
+        answer_style=request.answer_style,
+        review_answers=True,
         experience_reader=None if _preload_medical(request) else lambda: _read_experiences(request),
         user_id=request.user_id
     )
@@ -387,6 +413,12 @@ async def _chat_stream_impl(
     # 收集所有事件用于持久化
     collected_events: List[Dict[str, Any]] = [{"event": "start", "data": start_event}]
 
+    warned = urgent_input(chat_req.question)
+    if warned:
+        warning = {"message": WARNING}
+        yield _json_line("immediate_warning", warning)
+        collected_events.append({"event": "immediate_warning", "data": warning})
+
     # 1.5 创建会话的问卷管理器
     manager = get_manager(session_id)
 
@@ -432,7 +464,9 @@ async def _chat_stream_impl(
         event_callback=lambda event: bridge.queue.put_nowait(event),
         questionnaire_manager=manager,
         defer_medical=True,
-        reasoning_effort=chat_req.reasoning_effort,
+        reasoning_effort=_resolve_effort(chat_req),
+        answer_style=chat_req.answer_style,
+        review_answers=True,
         experience_reader=None if _preload_medical(chat_req) else lambda: _read_experiences(chat_req),
         user_id=chat_req.user_id
     )
@@ -574,7 +608,7 @@ async def _chat_stream_impl(
                     return
                 if _think_buf:
                     _flush_think_buffer(force=True)
-                if first_token_time_ms is None:
+                if first_token_time_ms is None and token.strip():
                     first_token_time_ms = _elapsed_ms()
                 evt_dict = event.to_dict()
                 evt_dict["data"]["token"] = token
@@ -706,6 +740,11 @@ async def _chat_stream_impl(
                 answer_task.cancel()
                 await asyncio.gather(answer_task, return_exceptions=True)
         clarify_wait_seconds += _time.monotonic() - wait_started
+        if not warned and urgent_answers(answers):
+            warned = True
+            warning = {"message": WARNING}
+            yield _json_line("immediate_warning", warning)
+            collected_events.append({"event": "immediate_warning", "data": warning})
         process_task = asyncio.create_task(_run_pipeline(resume=answers))
 
     clear_answer_queue(session_id)
@@ -956,14 +995,12 @@ def _persist_session_turn(
 
     # 索引到 Milvus（每次更新摘要，用于语义搜索）
     try:
-        session_data = _session_db.get_session(
+        session_data = _session_db.get_index_metadata(
             session_id,
             request.user_id or "default",
         )
         if session_data:
-            messages = session_data.get("messages", [])
-            user_msgs = [m for m in messages if m["role"] == "user"]
-            first_q = user_msgs[0]["content"][:100] if user_msgs else ""
+            first_q = (session_data.get("first_question") or "")[:100]
             turn_count = session_data.get("turn_count", 0)
             summary = (
                 f"会话共 {turn_count} 轮。首问：{first_q}"

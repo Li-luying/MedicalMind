@@ -22,6 +22,12 @@ from loguru import logger
 from mediZJ.core import LLMClient
 from mediZJ.core.llm_client import ReasoningEffort
 from mediZJ.core.prompt_loader import PromptLoader
+from mediZJ.swarm.citations import (
+    CITATION_RE as CITATION_RE,
+    filter_used_citations as filter_used_citations,
+    normalize_citations as normalize_citations,
+    used_citation_indexes as used_citation_indexes,
+)
 from mediZJ.swarm.lead_agent import LeadAgent
 from mediZJ.swarm.intent_classifier import IntentClassifier
 from mediZJ.lgraph.worker import create_worker, Worker
@@ -129,33 +135,6 @@ def split_marker_stream(buffer: str) -> tuple:
     return buffer, ""
 
 
-# 正文中的引用标注：[1]、[1,2]、[1，2]（与前端 useMarkdown.ts 的写法保持一致，区间 [1-3] 暂不支持）
-CITATION_RE = re.compile(r"\[(\d+(?:\s*[,，]\s*\d+)*)\]")
-
-
-def used_citation_indexes(text: str) -> set:
-    """正文中实际出现的引用编号集合"""
-    used = set()
-    for match in CITATION_RE.finditer(text or ""):
-        for part in re.split(r"[,，]", match.group(1)):
-            part = part.strip()
-            if part.isdigit():
-                used.add(int(part))
-    return used
-
-
-def filter_used_citations(text: str, citations: List[Dict]) -> List[Dict]:
-    """只保留正文里真正引用过的 citation
-
-    编号保持原值不重排——正文里的 [3] 不能因为 [1][2] 未被引用就变成 [1]。
-    模型完全没标注引用时返回空列表，调用方据此不追加参考资料章节。
-    """
-    if not citations:
-        return []
-    used = used_citation_indexes(text)
-    return [c for c in citations if c.get("index") in used]
-
-
 # LangGraph 依赖
 try:
     from mediZJ.lgraph.tool_registry import ToolRegistry
@@ -191,12 +170,19 @@ class SwarmCoordinator:
         *,
         defer_medical: bool = False,
         reasoning_effort: Optional[ReasoningEffort] = None,
+        answer_style: str = "auto",
+        review_answers: bool = False,
         experience_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         temporary_history: Optional[tuple[dict[str, str], ...]] = None,
     ):
         base_client = llm_client or LLMClient()
         self.llm_client = (
             base_client.with_reasoning_effort(reasoning_effort) if reasoning_effort else base_client
+        )
+        self.review_answers = review_answers
+        self.answer_instructions = (
+            "\n\n" + PromptLoader.render("swarm/answer_style.j2", style=answer_style)
+            if answer_style in ("concise", "detailed") else ""
         )
         self.event_callback = event_callback
         self.questionnaire_manager = questionnaire_manager
@@ -216,7 +202,9 @@ class SwarmCoordinator:
             self.short_term_memory = ShortTermMemory(llm_client=base_client)
         else:
             self.lead_agent.channel_instructions = "\n\n" + PromptLoader.load("swarm/qq_consultation.j2")
+        self.lead_agent.answer_instructions = self.answer_instructions
         self.intent_classifier = IntentClassifier(llm_client=self.llm_client)
+        self.intent_classifier.answer_instructions = self.answer_instructions
         self._workers: Dict[str, Worker] = {}
         self._tool_registry: Optional["ToolRegistry"] = ToolRegistry() if _LANGGRAPH_AVAILABLE else None
         if not defer_medical:
@@ -249,6 +237,7 @@ class SwarmCoordinator:
         # 注意：LeadAgent 不继承 Worker，没有 short_term_memory 属性，不需要注入
         personal_text = self.personal_profile.to_text()
         for worker in self._workers.values():
+            worker.channel_instructions += self.answer_instructions
             worker.short_term_memory = self.short_term_memory
             if personal_text != "暂无":
                 worker.user_context = personal_text

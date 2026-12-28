@@ -11,8 +11,9 @@ SupervisorGraph — 替代 SwarmCoordinator.process() 的 LangGraph 主图
 """
 import asyncio
 from copy import copy
+import math
+import os
 import time
-import re
 import uuid
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Callable
@@ -25,10 +26,13 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from mediZJ.lgraph.supervisor_state import SupervisorState, WorkerInput
 from mediZJ.lgraph.agent_subgraph import build_agent_subgraph
-from mediZJ.lgraph.tool_registry import ToolRegistry
+from mediZJ.lgraph.tool_registry import ToolRegistry, prefetch_education
+from mediZJ.swarm.turn_policy import QUICK_TOPICS, clear_followup, urgent_answers, urgent_input, review_reason
+from mediZJ.swarm.citations import normalize_citations
+from mediZJ.swarm.answer_review import review_answer
 from mediZJ.lgraph.decompose_rules import confirmed_consultation, first_turn_education, try_rule_decompose
 from mediZJ.swarm.events import Event, EventType
-from mediZJ.swarm.intent_classifier import IntentClassifier, try_rule_classify
+from mediZJ.swarm.intent_classifier import IntentClassifier, is_plain_chat, try_rule_classify
 from mediZJ.swarm.lead_agent import _QUESTION_TOOL_SCHEMA
 
 # Trace
@@ -38,6 +42,15 @@ try:
     TRACE_AVAILABLE = True
 except ImportError:
     TRACE_AVAILABLE = False
+
+
+def _memory_budget_seconds() -> float:
+    """只限制交互时对可选的相似案例的等待，零表示本轮不检索。"""
+    try:
+        value = float(os.getenv("MEM0_CHAT_TIMEOUT_SECONDS", "1.5"))
+    except ValueError:
+        return 1.5
+    return max(0.0, value) if math.isfinite(value) else 1.5
 
 
 async def retrieve_memories_with_intent_gate(
@@ -55,15 +68,25 @@ async def retrieve_memories_with_intent_gate(
     # 仅澄清与分解使用 similar_memories，直达咨询时不等待无消费者的远程检索。
     skip = intent == "others"
     if state is not None:
+        # 唯一历史若只是一次独立寒暄，首个白名单科普问题仍可直接检索。
+        # 只精简此次模型上下文，不改用户会话或手动推理档位。
+        if (len(recent_history) == 2 and all(isinstance(m, dict) for m in recent_history)
+                and recent_history[0].get("role") == "user" and recent_history[1].get("role") == "assistant"
+                and not any(m.get("images") for m in recent_history)
+                and is_plain_chat(recent_history[0].get("content") or "")
+                and first_turn_education({**state, "recent_history": []}) in QUICK_TOPICS):
+            recent_history = []
         current = {**state, "recent_history": recent_history}
-        skip = skip or bool(first_turn_education(current)) or (
+        skip = skip or urgent_input(question) or bool(first_turn_education(current)) or _semantic_education(current) or (
             _clear_followup(current) and try_rule_decompose(current) is not None
         )
     similar_memories: List[Dict[str, Any]] = []
+    budget = _memory_budget_seconds()
+    skip = skip or budget == 0
     if not skip:
         try:
             similar_memories = await coordinator.long_term_memory.search_similar_sessions(
-                query=question, limit=3,
+                query=question, limit=3, timeout_seconds=budget,
             )
         except Exception as exc:
             logger.warning("长期记忆检索失败 ({})", type(exc).__name__)
@@ -75,14 +98,15 @@ async def retrieve_memories_with_intent_gate(
     }
 
 
+def _semantic_education(state: Dict[str, Any]) -> bool:
+    # 模型信号不能自行授权快速档、跳过知识核对或把自由文本放入公共缓存。
+    return bool(state.get("general_education") and not review_reason(state)
+                and confirmed_consultation(state, "单项科普"))
+
+
 def _clear_followup(state: Dict[str, Any]) -> bool:
     """同一判定用于澄清与检索，避免因提前跳过检索而丢失后续需要的上下文。"""
-    return (
-        state.get("clarify_round", 0) == 0
-        and state.get("intent") == "medical"
-        and (state.get("intent_source") == "rule" or state.get("intent_confidence", 0.0) >= 0.95)
-        and bool(state.get("recent_history"))
-    )
+    return clear_followup(state)
 
 
 async def classify_intent(
@@ -110,6 +134,7 @@ async def classify_intent(
         # others 意图：直接聊天回应，跳过任务分解
         "chat_mode": result.skip_long_term,
         "chat_reply_text": result.reply if result.skip_long_term else "",
+        "general_education": getattr(result, "general_education", False) is True,
     }
 
 
@@ -144,6 +169,26 @@ def build_supervisor_graph(
     # 临时医疗会话由服务端先行分流。空元组也代表完全隔离的第一轮。
     temporary_history = getattr(coordinator, "temporary_history", None)
     temporary = isinstance(temporary_history, tuple)
+
+    review_enabled = getattr(coordinator, "review_answers", False) is True and not temporary
+
+    async def finalize_body(state, answer, refs, usage, reason, agent_id):
+        # 先复核，再产生可见正文、摘要与历史。用户不会先收到高风险草稿。
+        if not review_enabled:
+            return normalize_citations(answer, refs), True
+        if reason and event_callback:
+            event_callback(Event(
+                type=EventType.THINKING_PROGRESS, source_agent=agent_id, data={"stage": "verify"},
+            ))
+        checked, keep_followups = await review_answer(
+            coordinator.llm_client, state, reason, answer, refs, usage,
+        )
+        if reason and event_callback:
+            event_callback(Event(
+                type=EventType.AGENT_CONTENT_DELTA, source_agent=agent_id,
+                data={"token": checked, "is_final": True},
+            ))
+        return checked, keep_followups
 
     def _get_worker_by_id(agent_id: str):
         return coordinator.get_worker(agent_id)
@@ -186,7 +231,7 @@ def build_supervisor_graph(
                 "intent_confidence": 0.9, "intent_reason": "临时问诊",
                 "skip_long_term_retrieval": True, "chat_mode": False,
             }
-        elif state.get("task_id") or context.get("has_images") or state.get("safety_flags"):
+        elif state.get("task_id") or context.get("has_images") or state.get("safety_flags") or urgent_input(state["question"]):
             # 带入的任务/图片优先于“你好”等简短的附言。
             result = {
                 "intent": "medical", "intent_source": "context", "intent_confidence": 0.9,
@@ -235,6 +280,10 @@ def build_supervisor_graph(
         except Exception as exc:
             logger.warning(f"记忆检索失败，使用空记忆继续: {exc}")
             result = {"recent_history": [], "similar_memories": []}
+        else:
+            current = {**state, **result}
+            if first_turn_education(current):
+                await prefetch_education(tool_registry, current, _get_worker_by_id("consultation_agent"))
 
         context = state.get("context") or {}
         read_experiences = getattr(coordinator, "experience_reader", None)
@@ -307,6 +356,12 @@ def build_supervisor_graph(
                     },
                 ))
 
+        if not temporary and (urgent_input(state["question"]) or urgent_answers(state.get("clarify_answers"))):
+            # 初始告警或答卷新增危险信号已实时显示，不再让用户等待下一份问卷。
+            return {"clarify_complete": True, "collected_info": _merge_clarify_info(
+                state.get("clarify_rounds", [])
+            )}
+
         # 硬上限：先查再调 LLM，保证第 MAX_ROUNDS+1 次 LLM 不会被调用
         if current_round >= _CLARIFY_MAX_ROUNDS:
             logger.info(f"[SupervisorGraph] clarify 达到最大轮数 {_CLARIFY_MAX_ROUNDS}，结束澄清")
@@ -320,11 +375,12 @@ def build_supervisor_graph(
                 ),
             }
 
-        if first_turn_education(state):
+        if first_turn_education(state) or _semantic_education(dict(state)):
             think_start = time.monotonic()
             _emit_clarify_thinking("独立健康科普问题，无需填写问卷。", "skipped")
             _emit_clarify_done("skipped")
-            return {"clarify_complete": True, "collected_info": ""}
+            return {"clarify_complete": True, "collected_info": "",
+                    "direct_consultation": _semantic_education(dict(state))}
 
         if _clear_followup(dict(state)):
             logger.info("[SupervisorGraph] clarify 短路：追问轮且意图明确，跳过 LLM 判定")
@@ -521,7 +577,11 @@ def build_supervisor_graph(
     async def _assess_decompose(state: SupervisorState) -> dict:
         """节点: 任务分解（替代 coordinator._do_assess_decompose）"""
         # 独立科普、单点追问直接交给咨询 Worker。
-        rule_subtasks = try_rule_decompose(state)
+        # 有历史不代表在延续旧问题。换题、补充症状及用药风险重新判断分工。
+        rule_subtasks = (
+            try_rule_decompose(state)
+            if temporary or not state.get("recent_history") or clear_followup(state, after_clarification=True) else None
+        )
         if rule_subtasks is not None:
             logger.info("[SupervisorGraph] 任务分解规则短路: 1 个 consultation 子任务")
             if event_callback:
@@ -623,6 +683,12 @@ def build_supervisor_graph(
             agent_id = "consultation_agent"
         # 并行子任务可以使用同一类 Worker，回调只属于各自的调用。
         worker = copy(worker)
+        if review_enabled:
+            # 此处已注入主会话上下文，子任务的中间草稿无需写入短期记忆。
+            worker.short_term_memory = None
+        reason = review_reason(state) if review_enabled else ""
+        if review_enabled and agent_id == "diagnostic_agent" and not reason:
+            reason = "complex"
 
         sub_session_id = f"{state['session_id']}:{agent_id}:{task.get('id', 'single')}"
 
@@ -632,7 +698,7 @@ def build_supervisor_graph(
                 worker,
                 agent_id,
                 event_callback,
-                stream_final_content=True,
+                stream_final_content=not reason,
             )
 
         def report_step(stage: str) -> None:
@@ -687,6 +753,9 @@ def build_supervisor_graph(
         # 剥离 followups 标记块（正文不得含标记，建议区单独使用）
         from mediZJ.swarm.swarm_coordinator import parse_followups
         final_answer, followups = parse_followups(final_answer)
+        final_answer, keep_followups = await finalize_body(
+            state, final_answer, citations, token_usage, reason, agent_id,
+        )
 
         if not temporary:
             # 保存 SessionSummary
@@ -747,7 +816,9 @@ def build_supervisor_graph(
                 f"单任务路由到 {agent_id}" if len(subtasks) == 1
                 else "无可用子任务，降级到 ConsultationAgent"
             ),
-            "suggestions": followups or result.get("suggestions") or coordinator.extract_suggestions(final_answer),
+            "suggestions": (
+                followups or result.get("suggestions") or coordinator.extract_suggestions(final_answer)
+            ) if keep_followups else [],
         }
 
     async def _chat_reply_node(state: SupervisorState) -> dict:
@@ -841,6 +912,9 @@ def build_supervisor_graph(
             agent_id = "consultation_agent"
         # 并行子任务可以使用同一类 Worker，回调只属于各自的调用。
         worker = copy(worker)
+        if review_enabled:
+            # 此处已注入主会话上下文，子任务的中间草稿无需写入短期记忆。
+            worker.short_term_memory = None
 
         subtask = state.get("subtask", {})
         sub_session_id = state.get("sub_session_id", "")
@@ -1024,11 +1098,12 @@ def build_supervisor_graph(
         _apply_renumber_to_contributions(shared_ctx, doc_to_new_index)
 
         timeout_occurred = state.get("timeout_occurred", False)
+        reason = review_reason(state, swarm=True) if review_enabled else ""
         final_answer = await lead_agent.synthesize_results(
             question=state["question"],
             shared_context=shared_ctx,
             timeout_occurred=timeout_occurred,
-            event_callback=event_callback,
+            event_callback=None if reason else event_callback,
         )
 
         if event_callback:
@@ -1041,6 +1116,9 @@ def build_supervisor_graph(
             parse_followups,
         )
         final_answer, followups = parse_followups(final_answer)
+        final_answer, keep_followups = await finalize_body(
+            state, final_answer, swarm_citations, swarm_usage, reason, "lead_agent",
+        )
 
         # 只保留正文真正引用过的来源：模型没标注 [N] 就不挂参考资料
         swarm_citations = filter_used_citations(final_answer, swarm_citations)
@@ -1088,7 +1166,7 @@ def build_supervisor_graph(
             "citations": swarm_citations,
             "usage": swarm_usage,
             "agents_involved": completed_agents,
-            "suggestions": followups or coordinator.extract_suggestions(final_answer),
+            "suggestions": (followups or coordinator.extract_suggestions(final_answer)) if keep_followups else [],
             "timeout_occurred": timeout_occurred,
             "swarm_metadata": {
                 "num_subtasks": len(state.get("subtasks", [])),
@@ -1304,39 +1382,15 @@ def _merge_clarify_info(rounds: List[Dict[str, Any]]) -> str:
 
 def _apply_renumber_to_contributions(shared_ctx, indexes: Dict[str, int]) -> None:
     """按各个子任务的来源映射更新正文引用，避免编号相互覆盖。"""
-    citation_pattern = re.compile(r'\[(\d+(?:[,\-]\d+)*)\]')
+    from mediZJ.swarm.citations import renumber_citations
+
     for contribs in shared_ctx.agent_contributions.values():
         for contrib in contribs:
-            if not isinstance(contrib.result, dict):
-                continue
-            mapping = {
-                ref.get("index", 0): indexes[ref["doc_id"]]
-                for ref in contrib.result.get("references", [])
-                if ref.get("doc_id") in indexes
-            }
-            if not mapping:
-                continue
-            answer = contrib.result.get("answer", "")
-            if not answer:
-                continue
-
-            def replace_ref(match):
-                nums_str = match.group(1)
-                parts = re.split(r'([,\-])', nums_str)
-                new_parts = []
-                for part in parts:
-                    if part in (',', '-'):
-                        new_parts.append(part)
-                    else:
-                        try:
-                            old_num = int(part)
-                            new_num = mapping.get(old_num, old_num)
-                            new_parts.append(str(new_num))
-                        except ValueError:
-                            new_parts.append(part)
-                return '[' + ''.join(new_parts) + ']'
-
-            contrib.result["answer"] = citation_pattern.sub(replace_ref, answer)
+            result = contrib.result
+            if isinstance(result, dict) and isinstance(result.get("answer"), str):
+                result["answer"] = renumber_citations(
+                    result["answer"], result.get("references", []), indexes,
+                )
 
 
 def _inject_worker_callbacks(

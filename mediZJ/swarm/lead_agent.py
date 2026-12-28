@@ -114,6 +114,7 @@ class LeadAgent:
         self.llm_client = llm_client or LLMClient()
         self.questionnaire_manager = questionnaire_manager
         self.channel_instructions = ""
+        self.answer_instructions = ""
         self.on_thinking: Optional[Callable] = None
         self.on_thinking_done: Optional[Callable] = None
 
@@ -179,7 +180,7 @@ class LeadAgent:
         content_started = False
         try:
             messages = [
-                {"role": "system", "content": PromptLoader.load("swarm/chat_reply.j2")},
+                {"role": "system", "content": PromptLoader.load("swarm/chat_reply.j2") + self.answer_instructions},
                 *history_messages,
                 {"role": "user", "content": PromptLoader.render(
                     "swarm/chat_reply_user.j2",
@@ -440,8 +441,9 @@ class LeadAgent:
 
         try:
             messages = [{"role": "user", "content": synthesis_prompt}]
-            if self.channel_instructions:
-                messages.insert(0, {"role": "system", "content": self.channel_instructions})
+            instructions = self.channel_instructions + self.answer_instructions
+            if instructions:
+                messages.insert(0, {"role": "system", "content": instructions})
             if event_callback:
                 def _on_content_token(token: str) -> None:
                     event_callback(Event(

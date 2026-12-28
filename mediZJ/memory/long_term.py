@@ -11,13 +11,18 @@ Mem0 优势：
 - 云端或本地 Qdrant 存储
 - 内置去重和摘要
 """
+from __future__ import annotations
+
 import asyncio
+import os
 import threading
 import weakref
-from typing import Dict, List, Any, Optional
+from collections import OrderedDict
+from contextvars import Context
 from datetime import datetime
+from typing import Any, Dict, List, Optional
+
 from loguru import logger
-import os
 
 # Harness Engineering: 熵管理
 try:
@@ -29,11 +34,61 @@ except ImportError:
     ENTROPY_ENABLED = False
 
 try:
-    from mem0 import MemoryClient
+    from mem0 import MemoryClient  # type: ignore[import-untyped]
     MEM0_AVAILABLE = True
 except ImportError:
     MEM0_AVAILABLE = False
     logger.warning("mem0ai not installed. Long-term memory disabled. Install with: pip install mem0ai")
+
+
+# SDK 0.1.0 每次构造都同步请求验证凭据。仅共享初始化结果，不缓存查询或回答。
+# HTTPX 连接池可跨线程使用，但会保留 Cookie，所以同时按用户和凭据隔离。
+_CLIENT_LIMIT = 16
+_clients: OrderedDict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Future[MemoryClient]] = OrderedDict()
+_clients_lock = threading.Lock()
+
+
+def clear_mem0_clients() -> None:
+    """退出时释放缓存引用，在途同步操作完成后再由终结器关闭连接。"""
+    with _clients_lock:
+        _clients.clear()
+
+
+def _connect(api_key: str) -> MemoryClient:
+    client = MemoryClient(api_key=api_key)
+    transport = getattr(client, "client", None)
+    if transport is not None:
+        weakref.finalize(client, transport.close)
+    return client
+
+
+async def _shared_client(user_id: str, api_key: str) -> MemoryClient:
+    loop = asyncio.get_running_loop()
+    key = (loop, user_id, api_key)
+
+    def failed(done: asyncio.Future[MemoryClient]) -> bool:
+        return done.cancelled() or done.exception() is not None
+
+    def discard_failure(done: asyncio.Future[MemoryClient]) -> None:
+        if failed(done):
+            with _clients_lock:
+                if _clients.get(key) is done:
+                    del _clients[key]
+
+    # 不在锁内等待网络，也不让同一用户的并发请求各占一个线程等待初始化。
+    with _clients_lock:
+        pending = _clients.get(key)
+        # 初始化可能在注册回调前就已失败，此时下一次请求不必等回调调度。
+        if pending is None or (pending.done() and failed(pending)):
+            pending = loop.run_in_executor(None, _connect, api_key)
+            pending.add_done_callback(discard_failure, context=Context())
+            _clients[key] = pending
+            if len(_clients) > _CLIENT_LIMIT:
+                _clients.popitem(last=False)
+        else:
+            _clients.move_to_end(key)
+    # 单次搜索超时或断连不能取消其他读写依赖的同一次凭据验证。
+    return await asyncio.shield(pending)
 
 
 class LongTermMemory:
@@ -61,29 +116,12 @@ class LongTermMemory:
             config: Mem0 配置字典，包含 api_key 等配置
         """
         self.user_id = user_id
-        self._key = (config or {}).get("api_key", os.getenv("MEM0_API_KEY"))
+        self._key: str = (config or {}).get("api_key", os.getenv("MEM0_API_KEY")) or ""
         self.enabled = bool(MEM0_AVAILABLE and self._key)
-        self._init_lock = threading.Lock()
-        self.mem0: Optional[MemoryClient] = None
-        self.entropy_manager: Optional["MemoryEntropyManager"] = None
-        if self.enabled and ENTROPY_ENABLED:
-            self.entropy_manager = MemoryEntropyManager(embedding_client=load_embedding_model())
-
-    def _get_client(self) -> "MemoryClient":
-        # SDK 构造时同步访问网络验证凭据，只在首次实际使用时由工作线程初始化。
-        with self._init_lock:
-            if self.mem0 is None:
-                client = MemoryClient(api_key=self._key)
-                # 当前 SDK 没有 close，最后一次进行中的同步调用结束后再归还连接。
-                transport = getattr(client, "client", None)
-                if transport is not None:
-                    weakref.finalize(client, transport.close)
-                self.mem0 = client
-            return self.mem0
 
     async def _request(self, operation: str, **kwargs: Any) -> Any:
-        # 初始化与实际调用共享外层超时。若初始化已超时，不再启动后续写入。
-        client = await asyncio.to_thread(self._get_client)
+        # 只共享凭据验证。若当前调用已经超时，不再触发后续查询或写入。
+        client = await _shared_client(self.user_id, self._key)
         return await asyncio.to_thread(getattr(client, operation), **kwargs)
 
     async def add_session_summary(
@@ -149,71 +187,56 @@ class LongTermMemory:
     async def search_similar_sessions(
         self,
         query: str,
-        limit: int = 5
+        limit: int = 5,
+        *,
+        timeout_seconds: float | None = None,
     ) -> List[Dict[str, Any]]:
-        """
-        搜索相似的历史会话（异步，5秒超时，向量相似度搜索，自动去重）
-
-        Args:
-            query: 查询文本（通常是用户问题）
-            limit: 返回结果数量
-
-        Returns:
-            相似会话列表，每个包含 memory_id、content、score、metadata
-        """
-        if not self.enabled or limit <= 0:
+        """查询相似会话。指定预算时包含初始化、检索和去重，默认仅限制网络等待。"""
+        if not self.enabled or limit <= 0 or (timeout_seconds is not None and timeout_seconds <= 0):
             return []
 
-        try:
-            # 异步搜索 Mem0（5秒超时）
-            results = await asyncio.wait_for(
-                self._request(
-                    "search",
-                    query=query,
-                    user_id=f"mediZJ_user_{self.user_id}",
-                    limit=limit * 2
-                ),
-                timeout=5.0
+        async def search() -> List[Dict[str, Any]]:
+            request = self._request(
+                "search", query=query, user_id=f"mediZJ_user_{self.user_id}", limit=limit * 2,
             )
-
-            formatted_results = []
-            results_list = results.get("results", []) if isinstance(results, dict) else results
-            if not isinstance(results_list, list):
+            if timeout_seconds is None:
+                results = await asyncio.wait_for(request, timeout=5.0)
+            else:
+                results = await request
+            entries = results.get("results") if isinstance(results, dict) else results
+            if not isinstance(entries, list) or not entries:
                 return []
+            return await asyncio.to_thread(self._format_results, entries, limit)
 
-            for result in results_list:
-                if not isinstance(result, dict):
-                    continue
-                if result.get("user_id") not in (None, f"mediZJ_user_{self.user_id}"):
-                    continue
-                metadata = result.get("metadata")
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                formatted_results.append({
-                    "memory_id": result.get("id", "unknown"),
-                    "content": result.get("memory", result.get("text", "")),
-                    "score": result.get("score", 0.0),
-                    "metadata": metadata,
-                    "timestamp": metadata.get("timestamp")
-                })
-
-            # Harness Engineering: 熵管理 - 去重相似会话（encode 下线程）
-            if self.entropy_manager and len(formatted_results) > 0:
-                formatted_results = await asyncio.to_thread(
-                    self.entropy_manager.deduplicate_sessions, formatted_results
-                )
-
-            # 限制返回数量
-            formatted_results = formatted_results[:limit]
-
-            logger.debug("Found {} similar sessions", len(formatted_results))
-            return formatted_results
-
+        try:
+            return await asyncio.wait_for(search(), timeout=timeout_seconds)
         except asyncio.TimeoutError:
-            logger.warning("Mem0 search timeout (5s), continuing without long-term memory")
+            logger.warning("Mem0 search timeout ({}s), continuing without long-term memory", timeout_seconds or 5.0)
             return []
         except Exception as e:
             logger.error("Mem0 search failed ({})", type(e).__name__)
             return []
 
+    def _format_results(self, entries: list[Any], limit: int) -> List[Dict[str, Any]]:
+        formatted_results = []
+        for result in entries:
+            if not isinstance(result, dict):
+                continue
+            if result.get("user_id") not in (None, f"mediZJ_user_{self.user_id}"):
+                continue
+            metadata = result.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+            formatted_results.append({
+                "memory_id": result.get("id", "unknown"),
+                "content": result.get("memory", result.get("text", "")),
+                "score": result.get("score", 0.0),
+                "metadata": metadata,
+                "timestamp": metadata.get("timestamp"),
+            })
 
+        # 没有命中时不加载编码器。首次加载和向量编码都在工作线程及预算内。
+        if ENTROPY_ENABLED and formatted_results:
+            manager = MemoryEntropyManager(embedding_client=load_embedding_model())
+            formatted_results = manager.deduplicate_sessions(formatted_results)
+        return formatted_results[:limit]

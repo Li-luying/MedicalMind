@@ -16,6 +16,7 @@ _MEDICAL = "medical"
 _OTHERS = "others"
 _VALID_INTENTS = frozenset({_MEDICAL, _OTHERS})
 _MEDICAL_MARKER = "[[MEDICAL]]"
+_EDUCATION_MARKER = "[[EDUCATION]]"
 # “检查代码”“医院管理系统开发”等不是靠字面医疗名词就能判定的诉求。
 _AMBIGUOUS = re.compile(
     r"代码|编程|编译|脚本|程序|软件|算法|数据库|系统设计|管理系统|后台开发|网页|界面|"
@@ -46,8 +47,10 @@ _DAILY = r"(?:(?:健康)?(?:成年人|成人))?(?:每天|每日|一天)?(?:通�
 _METRIC = r"(?:血压|空腹血糖|静息心率|体温|血脂|血氧饱和度|体重指数)"
 _EDUCATION_PATTERNS = {
     "sleep": (
-        rf"(?:{_HOW}(?:改善|提高|提升)睡眠质量|"
-        rf"{_DAILY}睡(?:几个小时|多少小时|多久)(?:比较好|才够|合适|最好)?)"
+        rf"(?:{_HOW}(?:才能|能)?(?:改善|提高|提升)睡眠质量|"
+        rf"睡眠质量{_HOW}(?:提高|改善|提升)|(?:改善|提高|提升)睡眠质量(?:有(?:什么|哪些)(?:方法|办法|建议)|的方法)|"
+        rf"{_HOW}(?:才能|能)?睡得更好|"
+        rf"{_DAILY}睡(?:几个小时|多少个?小时|多久)(?:比较好|才够|合适|最好)?)"
     ),
     "activity": (
         rf"(?:{_DAILY}(?:运动|锻炼)(?:多长时间|多久)|{_DAILY}走多少步)"
@@ -61,9 +64,13 @@ _EDUCATION_PATTERNS = {
         rf"(?:成年人|成人)?(?:{_METRIC}的?正常(?:值|范围)|正常{_METRIC}(?:值|范围)?)"
         r"(?:是多少|是什么|是多少到多少)?"
     ),
-    "diet": rf"{_TOPICS}(?:患者|人群)?的?饮食(?:有哪些注意事项|注意事项|(?:要|应该)?注意什么)",
+    "diet": (
+        rf"{_TOPICS}(?:患者|人群)?(?:的|平时|日常)?(?:饮食(?:上|方面)?"
+        r"(?:有哪些注意事项|注意事项|建议|(?:要|应该|需要)?注意(?:什么|哪些方面))|"
+        r"(?:适合|应该|可以)吃什么(?:食物)?|(?:该|应该)?怎么吃(?:比较好)?)"
+    ),
     "medication": r"(?:服用|使用)?布洛芬(?:的|有哪些|有什么)?注意事项",
-    "definition": rf"(?:什么是{_TOPICS}|{_TOPICS}是什么)",
+    "definition": rf"(?:什么是{_TOPICS}|{_TOPICS}(?:是什么|是什么意思|的定义)|(?:介绍|科普)一下{_TOPICS})",
     "prevention": rf"(?:{_HOW}预防{_TOPICS}|{_TOPICS}{_HOW}预防)",
 }
 
@@ -72,7 +79,13 @@ EDUCATION_TOPICS = frozenset(_EDUCATION_PATTERNS)
 
 def education_topic(question: str) -> str | None:
     """返回经过白名单校验的主题标识，绝不把输入内容当作主题。"""
-    text = question.strip().removeprefix("请问").lstrip("，, ").rstrip("？?。")
+    text = question.strip()
+    if len(text) > 56:
+        return None
+    # 只归一化完整礼貌前缀、语气词和无歧义同义表达，绝不裁掉第二个问题或个人信息。
+    text = re.sub(r"^(?:你好|您好)[，, ]+", "", text)
+    text = re.sub(r"^(?:请问一下|想了解一下|请问|请教一下)[，, ]*", "", text)
+    text = text.rstrip("？?。").removesuffix("呢")
     return next((topic for topic, rule in _EDUCATION_PATTERNS.items() if re.fullmatch(rule, text)), None)
 
 
@@ -104,6 +117,7 @@ class IntentResult:
     source: str            # "rule" | "llm" | "fallback"
     reason: str = ""
     reply: str = ""  # 联合分流调用返回的非医疗答案
+    general_education: bool = False  # 联合分流已确认的单项日常科普，仍须在主图核验
 
     @property
     def skip_long_term(self) -> bool:
@@ -147,6 +161,7 @@ class IntentClassifier:
         llm_client: LLMClient | None = None,
         timeout: float | None = None,
     ) -> None:
+        self.answer_instructions = ""
         self.llm_client = llm_client or LLMClient()
         self.timeout = (
             timeout
@@ -202,8 +217,9 @@ class IntentClassifier:
         """一次生成完成开放式意图识别和非医疗作答。只有正文标记之后才允许推流。"""
         prompt = PromptLoader.render(
             "memory/intent_or_answer.j2", medical=_MEDICAL_MARKER, general=FINAL_MARKER, qq_group=qq_group,
+            education=_EDUCATION_MARKER if not qq_group and not history else "",
         )
-        messages = [{"role": "system", "content": prompt}]
+        messages = [{"role": "system", "content": prompt + self.answer_instructions}]
         messages.extend(
             {"role": item["role"], "content": item["content"]}
             for item in history[-8:]
@@ -220,6 +236,7 @@ class IntentClassifier:
 
         # 此调用可能生成完整长回答，沿用上游读超时和主图请求超时。
         # 单独 classify() 使用的短分类超时不能截断程序、长文等正文。
+        complete = True
         try:
             if on_content:
                 response = await self.llm_client.chat_with_tools_stream(
@@ -228,12 +245,15 @@ class IntentClassifier:
                     on_reasoning_token=notify_once,
                 )
                 raw = response.content or ""
+                complete = response.finish_reason == "stop" and not response.tool_calls
             else:
                 raw = await self.llm_client.chat(messages, temperature=0.3)
         except Exception as exc:
             if router.content_started:
                 raise
             return self._fallback(reason=f"分流失败 ({type(exc).__name__})")
+        if complete and not qq_group and not history and raw.strip() == _EDUCATION_MARKER:
+            return IntentResult(_MEDICAL, _RULE_CONFIDENCE, "llm", "单项日常科普", general_education=True)
         if raw.strip() == _MEDICAL_MARKER:
             return IntentResult(_MEDICAL, _RULE_CONFIDENCE, "llm", "健康咨询")
         if raw.lstrip().startswith(FINAL_MARKER):

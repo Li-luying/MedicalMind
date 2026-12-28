@@ -11,10 +11,11 @@ LangGraph 工具注册中心
 """
 import inspect
 import asyncio
-from typing import Dict, Any, List, Callable, Optional
+from typing import Dict, Any, List, Callable, Optional, Mapping
 from dataclasses import dataclass
 from loguru import logger
 
+from mediZJ.core.education_search import index_revision, public_query
 from mediZJ.core.skill_registry import SkillParameter
 
 
@@ -64,6 +65,16 @@ class VisibleTool:
         }
 
 
+@dataclass
+class _EducationLookup:
+    """仅保存在当前请求的注册表，不写入 LangGraph 的状态或检查点。"""
+
+    question: str
+    tool: VisibleTool
+    revision: object
+    task: asyncio.Task
+
+
 class ToolRegistry:
     """
     LangGraph 工具注册中心
@@ -85,6 +96,7 @@ class ToolRegistry:
     def __init__(self):
         # name -> VisibleTool
         self._tools: Dict[str, VisibleTool] = {}
+        self._education: Optional[_EducationLookup] = None
 
     # ===== 注册方法 =====
 
@@ -214,6 +226,18 @@ class ToolRegistry:
 
     # ===== 工具执行 =====
 
+    async def execute_education(self, question: str) -> Dict[str, Any]:
+        """权限和预算由工具节点复核。即使预取失败也只消费一次，不在本轮重试。"""
+        lookup, self._education = self._education, None
+        if lookup and lookup.question == question and self.get("search_knowledge") is lookup.tool:
+            result = await lookup.task
+            if lookup.revision is index_revision() or (
+                isinstance(result, dict) and (result.get("success") is False or result.get("error"))
+            ):
+                return result
+        # 未预取或提前取到的版本已失效，按普通检索执行。
+        return await self.execute("search_knowledge", query=question)
+
     async def execute(self, tool_name: str, **kwargs) -> Dict[str, Any]:
         """
         执行工具（兼容当前 SkillRegistry.execute() 接口）
@@ -295,3 +319,62 @@ class ToolRegistry:
         except Exception:
             pass
         return params
+
+
+def default_skill_prompt(registry: ToolRegistry, worker: Any) -> tuple[Optional[str], Optional[str]]:
+    """预取和正式工具调用必须使用完全相同的默认技能。"""
+    skill = getattr(worker, "default_skill", None)
+    if isinstance(skill, str) and skill:
+        instructions = registry.get_skill_instructions(skill)
+        if isinstance(instructions, str) and instructions:
+            return skill, instructions
+    return None, None
+
+
+def is_education_lookup(state: Mapping[str, Any]) -> bool:
+    """仅接受规则分解出的独立公共科普问题，排除模型生成的普通检索。"""
+    from mediZJ.swarm.intent_classifier import education_topic
+
+    return (
+        state.get("agent_id") == "consultation_agent" and state.get("subtask_id") == "rule"
+        and state.get("subtask_type") == "education"
+        and not state.get("recent_history") and not state.get("collected_info")
+        and bool(education_topic(state.get("question") or ""))
+    )
+
+
+async def prefetch_education(registry: ToolRegistry, state: Mapping[str, Any], worker: Any) -> None:
+    """只启动已确定必做的科普检索，不等待 Milvus。实际消费仍在标准工具节点中。"""
+    from mediZJ.lgraph.decompose_rules import first_turn_education, try_rule_decompose
+
+    if (
+        not isinstance(registry, ToolRegistry) or registry._education is not None
+        or getattr(worker, "agent_id", None) != "consultation_agent"
+        or state.get("recent_history") != []
+        or not first_turn_education(state) or not try_rule_decompose(state)
+    ):
+        return
+    skill, _ = default_skill_prompt(registry, worker)
+    tool = registry.get("search_knowledge")
+    if not tool or not registry.is_visible(tool.name, skill, worker.agent_id):
+        return
+    question = state["question"]
+
+    async def search() -> Dict[str, Any]:
+        token = public_query.set(question)
+        try:
+            return await registry.execute("search_knowledge", query=question)
+        finally:
+            public_query.reset(token)
+
+    task = asyncio.create_task(search())
+    registry._education = _EducationLookup(question, tool, index_revision(), task)
+    # 预取与读经验并行。该图节点取消时，下游不会再消费任务。
+    owner = asyncio.current_task()
+    if owner is not None:
+        def cancel_abandoned_lookup(done: asyncio.Task) -> None:
+            if done.cancelled() or done.exception() is not None:
+                task.cancel()
+
+        owner.add_done_callback(cancel_abandoned_lookup)
+    await asyncio.sleep(0)

@@ -36,7 +36,10 @@ def _standalone(state: Mapping[str, Any]) -> bool:
     )):
         return False
     context = state.get("context") or {}
-    return not (set(context) - {"verified_experiences", "applied_experience_ids", "experience_assignments"})
+    # 仅搜索偏好不会给独立问题引入病史。关联任务、检索来源和未知上下文仍走完整流程。
+    return context.get("search_mode", "auto") in ("auto", "off") and not (
+        set(context) - {"verified_experiences", "applied_experience_ids", "experience_assignments", "search_mode"}
+    )
 
 
 def first_turn_education(state: Mapping[str, Any]) -> Optional[str]:

@@ -69,11 +69,13 @@ def _warm_chat_models() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     from mediZJ.core.llm_client import close_shared_llm_clients
+    from mediZJ.memory.long_term import clear_mem0_clients
     from mediZJ.swarm.swarm_coordinator import shutdown_memory_saves
 
     # 后进先出。即使其中一个清理步骤失败，也先回收使用模型的任务再关连接池。
     async with AsyncExitStack() as cleanup:
         cleanup.push_async_callback(close_shared_llm_clients)
+        cleanup.callback(clear_mem0_clients)
         cleanup.push_async_callback(stop_evolution_worker)
         cleanup.push_async_callback(stop_memory_compression)
         cleanup.push_async_callback(shutdown_memory_saves)

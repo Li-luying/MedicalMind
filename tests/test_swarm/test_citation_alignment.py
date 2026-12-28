@@ -32,9 +32,9 @@ class TestUsedCitationIndexes:
         assert used_citation_indexes("") == set()
         assert used_citation_indexes(None) == set()
 
-    def test_range_not_supported(self):
-        """区间写法当前不支持（prompt 只要求 [N] / [N,M]）"""
-        assert used_citation_indexes("有效[1-3]。") == set()
+    def test_bounded_range(self):
+        assert used_citation_indexes("有效[1-3]。") == {1, 2, 3}
+        assert used_citation_indexes("有效[1-51]。") == set()
 
 
 class TestFilterUsedCitations:

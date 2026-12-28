@@ -1283,6 +1283,18 @@ class SessionDB:
 
         return self._execute(_read)
 
+    def get_index_metadata(self, session_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        """索引只依赖会话表，避免回答结束时再次回放全部消息与工具事件。"""
+        def _read(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            row = conn.execute(
+                "SELECT first_question, turn_count, created_at, mode, total_tokens "
+                "FROM sessions WHERE session_id = ? AND user_id = ?",
+                (session_id, user_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+        return self._execute(_read)
+
     def get_session(
         self,
         session_id: str,
@@ -1366,8 +1378,8 @@ class SessionDB:
     ) -> List[Dict[str, Any]]:
         """获取最近 N 轮消息（按时间正序返回），用于会话恢复回填短期记忆
 
-        limit 为 None 时返回全部消息。仅反序列化 images 列
-        （恢复上下文只需要 role/content/timestamp），避免反序列化大 JSON 字段。
+        limit 为 None 时返回全部消息。仅加载回填所需的消息字段与附件，
+        不把回放事件、引用正文等大字段读入内存。
         """
 
         def _do_get(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
@@ -1385,7 +1397,7 @@ class SessionDB:
                 return []
 
             sql = """
-                SELECT * FROM messages
+                SELECT role, content, timestamp, images FROM messages
                 WHERE session_id = ?
                 ORDER BY turn_index DESC, id DESC
             """
