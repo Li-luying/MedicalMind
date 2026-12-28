@@ -219,6 +219,8 @@ class IntentClassifier:
             "memory/intent_or_answer.j2", medical=_MEDICAL_MARKER, general=FINAL_MARKER, qq_group=qq_group,
             education=_EDUCATION_MARKER if not qq_group and not history else "",
         )
+        if history and not qq_group:
+            prompt += "\n" + PromptLoader.load("memory/history_sources.j2")
         messages = [{"role": "system", "content": prompt + self.answer_instructions}]
         messages.extend(
             {"role": item["role"], "content": item["content"]}

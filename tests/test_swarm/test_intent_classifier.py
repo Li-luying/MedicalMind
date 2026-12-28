@@ -393,6 +393,7 @@ class TestGeneralQuestions:
 
         async def model(**kwargs):
             assert kwargs["tools"] is None
+            assert "用户自述、助手建议" in kwargs["messages"][0]["content"]
             history = kwargs["messages"][1:]
             assert [m["role"] for m in history] == ["user", "assistant", "user"]
             assert history[1]["content"] == "def hello(): pass"

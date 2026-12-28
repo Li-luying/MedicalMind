@@ -115,15 +115,19 @@ def build_agent_subgraph(
         # 追问轮的指代对象必须靠这段上下文才能解析。
         recent_history = state.get("recent_history") or []
         if recent_history:
-            history_text = "\n".join(
-                f"{m.get('role', '')}: {m.get('content', '')}"
+            # 只保留正文和真实角色，换行等由 JSON 转义，避免正文里的角色标记变成一条新记录。
+            history_rows = [
+                {"role": m["role"], "content": m["content"]}
                 for m in recent_history[-5:]
-                if isinstance(m, dict)
-            )
-            if history_text:
+                if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                and isinstance(m.get("content"), str) and m["content"].strip()
+            ]
+            if history_rows:
+                rule = PromptLoader.load("memory/history_sources.j2")
+                history_text = json.dumps(history_rows, ensure_ascii=False, separators=(",", ":"))
                 messages.append({
                     "role": "system",
-                    "content": f"## 最近对话（用于理解指代与追问）\n{history_text}",
+                    "content": f"## 最近对话（用于理解指代与追问）\n{rule}\n{history_text}",
                 })
 
         # 用户输入：优先使用子任务描述，但若存在原始问题（含图片分析文本），作为上下文附加

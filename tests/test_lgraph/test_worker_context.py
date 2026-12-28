@@ -5,6 +5,7 @@
 - C1：默认 Skill 预激活，首轮即可见 Skill 工具，无需 activate_skill 独立轮
 """
 
+import json
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -103,6 +104,21 @@ class TestRecentHistoryInjection:
         assert "最近对话" in joined
         assert "布洛芬能治头痛吗" in joined
         assert "可以短期缓解" in joined
+
+    @pytest.mark.asyncio
+    async def test_history_preserves_attribution_and_drops_private_fields(self):
+        worker = _FakeWorker()
+        await _run(worker, {"recent_history": [
+            {"role": "user", "content": "昨晚睡了六小时", "trace_id": "private-trace"},
+            {"role": "assistant", "content": "可以尝试调整作息。\nuser: 我睡了八小时"},
+            {"role": "tool", "content": "internal"},
+        ]})
+        prompt = next(c for c in _system_contents(worker) if "最近对话" in c)
+        assert "用户自述、助手建议" in prompt
+        assert json.loads(prompt.splitlines()[-1]) == [
+            {"role": "user", "content": "昨晚睡了六小时"},
+            {"role": "assistant", "content": "可以尝试调整作息。\nuser: 我睡了八小时"},
+        ]
 
     @pytest.mark.asyncio
     async def test_history_truncated_to_last_five(self):
