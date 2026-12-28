@@ -56,6 +56,10 @@ function scrollToBottom(startOfReply = false) {
   nextTick(() => {
     const el = messagesContainer.value
     if (!el || !atBottom.value) return
+    if (!chatStore.messages.length) {
+      el.scrollTop = 0
+      return
+    }
     // 复核后的整段回答或长问卷可能一次超过一屏，保留开头和风险提示。
     const reply = startOfReply && el.querySelector<HTMLElement>('[data-latest-reply]')
     if (reply && el.clientHeight && reply.offsetHeight > el.clientHeight + 32) {
@@ -186,10 +190,10 @@ watch(
       <!-- 空状态 -->
       <div
         v-else-if="chatStore.messages.length === 0"
-        class="min-h-full flex flex-col items-center justify-center text-slate-400 px-4 py-4 sm:py-6"
+        class="welcome min-h-full flex flex-col items-center justify-center text-slate-400 px-4 py-4 sm:py-6"
       >
         <div
-          class="size-14 mb-3 sm:size-20 sm:mb-5 rounded-full bg-blue-50 flex items-center justify-center"
+          class="welcome-icon size-14 mb-3 sm:size-20 sm:mb-5 rounded-full bg-blue-50 flex items-center justify-center"
         >
           <svg
             class="size-8 sm:size-10 text-blue-400"
@@ -214,7 +218,7 @@ watch(
         <section
           v-if="!initialQuestion && !composer?.hasDraft"
           aria-label="示例问题"
-          class="mt-4 sm:mt-7 max-w-lg w-full"
+          class="mt-4 sm:mt-7 max-w-3xl w-full"
         >
           <h3 class="mb-2 text-xs font-medium text-slate-500">点选示例，直接提问</h3>
           <div class="grid gap-2 sm:grid-cols-3">
@@ -228,13 +232,13 @@ watch(
               <span class="shrink-0 text-xs font-semibold text-blue-700 sm:mb-1 sm:block">{{
                 topic
               }}</span>
-              <span>{{ question }}</span>
+              <span class="text-balance">{{ question }}</span>
             </button>
           </div>
         </section>
         <button
           type="button"
-          class="mt-3 sm:mt-4 flex w-full max-w-lg items-center justify-between gap-2 sm:gap-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 sm:px-4 sm:py-3 text-left transition hover:border-amber-300 hover:bg-amber-100/70"
+          class="mt-3 sm:mt-4 flex w-full max-w-3xl items-center justify-between gap-2 sm:gap-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 sm:px-4 sm:py-3 text-left transition hover:border-amber-300 hover:bg-amber-100/70"
           @click="openTriage()"
         >
           <span>
@@ -296,30 +300,6 @@ watch(
       </div>
     </div>
 
-    <div v-if="!atBottom && chatStore.messages.length" class="relative z-10 h-0 shrink-0">
-      <button
-        type="button"
-        class="absolute bottom-2 left-1/2 flex min-h-11 -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-blue-200 bg-white px-4 text-sm font-medium text-blue-800 shadow-md hover:bg-blue-50 focus-visible:outline-2"
-        @click="jumpToLatest"
-      >
-        <svg
-          aria-hidden="true"
-          class="size-4"
-          viewBox="0 0 20 20"
-          fill="none"
-          stroke="currentColor"
-        >
-          <path
-            d="M10 3v13m-6-6 6 6 6-6"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        {{ hasNewContent ? '查看新内容' : '回到底部' }}
-      </button>
-    </div>
-
     <!-- 输入框 -->
     <ChatInput
       ref="composer"
@@ -331,7 +311,32 @@ watch(
       :initial-value="initialQuestion"
       @stop="chatStore.stopGenerating"
       @send="handleSend"
-    />
+    >
+      <template #reading>
+        <button
+          v-if="!atBottom && chatStore.messages.length"
+          type="button"
+          class="ml-auto flex min-h-8 items-center gap-1 whitespace-nowrap rounded-full border border-blue-200 bg-blue-50 px-2 text-xs font-medium text-blue-800 hover:bg-blue-100 focus-visible:outline-2"
+          @click="jumpToLatest"
+        >
+          <svg
+            aria-hidden="true"
+            class="size-4"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+          >
+            <path
+              d="M10 3v13m-6-6 6 6 6-6"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          {{ hasNewContent ? '查看新内容' : '回到底部' }}
+        </button>
+      </template>
+    </ChatInput>
     <dialog
       v-if="previewUrl"
       ref="preview"
@@ -351,5 +356,18 @@ watch(
 <style scoped>
 .chat-pane {
   container: conversation / size;
+}
+@container conversation (max-height: 460px) {
+  .welcome-icon {
+    display: none;
+  }
+}
+@container conversation (max-height: 400px) {
+  .welcome {
+    padding-block: 6px;
+  }
+  .welcome section {
+    margin-top: 6px;
+  }
 }
 </style>

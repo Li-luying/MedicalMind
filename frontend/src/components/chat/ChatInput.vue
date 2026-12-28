@@ -300,6 +300,7 @@ function handleKeydown(e: KeyboardEvent) {
       <span class="hidden min-w-0 flex-1 truncate text-xs text-slate-500 sm:block">{{
         effortHint
       }}</span>
+      <slot name="reading" />
     </div>
     <!-- 输入区域 -->
     <div class="flex min-w-0 max-w-3xl items-end gap-2 mx-auto sm:gap-3">

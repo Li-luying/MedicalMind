@@ -295,7 +295,8 @@ describe('多屏回答的阅读位置', () => {
     simulateViewport(el)
     el.scrollTop = 135
     await list.trigger('scroll')
-    expect(view.text()).toContain('回到底部')
+    expect(view.get('.effort-bar').text()).toContain('回到底部')
+    expect(list.text()).not.toContain('回到底部')
     await view.get('textarea').setValue('先写下的追问')
     emit('agent_content_delta', { data: { token: '首句' } })
     await flushPromises()
