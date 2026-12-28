@@ -14,6 +14,7 @@
 """
 import argparse
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -151,8 +152,10 @@ def main() -> None:
     logger.info("开始导入医学知识文档到 Milvus 知识库")
     logger.info("=" * 70)
 
-    # 文档目录
+    # Compose 的持久卷会遮住镜像中的 data 目录，增量导入与首次初始化共用种子目录。
     doc_dir = Path(__file__).parent.parent / "data" / "documents"
+    if args.add_medication and (seed_dir := os.getenv("KNOWLEDGE_DOCUMENTS_DIR")):
+        doc_dir = Path(seed_dir)
 
     if not doc_dir.exists():
         if args.add_medication:

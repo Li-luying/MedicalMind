@@ -38,13 +38,25 @@
 
 知识库包含两篇中文安全提示，分别根据 [NHS 成人布洛芬资料](https://www.nhs.uk/medicines/ibuprofen-for-adults/) 和 [FDA 对乙酰氨基酚资料](https://www.fda.gov/drugs/safe-use-over-counter-pain-relievers-and-fever-reducers/acetaminophen) 整理。检索时只读本地资料，保留原文链接。资料不能代替个体用药评估。
 
-全新导入已包含这两篇。已有 Milvus Lite 索引应在维护时暂停占用该文件的服务，使用同一运行用户和数据库路径，在仓库根目录执行一次以下命令，再恢复服务。
+首次初始化会导入这两篇资料，已有索引不会自动更新。更新代码后，在仓库根目录按部署方式选择一组命令。Milvus Lite 的数据库文件同一时间只能由一个进程使用。
+
+**本地或 systemd**　先暂停使用该索引的进程，在原服务的用户、环境和数据库路径下执行以下命令，确认成功后恢复服务。
 
 ```sh
 uv run python -m mediZJ.knowledge.scripts.import_hardcoded_data --add-medication
 ```
 
-该命令按固定文件名筛选，跳过同 ID 或同内容的条目，重复执行不会覆盖后台编辑。已存在的同 ID 资料需要管理员自行核对版本。切勿同时使用清库参数。
+**Docker Compose**　沿用原项目名和数据卷。先构建新镜像，再暂停后端。临时容器从镜像中的 `KNOWLEDGE_DOCUMENTS_DIR` 读取资料，使用原有数据卷。成功后恢复服务。
+
+```sh
+docker compose build backend frontend
+docker compose stop backend
+docker compose run --rm --no-deps -e KNOWLEDGE_AUTO_IMPORT=false backend \
+  python -m mediZJ.knowledge.scripts.import_hardcoded_data --add-medication
+docker compose up -d
+```
+
+检查日志中的新增数量。两份都缺失时新增 2 篇，重复执行新增 0 篇。同 ID 或同内容的条目会跳过，保留后台编辑。若导入失败，先检查资料目录、数据库路径和占用情况，不要使用清库参数或删除数据卷。
 
 ## 一、检索架构总览
 

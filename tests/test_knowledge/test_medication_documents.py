@@ -84,7 +84,10 @@ def test_incremental_entrypoint_never_cleans_or_bulk_imports(monkeypatch, docume
     kb.get_document_chunks.return_value = []
     kb.document_exists_by_hash.return_value = False
     monkeypatch.setattr(milvus_kb, "MedicalKnowledgeBase", lambda: kb)
-    monkeypatch.setattr(importer, "load_documents_from_directory", lambda path: documents)
+    monkeypatch.delenv("KNOWLEDGE_DOCUMENTS_DIR", raising=False)
+    monkeypatch.setattr(
+        importer, "load_documents_from_directory", lambda path: documents
+    )
     monkeypatch.setattr("sys.argv", ["import", "--add-medication"])
     importer.main()
     assert kb.add_unique_document.call_count == 2
@@ -94,7 +97,43 @@ def test_incremental_entrypoint_never_cleans_or_bulk_imports(monkeypatch, docume
 
 
 def test_missing_documents_is_not_a_successful_migration(monkeypatch):
+    monkeypatch.delenv("KNOWLEDGE_DOCUMENTS_DIR", raising=False)
     monkeypatch.setattr(importer, "load_documents_from_directory", lambda path: [])
     monkeypatch.setattr("sys.argv", ["import", "--add-medication"])
     with pytest.raises(ValueError, match="为空"):
+        importer.main()
+
+
+def test_incremental_import_reads_container_seed_directory(
+    monkeypatch, tmp_path, documents
+):
+    from mediZJ.knowledge import milvus_kb
+
+    kb = Mock()
+    kb.get_document_chunks.return_value = []
+    kb.document_exists_by_hash.return_value = False
+    monkeypatch.setattr(milvus_kb, "MedicalKnowledgeBase", lambda: kb)
+    monkeypatch.setattr("sys.argv", ["import", "--add-medication"])
+    monkeypatch.setenv("KNOWLEDGE_DOCUMENTS_DIR", str(tmp_path))
+    for doc in documents:
+        (tmp_path / doc["metadata"]["filename"]).write_text(
+            doc["content"], encoding="utf-8"
+        )
+    (tmp_path / "97_lifestyle_other.txt").write_text("其他文件", encoding="utf-8")
+    importer.main()
+    assert [call.args[0] for call in kb.add_unique_document.call_args_list] == documents
+    kb.delete_collection.assert_not_called()
+    kb.add_documents.assert_not_called()
+
+    # 环境指向的目录缺少资料时不能悄悄改用本地副本。
+    (tmp_path / documents[0]["metadata"]["filename"]).unlink()
+    with pytest.raises(ValueError, match="不完整"):
+        importer.main()
+    assert kb.add_unique_document.call_count == 2
+
+
+def test_incremental_import_rejects_missing_configured_directory(monkeypatch, tmp_path):
+    monkeypatch.setattr("sys.argv", ["import", "--add-medication"])
+    monkeypatch.setenv("KNOWLEDGE_DOCUMENTS_DIR", str(tmp_path / "missing"))
+    with pytest.raises(FileNotFoundError, match="找不到"):
         importer.main()
