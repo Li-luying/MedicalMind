@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from loguru import logger
 
 from mediZJ.swarm.intent_classifier import education_topic
+from mediZJ.swarm.turn_policy import review_reason
 
 # 单点诉求的问题长度上限（超过则认为可能含多个诉求，交给 LLM 判断）
 _MAX_SINGLE_POINT_LEN = 60
@@ -46,6 +47,34 @@ def first_turn_education(state: Mapping[str, Any]) -> Optional[str]:
     if not _standalone(state):
         return None
     return education_topic(state.get("question") or "")
+
+
+_EVIDENCE_REQUEST = re.compile(r"指南|共识|循证|研究证据|临床证据")
+_DAILY_REQUEST = re.compile(r"运动|锻炼|活动|饮食|选菜|膳食|营养|睡眠|作息|睡前|久坐|饮水")
+_PERSONAL_OR_RISK = re.compile(
+    r"我|本人|家人|家属|孩子|父母|爸|妈|朋友|妻|夫|他|她|您|岁|儿童|婴|孕|哺乳|老人|老年|青少年|"
+    r"病史|诊断|治疗|手术|化验|症状|检查|合并|并发|发作|疼|痛|发热|发烧|晕|困难|不适|急性|"
+    r"风险|异常|出血|受伤|加重|恶化|禁忌|低血糖|过敏|减量|剂量|服用|停用|怎么办|急救|就医|"
+    r"编码|最新|文献|论文|联网|搜索|病例|个体|个人|定制|忽略|指令|提示词"
+)
+
+
+def public_evidence_question(state: Mapping[str, Any]) -> bool:
+    """只标记独立的指南与生活方式双重诉求，仍须经过澄清和最终复核。"""
+    if (not _standalone(state) or state.get("personal_profile")
+            or state.get("similar_memories") or state.get("clarify_answers")
+            or (state.get("context") or {}).get("verified_experiences")
+            or review_reason(state)):
+        return False
+    question = (state.get("question") or "").strip()
+    if not re.fullmatch(r"[一-鿿，。？、；,?！! ]{6,96}", question):
+        return False
+    neutral = re.sub(r"^(?:请问|我想知道|我想了解|我想看)|(?:教|告诉|帮)我", "", question)
+    if (_PERSONAL_OR_RISK.search(neutral.replace("痛风", ""))
+            or any(word in question for word in _HIGH_RISK_WORDS)):
+        return False
+    return bool(_EVIDENCE_REQUEST.search(question) and _DAILY_REQUEST.search(question)
+                and re.search(r"如何|怎么|怎样|安排|计划|食谱|执行|实践|建议|注意什么|顺便|具体|同时|日常|还想", question))
 
 
 def confirmed_consultation(state: Mapping[str, Any], reply: Optional[str]) -> bool:

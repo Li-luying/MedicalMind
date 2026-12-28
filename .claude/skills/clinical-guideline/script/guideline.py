@@ -50,7 +50,7 @@ async def clinical_guideline(query: str, max_results: int = 1) -> Dict[str, Any]
         filter_type="clinical_guideline",
     )
 
-    references = []
+    references: list[dict[str, Any]] = []
     sections = []
     seen = set()
     for doc in results:

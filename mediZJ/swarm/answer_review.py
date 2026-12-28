@@ -8,12 +8,17 @@ from loguru import logger
 
 from mediZJ.core.llm_client import LLMClient
 from mediZJ.core.prompt_loader import PromptLoader
+from mediZJ.lgraph.decompose_rules import public_evidence_question
 from mediZJ.swarm.citations import CITATION_RE, citation_spans, filter_used_citations, normalize_citations, used_citation_indexes
-from mediZJ.swarm.turn_policy import WARNING, urgent_input
+from mediZJ.swarm.turn_policy import WARNING, review_reason, urgent_input
 
 _REVIEW_TIMEOUT = 8.0
 _NUMBER_UNIT = re.compile(r"(?<![\d.])\d+(?:\.\d+)?\s*(?:mg|ml|mmhg|毫克|毫升|微克|%|％|片|粒|小时|分钟|克|次)", re.I)
 _UNCERTAIN = "部分资料不足以核实对应说法，相关引用已移除。"
+_PARTIAL = "部分建议缺少可核实的依据，已省略。"
+_DEPENDENT = re.compile(r"前述|以上所述|上述|前者|后者|同上|该方法|这种情况|否则|如上|另见|第[一二三四五六\d]+[项条点]")
+_RESTRICTION = re.compile(r"不宜|不适合|不能|禁忌|谨慎|避免|慎用|停止|不得|切勿|禁止|就医|急救|危险|仅限|除非|前提|医生|禁用|过敏")
+_UNSAFE_FORMAT = re.compile(r"[\n\r<>\x60]|https?:|]\(", re.I)
 _FALLBACK = {
     "safety": WARNING,
     "medication": "这次未能核实用药建议。请先向医生或药师确认，不要仅凭本次对话自行调整用药。",
@@ -96,6 +101,45 @@ def _review_payload(state: Mapping[str, Any], reason: str, draft: str, refs: lis
     }, ensure_ascii=False)
 
 
+def _reviewed_points(
+    verdict: dict[str, Any], refs: list[dict[str, Any]], draft: str,
+) -> str:
+    """只按复核员明确标为可分离的完整要点取舍，不剪切散文中的原句或条件。"""
+    points = verdict.get("points")
+    if (set(verdict) != {"decision", "points"} or not isinstance(points, list)
+            or not 1 <= len(points) <= 6):
+        raise ValueError("invalid points")
+    retained: list[str] = []
+    partial = False
+    for point in points:
+        if (not isinstance(point, str) or not point.strip() or len(point) > 500
+                or _UNSAFE_FORMAT.search(point)
+                or _DEPENDENT.search(point) or review_reason({"question": point})):
+            raise ValueError("non-independent point")
+        point = point.strip()
+        text, missing = screen_evidence(point, refs)
+        cited = filter_used_citations(text, refs)
+        # 不得只核对末尾的短句却连带放行前后无引文的内容。
+        claims = CITATION_RE.sub("", point).strip("。！？ ")
+        markers = list(citation_spans(point))
+        terms = _terms(claims)
+        if (missing or not cited or not markers or not terms
+                or point[markers[-1][1]:].strip("。！？ ") or re.search("[。！？]", claims)
+                or any(len(terms & _terms(r["content"])) < min(2, len(terms)) for r in cited)
+                or _quantities(text) - _quantities(draft)
+                or _quantities(text) - _quantities(" ".join(r["content"] for r in cited))):
+            if _RESTRICTION.search(point) or urgent_input(point):
+                raise ValueError("cannot remove safety qualification")
+            partial = True
+            continue
+        if text not in retained:
+            retained.append(text)
+    if not retained:
+        raise ValueError("no verified point")
+    body = "\n".join(f"- {point}" for point in retained)
+    return body + "\n\n" + _PARTIAL if partial else body
+
+
 async def review_answer(
     client: LLMClient, state: Mapping[str, Any], reason: str, draft: str,
     refs: list[dict[str, Any]], usage: dict[str, int],
@@ -108,10 +152,18 @@ async def review_answer(
         return (text + "\n\n" + _UNCERTAIN if missing else text), not missing
 
     try:
+        independent = (
+            reason == "complex" and bool(refs) and public_evidence_question(state)
+            and not state.get("timeout_occurred")
+            and not review_reason({"question": draft})
+        )
         reviewer = client.with_reasoning_effort("none")
+        policy = PromptLoader.load("swarm/answer_review.j2")
+        if independent:
+            policy += "\n" + PromptLoader.load("swarm/review_points.j2")
         response = await asyncio.wait_for(reviewer.chat_with_tools(
             messages=[
-                {"role": "system", "content": PromptLoader.load("swarm/answer_review.j2")},
+                {"role": "system", "content": policy},
                 {"role": "user", "content": _review_payload(state, reason, draft, refs)},
             ],
             tools=None, temperature=0, max_tokens=1400, response_format={"type": "json_object"},
@@ -122,7 +174,9 @@ async def review_answer(
             raise ValueError("incomplete review")
         verdict = json.loads(response.content or "")
         decision = verdict["decision"]
-        if decision == "keep":
+        if independent and decision == "points":
+            text = _reviewed_points(verdict, refs, draft)
+        elif decision == "keep":
             if missing or not text.strip():
                 raise ValueError("unsupported claim")
         elif decision in ("revise", "clarify"):
