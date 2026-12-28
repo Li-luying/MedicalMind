@@ -42,6 +42,17 @@ def urgent_input(text: str) -> bool:
     return any(not _NEGATED.search(compact[max(0, m.start()-14):m.start()]) for m in _URGENT.finditer(compact))
 
 
+def recent_urgent_history(state: Mapping[str, Any]) -> bool:
+    """检查最近两轮用户消息是否已处于急症上下文，避免继续弹出常规阻塞问卷。"""
+    history = state.get("recent_history") or []
+    user_messages = [
+        m.get("content", "")
+        for m in history
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    return any(urgent_input(text) for text in user_messages[-2:])
+
+
 def urgent_answers(answers: Any) -> bool:
     """只检查已选中或填写的答案，不把问卷题干或未选中的选项当成症状。"""
     if not isinstance(answers, dict):

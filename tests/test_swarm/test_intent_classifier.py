@@ -441,6 +441,73 @@ class TestGeneralQuestions:
         client.chat.assert_awaited_once()
         client.chat_with_tools_stream.assert_not_called()
 
+    @pytest.mark.parametrize(("question", "reply"), [
+        ("24 乘以 17 等于多少？只回答数字。", "408"),
+        ("1.2 减去 3.7 是多少？", "-2.5"),
+        ("3×8", "24"),
+    ])
+    async def test_bare_number_for_standalone_math(self, question, reply):
+        client = AsyncMock()
+        client.chat.return_value = "\n" + reply + " "
+        result = await IntentClassifier(client).classify_or_answer(question, [])
+        assert result.skip_long_term and result.reply == reply
+        client.chat.assert_awaited_once()
+
+    async def test_bare_calculation_followup_waits_for_complete_stream(self):
+        from mediZJ.core.llm_client import LLMResponse
+
+        chunks = []
+        client = AsyncMock()
+        history = [
+            {"role": "user", "content": "24 乘以 17 等于多少？只回答数字。"},
+            {"role": "assistant", "content": "408"},
+            {"role": "user", "content": "把上一个结果再加 2，只回答数字。"},
+            {"role": "assistant", "content": "410"},
+        ]
+
+        async def model(**kwargs):
+            for chunk in ("4", "1", "1"):
+                kwargs["on_content_token"](chunk)
+                assert not chunks
+            return LLMResponse("411", [], "stop")
+
+        client.chat_with_tools_stream.side_effect = model
+        result = await IntentClassifier(client).classify_or_answer(
+            "再加 1", history, chunks.append
+        )
+        assert result.skip_long_term and result.reply == "411" and chunks == ["411"]
+        client.chat_with_tools_stream.assert_awaited_once()
+        client.chat.assert_not_called()
+
+    @pytest.mark.parametrize(("question", "prior", "reply", "finish"), [
+        ("120/80", [], "120", "stop"),
+        ("每天服用 2 片，再加 1 片可以吗", [], "3", "stop"),
+        ("2+3，我头痛", [], "5", "stop"),
+        ("2+3", [], "5 毫克", "stop"),
+        ("2+3", [], "5", "length"),
+        ("2+3", [], "5", "content_filter"),
+        ("2+3", [], "[[MEDICAL]]", "stop"),
+        ("2+3", [], "<think>内部</think>5", "stop"),
+        ("再加 2", [], "4", "stop"),
+        ("把上一个结果再加 2，只回答数字。", ["这个药每天吃几片？", "1"], "3", "stop"),
+        ("再加 1", ["算一下1+2", "3片"], "4", "stop"),
+        ("再加 1", ["算一下1+2"], "4", "stop"),
+        ("再加 1", ["再乘 2", "4"], "5", "stop"),
+        ("2+3", ["血糖正常值是多少", "5"], "5", "stop"),
+    ])
+    async def test_bare_number_does_not_bypass_medical_route(self, question, prior, reply, finish):
+        from mediZJ.core.llm_client import LLMResponse
+
+        client = AsyncMock()
+        client.chat_with_tools_stream.return_value = LLMResponse(reply, [], finish)
+        history = [
+            {"role": role, "content": text}
+            for role, text in zip(("user", "assistant"), prior)
+        ]
+        chunks = []
+        result = await IntentClassifier(client).classify_or_answer(question, history, chunks.append)
+        assert not result.skip_long_term and not result.reply and not chunks
+
     @pytest.mark.parametrize(("text", "source"), [
         ("[[MEDICAL]]", "llm"), ("", "fallback"), ("<!--final-->", "fallback"),
         ("内部文字<!--final-->答案", "fallback"), ("未知格式", "fallback"),
@@ -484,3 +551,94 @@ class TestGeneralQuestions:
         assert chunks == ["已经输出"]
         with pytest.raises(ConnectionError):
             await LeadAgent(client).chat_reply("你好", event_callback=lambda _: None)
+
+    @pytest.mark.parametrize("question", ["你真的很蠢", "你这回复的也太慢了吧"])
+    async def test_unmarked_casual_reply_recovered_via_json_gate(self, question):
+        from mediZJ.core.llm_client import LLMResponse
+
+        reply = "抱歉让你久等了，你可以直接告诉我需要什么帮助。"
+        client = AsyncMock()
+        client.chat_with_tools_stream.return_value = LLMResponse(reply, [], "stop")
+        client.chat.return_value = json.dumps(
+            {"intent": "others", "confidence": 0.96, "reason": "吐槽回复慢"}, ensure_ascii=False
+        )
+        chunks = []
+        history = [
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": "你好，有什么可以帮您？"},
+        ]
+        result = await IntentClassifier(client).classify_or_answer(question, history, chunks.append)
+        assert result.intent == "others"
+        assert result.source == "llm"
+        assert result.reply == reply
+        assert chunks == [reply]
+        assert client.chat_with_tools_stream.await_args.kwargs["reasoning_effort"] == "none"
+        assert client.chat.await_args.kwargs["reasoning_effort"] == "none"
+        assert "你好" in client.chat.await_args.args[0][1]["content"]
+
+    async def test_unmarked_medical_leak_discards_draft_and_routes_to_clean_chat(self):
+        from mediZJ.core.llm_client import LLMResponse
+
+        client = AsyncMock()
+        client.chat_with_tools_stream.return_value = LLMResponse(
+            "抱歉让你久等，请立即打120前往有产科的医院平卧。", [], "stop"
+        )
+        client.chat.return_value = json.dumps(
+            {"intent": "others", "confidence": 0.9, "reason": "仅抱怨速度"}, ensure_ascii=False
+        )
+        chunks = []
+        result = await IntentClassifier(client).classify_or_answer("你回复太慢了", [], chunks.append)
+        assert result.intent == "others"
+        assert result.source == "llm"
+        assert result.reply == ""
+        assert chunks == []
+
+    async def test_unmarked_medical_question_stays_medical_via_json_gate(self):
+        from mediZJ.core.llm_client import LLMResponse
+
+        client = AsyncMock()
+        client.chat_with_tools_stream.return_value = LLMResponse("建议多喝水观察。", [], "stop")
+        client.chat.return_value = json.dumps(
+            {"intent": "medical", "confidence": 0.95, "reason": "症状咨询"}, ensure_ascii=False
+        )
+        chunks = []
+        result = await IntentClassifier(client).classify_or_answer("发烧39度怎么办", [], chunks.append)
+        assert result.intent == "medical"
+        assert result.source == "llm"
+        assert result.reply == ""
+        assert chunks == []
+
+    async def test_unmarked_urgent_question_skips_json_recovery(self):
+        from mediZJ.core.llm_client import LLMResponse
+
+        client = AsyncMock()
+        client.chat_with_tools_stream.return_value = LLMResponse("请尽快处理。", [], "stop")
+        chunks = []
+        result = await IntentClassifier(client).classify_or_answer(
+            "我现在羊水破了 要生娃了", [], chunks.append
+        )
+        assert result.intent == "medical"
+        assert result.source == "fallback"
+        assert result.reply == ""
+        assert chunks == []
+        client.chat.assert_not_awaited()
+
+    async def test_chat_reasoning_effort_defaults_to_none_and_respects_override(self, mock_llm_client):
+        from mediZJ.swarm.lead_agent import LeadAgent
+
+        create_mock = AsyncMock(
+            return_value=make_mock_openai_response(content=json.dumps({"intent": "others", "confidence": 0.9}))
+        )
+        mock_llm_client.client.chat.completions.create = create_mock
+        await IntentClassifier(mock_llm_client).classify("今天天气不错")
+        assert create_mock.await_args.kwargs["reasoning_effort"] == "none"
+
+        lead_client = AsyncMock()
+        lead_client.chat.return_value = "你好！"
+        await LeadAgent(lead_client).chat_reply("你好")
+        assert lead_client.chat.await_args.kwargs["reasoning_effort"] == "none"
+
+        custom_lead = LeadAgent(lead_client)
+        custom_lead.chat_reasoning_effort = "high"
+        await custom_lead.chat_reply("你好")
+        assert lead_client.chat.await_args.kwargs["reasoning_effort"] == "high"

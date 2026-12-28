@@ -3,7 +3,7 @@
 import pytest
 
 from mediZJ.api.models.chat import ChatRequest
-from mediZJ.api.services.chat_service import _resolve_effort
+from mediZJ.api.services.chat_service import _resolve_chat_effort, _resolve_effort
 from mediZJ.swarm.intent_classifier import try_rule_classify
 
 
@@ -54,3 +54,16 @@ def test_preserves_fixed_effort(effort):
 def test_old_clients_sending_null_get_same_policy_as_omission():
     for question, expected in (("你好", "none"), ("我头晕", "low")):
         assert _resolve_effort(ChatRequest(question=question, reasoning_effort=None)) == expected
+
+
+@pytest.mark.parametrize(("effort", "expected"), [
+    (None, "none"),
+    ("auto", "none"),
+    ("low", "none"),
+    ("none", "none"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "xhigh"),
+])
+def test_chat_effort_disables_reasoning_unless_explicitly_raised(effort, expected):
+    assert _resolve_chat_effort(ChatRequest(question="你回复太慢了", session_id="s1", reasoning_effort=effort)) == expected

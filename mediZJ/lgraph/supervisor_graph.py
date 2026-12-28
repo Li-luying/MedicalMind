@@ -31,7 +31,14 @@ from mediZJ.knowledge.evidence import plan_followup
 from mediZJ.lgraph.supervisor_state import SupervisorState, WorkerInput
 from mediZJ.lgraph.agent_subgraph import build_agent_subgraph
 from mediZJ.lgraph.tool_registry import ToolRegistry, prefetch_education
-from mediZJ.swarm.turn_policy import QUICK_TOPICS, clear_followup, urgent_answers, urgent_input, review_reason
+from mediZJ.swarm.turn_policy import (
+    QUICK_TOPICS,
+    clear_followup,
+    recent_urgent_history,
+    review_reason,
+    urgent_answers,
+    urgent_input,
+)
 from mediZJ.swarm.citations import normalize_citations
 from mediZJ.swarm.answer_review import review_answer
 from mediZJ.lgraph.decompose_rules import (
@@ -94,9 +101,10 @@ async def retrieve_memories_with_intent_gate(
                 and first_turn_education({**state, "recent_history": []}) in QUICK_TOPICS):
             recent_history = []
         current = {**state, "recent_history": recent_history}
-        if allow_intake:
+        active_emergency = urgent_input(question) or recent_urgent_history(current)
+        if allow_intake and not active_emergency:
             topic = intake_topic(current)
-        skip = skip or bool(topic) or urgent_input(question) or bool(first_turn_education(current)) or _semantic_education(current) or (
+        skip = skip or bool(topic) or active_emergency or bool(first_turn_education(current)) or _semantic_education(current) or (
             _clear_followup(current) and try_rule_decompose(current) is not None
         )
     similar_memories: List[Dict[str, Any]] = []
@@ -433,7 +441,11 @@ def build_supervisor_graph(
                     },
                 ))
 
-        if not temporary and (urgent_input(state["question"]) or urgent_answers(state.get("clarify_answers"))):
+        if not temporary and (
+            urgent_input(state["question"])
+            or urgent_answers(state.get("clarify_answers"))
+            or recent_urgent_history(state)
+        ):
             # 初始告警或答卷新增危险信号已实时显示，不再让用户等待下一份问卷。
             return {"clarify_complete": True, "collected_info": _merge_clarify_info(
                 state.get("clarify_rounds", [])

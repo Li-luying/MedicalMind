@@ -172,6 +172,7 @@ class SwarmCoordinator:
         *,
         defer_medical: bool = False,
         reasoning_effort: Optional[ReasoningEffort] = None,
+        chat_reasoning_effort: Optional[ReasoningEffort] = "none",
         answer_style: str = "auto",
         review_answers: bool = False,
         adaptive_rag: bool = False,
@@ -208,7 +209,11 @@ class SwarmCoordinator:
         else:
             self.lead_agent.channel_instructions = "\n\n" + PromptLoader.load("swarm/qq_consultation.j2")
         self.lead_agent.answer_instructions = self.answer_instructions
-        self.intent_classifier = IntentClassifier(llm_client=self.llm_client)
+        self.lead_agent.chat_reasoning_effort = chat_reasoning_effort
+        self.intent_classifier = IntentClassifier(
+            llm_client=self.llm_client,
+            chat_reasoning_effort=chat_reasoning_effort,
+        )
         self.intent_classifier.answer_instructions = self.answer_instructions
         self._workers: Dict[str, Worker] = {}
         self._tool_registry: Optional["ToolRegistry"] = (
@@ -352,7 +357,7 @@ class SwarmCoordinator:
         trace_id = trace_id or str(uuid.uuid4())
         trace_collector = self._init_trace(trace_id)
 
-        logger.info(f"[LangGraph] Processing (session={session_id}): {question[:300]}{'...' if len(question) > 300 else ''}")
+        logger.info("[LangGraph] Processing (session={}, characters={})", session_id, len(question))
 
         graph = self.build_graph(event_callback=self.event_callback)
         task_id = (context or {}).get("task_id")

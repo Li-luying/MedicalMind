@@ -11,6 +11,7 @@ question_for_user 工具 — 向用户发送结构化问卷，收集诊断所需
 """
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any, Dict, Callable
 
@@ -49,6 +50,15 @@ except ImportError:
 
 # ===== XML 解析 =====
 
+_RAW_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+_RAW_LT_RE = re.compile(r"<(?!/?(?:questions|question|text|suggest)(?=[\s/>]))")
+
+
+def _sanitize_questionnaire_xml(xml: str) -> str:
+    """转义问卷文本中未转义的 & 和非白名单标签的 <（如 "<37周"）。"""
+    return _RAW_LT_RE.sub("&lt;", _RAW_AMP_RE.sub("&amp;", xml))
+
+
 def parse_questionnaire(xml: str):
     """解析 XML 问卷为 Question 对象列表。
 
@@ -65,7 +75,16 @@ def parse_questionnaire(xml: str):
     xml = xml.strip()
     if not xml.startswith("<questions"):
         xml = f"<questions>{xml}</questions>"
-    return Questions.from_xml(xml).questions
+    try:
+        return Questions.from_xml(xml).questions
+    except Exception as original_exc:
+        sanitized = _sanitize_questionnaire_xml(xml)
+        if sanitized != xml:
+            try:
+                return Questions.from_xml(sanitized).questions
+            except Exception:
+                pass
+        raise original_exc
 
 
 # ===== Schema 构建（供前端校验） =====

@@ -11,7 +11,14 @@ from mediZJ.core.llm_client import LLMResponse
 from mediZJ.lgraph.supervisor_graph import _semantic_education
 from mediZJ.swarm.answer_review import review_answer, screen_evidence
 from mediZJ.swarm.intent_classifier import IntentClassifier, education_topic
-from mediZJ.swarm.turn_policy import WARNING, clear_followup, review_reason, urgent_answers, urgent_input
+from mediZJ.swarm.turn_policy import (
+    WARNING,
+    clear_followup,
+    recent_urgent_history,
+    review_reason,
+    urgent_answers,
+    urgent_input,
+)
 
 
 @pytest.mark.parametrize("question", [
@@ -275,3 +282,84 @@ async def test_greeting_does_not_force_a_second_questionnaire(previous, question
     assert result["skip_long_term_retrieval"] is standalone
     assert bool(result["recent_history"]) is not standalone
     assert len(state["recent_history"]) == 2
+
+
+@pytest.mark.parametrize("question", [
+    "我现在羊水破了 要生娃了", "胎膜早破", "感觉有羊水流出", "破水了怎么办", "疑似脐带脱出",
+])
+def test_obstetric_emergency_triggers_urgent_input(question):
+    assert urgent_input(question)
+    assert review_reason({"question": question}) == "safety"
+
+
+@pytest.mark.parametrize("question", ["什么是胎膜早破？", "没有破水", "无羊水流出"])
+def test_obstetric_education_or_negation_does_not_alarm(question):
+    assert not urgent_input(question)
+
+
+async def test_recent_urgent_history_skips_blocking_questionnaire():
+    from mediZJ.lgraph.supervisor_graph import build_supervisor_graph
+
+    urgent_state = {
+        "question": "我说我都快疼死了",
+        "recent_history": [
+            {"role": "user", "content": "我现在羊水破了 要生娃了"},
+            {"role": "assistant", "content": "请立即拨打 120 前往医院产科。"},
+        ],
+    }
+    assert recent_urgent_history(urgent_state)
+    assert not recent_urgent_history({
+        "question": "还需要注意什么",
+        "recent_history": [{"role": "user", "content": "什么是胎膜早破？"}],
+    })
+
+    coordinator = Mock()
+    coordinator.questionnaire_manager = object()
+    coordinator.experience_reader = None
+    coordinator.review_answers = False
+    coordinator.prepare_medical = None
+    coordinator.lead_agent = Mock()
+    coordinator.lead_agent.agent_id = "lead_agent"
+    coordinator.lead_agent._get_clarify_system_prompt.return_value = "sys"
+    coordinator.lead_agent.llm_client = Mock(chat_with_tools=AsyncMock())
+    coordinator.lead_agent.assess_and_decompose = AsyncMock(return_value={
+        "subtasks": [{"id": "s1", "type": "knowledge_search", "description": "急诊提示", "assigned_agent": "consultation_agent"}]
+    })
+    coordinator.lead_agent.set_on_thinking = lambda *a, **k: None
+    coordinator.lead_agent.set_on_thinking_done = lambda *a, **k: None
+    coordinator.short_term_memory = Mock(
+        get_recent_messages=AsyncMock(return_value=urgent_state["recent_history"]),
+        add_message=AsyncMock(return_value=None),
+    )
+    coordinator.long_term_memory = Mock(search_similar_sessions=AsyncMock(return_value=[]))
+    coordinator.personal_profile = Mock(to_text=lambda: "暂无")
+    coordinator._refresh_worker_profiles = lambda *a, **k: None
+    coordinator._save_session_summary = lambda *a, **k: None
+    coordinator.format_references_section = lambda refs: ""
+    coordinator.extract_suggestions = lambda text: []
+    coordinator.intent_classifier = Mock(classify=AsyncMock(return_value=Mock(
+        intent="medical", confidence=0.9, source="rule", reason="pain", skip_long_term=False, reply="",
+    )))
+    worker = Mock()
+    worker.config = {"max_iterations": 2}
+    worker.channel_instructions = ""
+    worker.user_context = ""
+    worker.short_term_memory = None
+    worker.on_thinking = None
+    worker.on_tool_step = None
+    worker.on_thinking_done = None
+    worker.on_content_token = None
+    coordinator.get_worker = lambda agent_id: worker
+
+    from unittest.mock import patch
+    fake_subgraph = Mock(ainvoke=AsyncMock(return_value={"final_answer": "请立即就医", "references": [], "usage": {}}))
+    with patch("mediZJ.lgraph.supervisor_graph.build_agent_subgraph", return_value=fake_subgraph):
+        graph = build_supervisor_graph(coordinator, tool_registry=None, hitl_enabled=True)
+        out = await graph.ainvoke(
+            {"question": "我说我都快疼死了", "session_id": "emg-1"},
+            config={"configurable": {"thread_id": "emg-1"}},
+        )
+    assert out["clarify_complete"] is True
+    assert not out.get("clarify_pending")
+    coordinator.lead_agent.llm_client.chat_with_tools.assert_not_awaited()
+    coordinator.long_term_memory.search_similar_sessions.assert_not_awaited()

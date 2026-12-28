@@ -251,6 +251,14 @@ def _resolve_effort(request: ChatRequest) -> ReasoningEffort:
     return fallback
 
 
+def _resolve_chat_effort(request: ChatRequest) -> ReasoningEffort:
+    """普通对话与开放分流默认关闭深度推理，仅保留显式中/高/极高档。"""
+    effort = request.reasoning_effort or DEFAULT_CHAT_EFFORT
+    if effort in ("medium", "high", "xhigh"):
+        return effort
+    return "none"
+
+
 def _preload_medical(request: ChatRequest) -> bool:
     """确定是医疗输入时可并行预取。开放问题等分流结果，非医疗问题不查经验。"""
     # 独立科普的经验读取移到检索预取之后，两者并发执行。
@@ -312,6 +320,7 @@ async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> Chat
         questionnaire_manager=manager,
         defer_medical=True,
         reasoning_effort=_resolve_effort(request),
+        chat_reasoning_effort=_resolve_chat_effort(request),
         answer_style=request.answer_style,
         review_answers=True,
         adaptive_rag=adaptive_rag,
@@ -477,6 +486,7 @@ async def _chat_stream_impl(
         questionnaire_manager=manager,
         defer_medical=True,
         reasoning_effort=_resolve_effort(chat_req),
+        chat_reasoning_effort=_resolve_chat_effort(chat_req),
         answer_style=chat_req.answer_style,
         review_answers=True,
         adaptive_rag=adaptive_rag,

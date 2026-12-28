@@ -120,6 +120,40 @@ def is_plain_chat(question: str) -> bool:
     return all(_SOCIAL.fullmatch(part.strip()) is not None for part in parts)
 
 
+# 有些网关会严格服从“只回答数字”，连系统要求的正文标记也省略。
+# 只接受完整的纯算式和纯数字。斜杠、连字符可能是血压或范围，不作除法、减法处理。
+_NUMBER = r"[0-9]{1,10}(?:\.[0-9]{1,10})?"
+_OP = r"(?:加上?|减去?|乘以?|除以?|[+×*÷])"
+_SUFFIX = r"(?:等于多少|是多少|等于几|等于|=)?[？?，,。]?(?:只(?:回答|输出|给出|返回)(?:数字|结果|答案))?[。.!！]?"
+_EXPRESSION = re.compile(rf"(?:请(?:问)?|帮我)?(?:计算|算一下)?{_NUMBER}{_OP}{_NUMBER}{_SUFFIX}")
+_CONTINUE = re.compile(rf"(?:把|将|用)?(?:上(?:一?[次步]|一个)的?结果|刚才的?结果)?再{_OP}{_NUMBER}{_SUFFIX}")
+_ANSWER_NUMBER = re.compile(rf"-?{_NUMBER}")
+
+
+def _plain_calculation(question: str, history: list[dict[str, str]], reply: str) -> bool:
+    """仅在可见历史是由独立算式开始的连续算术对话时接受无标记的数字。"""
+    if not _ANSWER_NUMBER.fullmatch(reply) or len(history) % 2 or len(question) > 120:
+        return False
+
+    def is_expression(text: str, followup: bool) -> bool:
+        compact = "".join(text.split())
+        return bool(_EXPRESSION.fullmatch(compact) or (followup and _CONTINUE.fullmatch(compact)))
+
+    if not is_expression(question, bool(history)):
+        return False
+    for index in range(0, len(history), 2):
+        previous, answer = history[index:index + 2]
+        if (
+            previous["role"] != "user"
+            or answer["role"] != "assistant"
+            or len(previous["content"]) > 120
+            or not is_expression(previous["content"], index > 0)
+            or not _ANSWER_NUMBER.fullmatch(answer["content"].strip())
+        ):
+            return False
+    return True
+
+
 @dataclass
 class IntentResult:
     """意图识别结果。"""
@@ -161,6 +195,46 @@ def try_rule_classify(question: str) -> IntentResult | None:
     )
 
 
+_UNMARKED_FORBIDDEN = (
+    "<!--",
+    FINAL_MARKER,
+    _MEDICAL_MARKER,
+    _EDUCATION_MARKER,
+    "<think",
+    "</think",
+    "<tool_call",
+    "<function_call",
+    "<invoke",
+)
+_MEDICAL_ADVICE_RE = re.compile(
+    r"就医|急诊|120|急救|医院|诊断|确诊|服药|用药|剂量|毫克|mg|处方|产科|破水|症状|禁忌|遵医嘱|平卧",
+    re.IGNORECASE,
+)
+
+
+def _is_clean_unmarked_reply(raw: str) -> bool:
+    text = raw.strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    return not any(token.lower() in lowered for token in _UNMARKED_FORBIDDEN)
+
+
+def _looks_like_medical_advice(text: str) -> bool:
+    return bool(_MEDICAL_ADVICE_RE.search(text))
+
+
+def _format_gate_history(history: list[dict[str, Any]]) -> str:
+    lines = []
+    for item in history[-4:]:
+        role = item.get("role")
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            label = "用户" if role == "user" else "助手"
+            lines.append(f"{label}：{content[:120]}")
+    return "\n".join(lines)
+
+
 class IntentClassifier:
     """意图识别器：医疗关键词、完整闲聊规则和 LLM 兜底判断。
 
@@ -172,6 +246,7 @@ class IntentClassifier:
         self,
         llm_client: LLMClient | None = None,
         timeout: float | None = None,
+        chat_reasoning_effort: Optional[str] = "none",
     ) -> None:
         self.answer_instructions = ""
         self.llm_client = llm_client or LLMClient()
@@ -180,6 +255,7 @@ class IntentClassifier:
             if timeout is not None
             else float(os.getenv("INTENT_CLASSIFIER_TIMEOUT", "15"))
         )
+        self.chat_reasoning_effort = chat_reasoning_effort
 
     async def classify(self, question: str) -> IntentResult:
         """对用户输入进行意图识别。
@@ -196,8 +272,21 @@ class IntentClassifier:
         if rule_result is not None:
             return rule_result
 
+        return await self._classify_json(question, [])
+
+    async def _classify_json(
+        self,
+        question: str,
+        history: list[dict[str, Any]],
+        *,
+        timeout: float | None = None,
+    ) -> IntentResult:
         try:
-            prompt = PromptLoader.render("memory/intent_gate.j2", question=question)
+            gate_history = _format_gate_history(history)
+            if gate_history:
+                prompt = PromptLoader.render("memory/intent_gate.j2", question=question, history=gate_history)
+            else:
+                prompt = PromptLoader.render("memory/intent_gate.j2", question=question)
             raw = await asyncio.wait_for(
                 self.llm_client.chat(
                     [
@@ -209,8 +298,9 @@ class IntentClassifier:
                     ],
                     temperature=0,
                     response_format={"type": "json_object"},
+                    reasoning_effort="none",
                 ),
-                timeout=self.timeout,
+                timeout=self.timeout if timeout is None else timeout,
             )
             return self._normalize(json.loads(raw))
         except (asyncio.TimeoutError, json.JSONDecodeError, KeyError) as exc:
@@ -250,6 +340,9 @@ class IntentClassifier:
 
         # 此调用可能生成完整长回答，沿用上游读超时和主图请求超时。
         # 单独 classify() 使用的短分类超时不能截断程序、长文等正文。
+        options: Dict[str, Any] = {}
+        if self.chat_reasoning_effort:
+            options["reasoning_effort"] = self.chat_reasoning_effort
         complete = True
         try:
             if on_content:
@@ -257,11 +350,12 @@ class IntentClassifier:
                     messages=messages, tools=None, temperature=0.3,
                     on_content_token=router.on_content_token,
                     on_reasoning_token=notify_once,
+                    **options,
                 )
                 raw = response.content or ""
                 complete = response.finish_reason == "stop" and not response.tool_calls
             else:
-                raw = await self.llm_client.chat(messages, temperature=0.3)
+                raw = await self.llm_client.chat(messages, temperature=0.3, **options)
         except Exception as exc:
             if router.content_started:
                 raise
@@ -278,6 +372,30 @@ class IntentClassifier:
                 return IntentResult(_OTHERS, 1.0, "llm", "直接回答非医疗问题", reply=reply)
         if router.content_started:
             raise ValueError("Inconsistent response after first token")
+        if complete and _plain_calculation(question, messages[1:-1], raw.strip()):
+            reply = raw.strip()
+            if on_content:
+                on_content(reply)
+            return IntentResult(_OTHERS, 1.0, "rule", "纯算术回答", reply=reply)
+        from mediZJ.swarm.turn_policy import urgent_input
+
+        if complete and not urgent_input(question) and _is_clean_unmarked_reply(raw):
+            verified = await self._classify_json(
+                question, messages[1:-1], timeout=min(self.timeout, 8.0),
+            )
+            if verified.source == "llm" and verified.intent == _OTHERS and verified.confidence >= 0.7:
+                reply = raw.strip()
+                if not _looks_like_medical_advice(reply):
+                    if on_content:
+                        on_content(reply)
+                    return IntentResult(
+                        _OTHERS, verified.confidence, "llm", verified.reason or "直接回答非医疗问题", reply=reply,
+                    )
+                return IntentResult(
+                    _OTHERS, verified.confidence, "llm", verified.reason or "非医疗对话", reply="",
+                )
+            if verified.source == "llm" and verified.intent == _MEDICAL:
+                return IntentResult(_MEDICAL, verified.confidence, "llm", verified.reason or "健康咨询")
         return self._fallback(reason="未收到可识别的分流标记")
 
     @staticmethod

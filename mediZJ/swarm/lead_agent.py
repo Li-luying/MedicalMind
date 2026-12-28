@@ -115,6 +115,7 @@ class LeadAgent:
         self.questionnaire_manager = questionnaire_manager
         self.channel_instructions = ""
         self.answer_instructions = ""
+        self.chat_reasoning_effort: Optional[str] = "none"
         self.on_thinking: Optional[Callable] = None
         self.on_thinking_done: Optional[Callable] = None
 
@@ -189,6 +190,9 @@ class LeadAgent:
                 )},
             ]
 
+            options: Dict[str, Any] = {}
+            if self.chat_reasoning_effort:
+                options["reasoning_effort"] = self.chat_reasoning_effort
             if event_callback:
                 def _on_content_token(token: str) -> None:
                     nonlocal content_started
@@ -204,6 +208,7 @@ class LeadAgent:
                     tools=None,
                     temperature=0.7,
                     on_content_token=_on_content_token,
+                    **options,
                 )
                 # chat_with_tools_stream 返回 LLMResponse，取 content
                 answer_text = answer.content or ""
@@ -211,6 +216,7 @@ class LeadAgent:
                 answer_text = await self.llm_client.chat(
                     messages,
                     temperature=0.7,
+                    **options,
                 )
         except Exception as e:
             if content_started:
