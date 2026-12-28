@@ -46,6 +46,9 @@ export interface StreamCallbacks {
   onStreamEnd?: () => void
 }
 
+// 服务端在没有可公开内容时每 15 秒发送一个空行。四次未收到数据才判定断流。
+const IDLE_MS = 60_000
+
 export function useSSE() {
   let controller: AbortController | null = null
 
@@ -55,6 +58,21 @@ export function useSSE() {
     controller = active
     const { signal } = active
     let terminal = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    function clearTimer() {
+      clearTimeout(timer)
+    }
+
+    function expectData() {
+      clearTimer()
+      timer = setTimeout(() => {
+        if (terminal || signal.aborted || controller !== active) return
+        terminal = true
+        active.abort()
+        callbacks.onError?.({ error: '长时间未收到服务器响应，请检查网络后重试。' })
+      }, IDLE_MS)
+    }
 
     function dispatch(line: string) {
       if (!line.trim() || terminal || signal.aborted || controller !== active) return
@@ -150,7 +168,9 @@ export function useSSE() {
     function cancelReader() {
       void reader?.cancel().catch(() => {})
     }
+    signal.addEventListener('abort', clearTimer, { once: true })
     try {
+      expectData()
       const response = await sessionFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -165,12 +185,14 @@ export function useSSE() {
       }
       if (!response.body) throw new Error('未收到回答，请重试')
       reader = response.body.getReader()
+      expectData()
       signal.addEventListener('abort', cancelReader, { once: true })
       const decoder = new TextDecoder()
       let buffer = ''
       while (!terminal && !signal.aborted && controller === active) {
         const { done, value } = await reader.read()
-        if (done) break
+        if (done || signal.aborted || controller !== active) break
+        if (value.byteLength) expectData()
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''
@@ -185,6 +207,8 @@ export function useSSE() {
       // 已完整收到结束事件时，底层连接随后断开不应覆盖最终答案。
       if (!terminal && !signal.aborted && controller === active) throw error
     } finally {
+      clearTimer()
+      signal.removeEventListener('abort', clearTimer)
       signal.removeEventListener('abort', cancelReader)
       if (terminal && !signal.aborted) cancelReader()
       reader?.releaseLock()

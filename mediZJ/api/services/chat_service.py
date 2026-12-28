@@ -328,15 +328,12 @@ async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> Chat
         )),
         timeout=_REQUEST_TIMEOUT,
     )
-    # 等待长期记忆保存完成（最多 30 秒，超时降级不阻塞）
-    ltm_task = result.get('_ltm_save_task')
-    if ltm_task and not ltm_task.done():
-        try:
-            await asyncio.wait_for(ltm_task, timeout=30.0)
-        except asyncio.TimeoutError:
-            logger.warning(f"LTM save timeout in non-stream for session={session_id}")
-        except Exception as e:
-            logger.error(f"LTM save error in non-stream: {e}")
+    # 与流式请求一样，长期记忆任务由协调器持有并在停机时回收。
+    # 保持非流式原有的 30 秒预算，但不占用会话锁等待提取或远端写入。
+    ltm_task = result.pop("_ltm_save_task", None)
+    if ltm_task is not None and not ltm_task.done():
+        timeout = asyncio.get_running_loop().call_later(30.0, ltm_task.cancel)
+        ltm_task.add_done_callback(lambda _: timeout.cancel())
 
     # 持久化到 SQLite + Milvus（同步驱动，下线程避免阻塞事件循环）
     persist_session_id = result.get("session_id", session_id)
@@ -635,6 +632,13 @@ async def _chat_stream_impl(
         if mapped_type == "agent_thinking":
             d = event.data
             agent = event.source_agent
+            if not include_internal:
+                # 普通用户只需要阶段，原始推理不进入缓冲、持久化或响应。
+                _yield_event(mapped_type, {
+                    "source_agent": agent,
+                    "data": {key: d[key] for key in ("phase", "iteration", "status", "topic") if key in d},
+                })
+                return
             iteration = d.get("iteration", 0)
             phase = d.get("phase", "")
             key = f"{agent}:{phase}:{iteration}"
@@ -703,7 +707,7 @@ async def _chat_stream_impl(
                     [get_event, process_task, disconnect_task],
                     timeout=(
                         max(0.0, _last_think_flush + THINK_FLUSH_INTERVAL - _time.monotonic())
-                        if _think_buf else 15
+                        if _think_buf else None
                     ),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
@@ -716,11 +720,7 @@ async def _chat_stream_impl(
                     get_event.cancel()
                     await asyncio.gather(get_event, return_exceptions=True)
             if not ready:
-                # 先撤销待取事件的协程，避免心跳发送期间吞掉下一条消息。
-                if _think_buf:
-                    _flush_think_buffer(force=True)
-                else:
-                    yield "\n"
+                _flush_think_buffer(force=True)
             for line in _emit_pending():
                 yield line
 
@@ -739,17 +739,11 @@ async def _chat_stream_impl(
         wait_started = _time.monotonic()
         answer_task = asyncio.create_task(answer_queue.get())
         try:
-            while True:
-                ready, _ = await asyncio.wait(
-                    [answer_task, disconnect_task],
-                    timeout=15,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if disconnect_task in ready:
-                    return
-                if answer_task in ready:
-                    break
-                yield "\n"
+            ready, _ = await asyncio.wait(
+                [answer_task, disconnect_task], return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnect_task in ready:
+                return
             answers = answer_task.result()
         finally:
             if not answer_task.done():

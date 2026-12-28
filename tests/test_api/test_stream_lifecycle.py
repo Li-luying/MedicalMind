@@ -482,3 +482,60 @@ async def test_urgent_alert_precedes_long_work_or_questionnaire_resume(stream_en
     finally:
         await gen.aclose()
     assert_released(sid)
+
+
+async def test_non_stream_persists_without_waiting_for_remote_memory(stream_env, monkeypatch):
+    sid = "background-memory"
+    release = asyncio.Event()
+    pending = asyncio.create_task(release.wait())
+    saved = []
+
+    class Probe(ImmediateCoordinator):
+        def __init__(self, event_callback=None, **kwargs):
+            super().__init__(event_callback)
+
+        async def process(self, question, context, session_id):
+            return {"answer": "已核对的正文", "session_id": session_id, "_ltm_save_task": pending}
+
+    def persist(session_id, request, result, events):
+        saved.append((session_id, result["answer"], "_ltm_save_task" in result))
+        return {"assistant_message_id": "saved-turn"}
+
+    monkeypatch.setattr(chat, "SwarmCoordinator", Probe)
+    monkeypatch.setattr(chat, "_persist_session_turn", persist)
+    try:
+        result = await asyncio.wait_for(
+            chat.chat_non_stream(ChatRequest(question="测试", session_id=sid)), timeout=1,
+        )
+        assert result.assistant_message_id == "saved-turn"
+        assert saved == [(sid, "已核对的正文", False)]
+        assert not pending.done()
+        assert_released(sid)
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+    assert not pending.cancelled()
+
+
+async def test_heartbeat_disconnect_releases_pending_questionnaire(stream_env, monkeypatch):
+    from mediZJ.api.services import chat_response
+    from mediZJ.api.routers.chat import chat_stream_endpoint
+
+    monkeypatch.setattr(chat_response, "_HEARTBEAT_SECONDS", 0.02)
+    sid = "disconnect-form"
+    response = await chat_stream_endpoint(
+        ChatRequest(question="测试", session_id=sid), stream_env, {"role": "user", "user_id": "fixture"},
+    )
+    events = []
+
+    async def send(frame):
+        body = frame.get("body")
+        if body == b"\n" and "agent_questionnaire" in events:
+            raise OSError("disconnected")
+        if body and body.strip():
+            events.append(json.loads(body)["event"])
+
+    with pytest.raises(OSError):
+        await asyncio.wait_for(response.stream_response(send), 1)
+    assert events == ["start", "agent_questionnaire"]
+    assert_released(sid)

@@ -1,9 +1,9 @@
 """问答路由"""
 import asyncio
 from fastapi import APIRouter, Depends, Request, UploadFile, File, HTTPException
-from starlette.responses import StreamingResponse
 
 from mediZJ.api.models.chat import ChatRequest, ChatResponse, MessageHistory, MessageItem, AnswerRequest, AnswerResponse
+from mediZJ.api.services.chat_response import ChatStreamResponse
 from mediZJ.api.services.chat_service import (
     chat_non_stream,
     chat_stream,
@@ -92,18 +92,12 @@ async def chat_stream_endpoint(
 ):
     """流式问答（换行分隔 JSON）"""
     authenticated_request = _owned_request(chat_req, user)
-    return StreamingResponse(
+    return ChatStreamResponse(
         chat_stream(
             authenticated_request,
             http_request,
             include_internal=user["role"] == "admin",
-        ),
-        media_type="application/x-ndjson",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        }
+        )
     )
 
 
