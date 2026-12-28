@@ -7,64 +7,54 @@ const md = new MarkdownIt({
   typographer: true,
 }).disable('image') // 模型回复不得在用户打开对话时自动访问第三方图片
 
-// 正则匹配引用标注: [1], [1,2], [1-3], [1,2-4] 等
-// eslint-disable-next-line no-useless-escape
-const CITATION_RE = /\[(\d+(?:[,\-]\d+)*)\]/g
+// 只处理 Markdown 解析器生成的普通文字。数字链接、链接目标和代码不属于引用。
+const marker = /\[([\d,，\t -]{1,128})\]/g
+interface RenderContext {
+  sources?: ReadonlySet<number>
+  linkDepth: number
+}
 
-const SENTINEL = '\0'
-
-/**
- * 在 HTML 文本中将引用标注 [N] 转为可点击的上标元素。
- * 避开已在 <a>, <code>, <pre> 标签内的匹配。
- */
-function injectCitationRefs(html: string): string {
-  // 用占位符保护代码块和行内代码
-  const protectedBlocks: string[] = []
-  let protectedHtml = html
-    .replace(/<pre[^>]*>[\s\S]*?<\/pre>/gi, (m) => {
-      protectedBlocks.push(m)
-      return `${SENTINEL}CODEBLOCK${protectedBlocks.length - 1}${SENTINEL}`
-    })
-    .replace(/<code[^>]*>[\s\S]*?<\/code>/gi, (m) => {
-      protectedBlocks.push(m)
-      return `${SENTINEL}CODE${protectedBlocks.length - 1}${SENTINEL}`
-    })
-
-  protectedHtml = protectedHtml.replace(CITATION_RE, (_match, nums: string) => {
-    if (nums.length > 128) return _match
-    const refs: string[] = []
-    for (const part of nums.split(',')) {
-      if (part.includes('-')) {
-        const [start, end] = part.split('-').map(Number)
-        if (
-          !Number.isSafeInteger(start) ||
-          !Number.isSafeInteger(end) ||
-          start > end ||
-          end - start >= 50
-        )
-          return _match
-        for (let n = start; n <= end; n++) refs.push(String(n))
-      } else {
-        refs.push(part)
+const renderText = md.renderer.rules.text!
+md.renderer.rules.text = (tokens, idx, options, env: RenderContext, renderer) => {
+  const text = renderText(tokens, idx, options, env, renderer)
+  const sources = env.sources
+  if (env.linkDepth || !sources?.size || !text.includes('[')) return text
+  return text.replace(marker, (match, nums: string) => {
+    const refs: number[] = []
+    for (const part of nums.split(/[,，]/)) {
+      const range = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(part.trim())
+      if (!range) return match
+      const start = Number(range[1])
+      const end = Number(range[2] ?? range[1])
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 1 ||
+        start > end ||
+        end - start >= 50 ||
+        refs.length + end - start >= 50
+      )
+        return match
+      for (let n = start; n <= end; n++) {
+        if (!sources.has(n)) return match
+        refs.push(n)
       }
-      if (refs.length > 50) return _match
     }
-    const refList = refs.join(',')
-    return `<sup class="citation-ref" data-refs="${refList}" title="引用来源 ${nums}">[${nums}]</sup>`
-  })
-
-  // 恢复保护块
-  const restoreRe = new RegExp(`${SENTINEL}(CODE|CODEBLOCK)(\\d+)${SENTINEL}`, 'g')
-  return protectedHtml.replace(restoreRe, (_m, _type, idx) => {
-    return protectedBlocks[parseInt(idx)] || ''
+    return `<button type="button" class="citation-ref" data-refs="${[...new Set(refs)].join(',')}" aria-label="查看引用来源 ${nums}">${match}</button>`
   })
 }
 
+for (const type of ['link_open', 'link_close']) {
+  md.renderer.rules[type] = (tokens, idx, options, env: RenderContext, renderer) => {
+    env.linkDepth += type === 'link_open' ? 1 : -1
+    return renderer.renderToken(tokens, idx, options)
+  }
+}
+
 export function useMarkdown() {
-  function render(content: string): string {
-    const raw = md.render(content)
-    const withCitations = injectCitationRefs(raw)
-    return DOMPurify.sanitize(withCitations, {
+  function render(content: string, sources?: ReadonlySet<number>): string {
+    const raw = md.render(content, { sources, linkDepth: 0 })
+    return DOMPurify.sanitize(raw, {
       USE_PROFILES: { html: true },
       FORBID_TAGS: ['img', 'video', 'audio', 'iframe', 'form', 'style'],
       FORBID_ATTR: ['style'],

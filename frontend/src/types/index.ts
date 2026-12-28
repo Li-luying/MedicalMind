@@ -7,6 +7,8 @@
 /** 所有 SSE 事件类型 */
 export type SSEEventType =
   | 'start'
+  | 'thinking_progress'
+  | 'immediate_warning'
   | 'task_decomposed'
   | 'agent_start'
   | 'agent_tool_call'
@@ -148,6 +150,7 @@ export interface IntentClassifiedData {
 
 export interface DoneData {
   answer: string
+  suggestions?: string[]
   assistant_message_id?: string
   trace_id?: string
   citations?: Citation[]
@@ -331,6 +334,8 @@ export interface ChatMessage {
   images?: string[]
   timestamp: string
   isStreaming?: boolean
+  isConnecting?: boolean
+  verifying?: boolean
   assistantMessageId?: string
   traceId?: string
   suggestions?: string[]
@@ -338,6 +343,9 @@ export interface ChatMessage {
   thinkingBlocks?: ThinkingBlock[]
   thinkingSteps?: string[]
   interrupted?: boolean
+  interruptionReason?: string
+  warnings?: string[]
+  fromHistory?: boolean
   isGeneral?: boolean
   delegations?: TaskDelegation[]
   questionnaire?: QuestionnaireData
@@ -413,6 +421,8 @@ export interface KnowledgeItem {
   score: number
 }
 
+export type AnswerStyle = 'auto' | 'concise' | 'detailed'
+
 export interface Citation {
   index: number
   doc_id: string
@@ -467,6 +477,7 @@ export interface SessionTurn {
     content: string
     timestamp?: string
     agent_events?: unknown[]
+    citations?: Citation[]
     suggestions?: string[]
     mode?: string
     agents_involved?: string[]

@@ -275,7 +275,7 @@ describe('推理强度按账号保留', () => {
     })
     auth.user = one
     const chat = useChatStore()
-    expect(chat.effort).toBe('high')
+    expect(chat.effort).toBe('auto')
     chat.effort = 'low'
     const send = vi.fn().mockResolvedValue(new Response('{"event":"done","data":{"answer":"OK"}}'))
     vi.stubGlobal('fetch', send)
@@ -283,7 +283,7 @@ describe('推理强度按账号保留', () => {
     expect(JSON.parse(send.mock.calls[0][1].body).reasoning_effort).toBe('low')
     auth.user = two
     expect(chat.messages).toEqual([])
-    expect(chat.effort).toBe('high')
+    expect(chat.effort).toBe('auto')
     chat.effort = 'none'
     auth.user = one
     expect(chat.effort).toBe('low')
@@ -292,12 +292,52 @@ describe('推理强度按账号保留', () => {
     expect(useChatStore().effort).toBe('none')
   })
 
+  it('无偏好时显式发送自动档，恢复已保存的高档时不改写存储', async () => {
+    const { useAuthStore } = await import('../auth')
+    const auth = useAuthStore()
+    const preferences = new Map([
+      ['medizj_reasoning_effort_existing', 'high'],
+      ['medizj_reasoning_effort_invalid', 'obsolete'],
+    ])
+    const setItem = vi.fn((key: string, value: string) => preferences.set(key, value))
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => preferences.get(key) ?? null,
+      setItem,
+    })
+    const fetch = vi
+      .fn()
+      .mockImplementation(async () => new Response('{"event":"done","data":{"answer":"OK"}}'))
+    vi.stubGlobal('fetch', fetch)
+    const chat = useChatStore()
+    expect(chat.effort).toBe('auto')
+    const account = (id: string) => ({ user_id: id, username: id, role: 'user' as const })
+    auth.user = account('new')
+    await chat.sendMessage('你好')
+    expect(JSON.parse(fetch.mock.calls[0][1].body).reasoning_effort).toBe('auto')
+    auth.user = account('existing')
+    expect(chat.effort).toBe('high')
+    await chat.sendMessage('你好')
+    expect(JSON.parse(fetch.mock.calls[1][1].body).reasoning_effort).toBe('high')
+    auth.user = account('invalid')
+    expect(chat.effort).toBe('auto')
+    expect(setItem).not.toHaveBeenCalled()
+    auth.user = account('existing')
+    chat.effort = 'auto'
+    expect(setItem).toHaveBeenCalledWith('medizj_reasoning_effort_existing', 'auto')
+    auth.user = account('new')
+    chat.effort = 'medium'
+    auth.user = account('existing')
+    expect(chat.effort).toBe('auto')
+    auth.user = account('new')
+    expect(chat.effort).toBe('medium')
+  })
+
   it('无法使用本地存储时仍可调整强度', async () => {
     const { useAuthStore } = await import('../auth')
     useAuthStore().user = { user_id: 'test', username: 'tester', role: 'user' }
     vi.stubGlobal('localStorage', undefined)
     const chat = useChatStore()
-    expect(chat.effort).toBe('high')
+    expect(chat.effort).toBe('auto')
     chat.effort = 'xhigh'
     expect(chat.effort).toBe('xhigh')
   })

@@ -26,6 +26,7 @@ export interface StreamCallbacks {
   onAgentToolResult?: (data: Record<string, unknown>) => void
   onAgentComplete?: (data: AgentCompleteData) => void
   onThinkingProgress?: (data: Record<string, unknown>) => void
+  onImmediateWarning?: (data: { message: string }) => void
   onAgentThinking?: (data: AgentThinkingData) => void
   onAgentToolStep?: (data: AgentToolStepData) => void
   onAgentThinkingDone?: (data: AgentThinkingDoneData) => void
@@ -49,6 +50,7 @@ export function useSSE() {
   let controller: AbortController | null = null
 
   async function connect(url: string, body: object, callbacks: StreamCallbacks) {
+    disconnect()
     const active = new AbortController()
     controller = active
     const { signal } = active
@@ -85,6 +87,10 @@ export function useSSE() {
           break
         case 'thinking_progress':
           callbacks.onThinkingProgress?.(data)
+          break
+        case 'immediate_warning':
+          if (typeof data.message === 'string' && data.message.trim())
+            callbacks.onImmediateWarning?.(data)
           break
         case 'agent_thinking':
           callbacks.onAgentThinking?.(data)
@@ -140,6 +146,10 @@ export function useSSE() {
     }
 
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+    // 结束事件即协议终点，不让代理延迟关闭的连接或暂停中的 read() 占用下一轮。
+    function cancelReader() {
+      void reader?.cancel().catch(() => {})
+    }
     try {
       const response = await sessionFetch(url, {
         method: 'POST',
@@ -155,15 +165,19 @@ export function useSSE() {
       }
       if (!response.body) throw new Error('未收到回答，请重试')
       reader = response.body.getReader()
+      signal.addEventListener('abort', cancelReader, { once: true })
       const decoder = new TextDecoder()
       let buffer = ''
-      while (!signal.aborted && controller === active) {
+      while (!terminal && !signal.aborted && controller === active) {
         const { done, value } = await reader.read()
         if (done) break
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''
-        for (const line of lines) dispatch(line)
+        for (const line of lines) {
+          dispatch(line)
+          if (terminal || signal.aborted) break
+        }
       }
       dispatch(buffer + decoder.decode())
       if (!terminal && !signal.aborted && controller === active) callbacks.onStreamEnd?.()
@@ -171,6 +185,8 @@ export function useSSE() {
       // 已完整收到结束事件时，底层连接随后断开不应覆盖最终答案。
       if (!terminal && !signal.aborted && controller === active) throw error
     } finally {
+      signal.removeEventListener('abort', cancelReader)
+      if (terminal && !signal.aborted) cancelReader()
       reader?.releaseLock()
       if (controller === active) controller = null
     }

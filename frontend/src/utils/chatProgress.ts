@@ -2,6 +2,8 @@
 const labels = new Map<string, string>([
   ['image', '识别图片中的信息'],
   ['analyze', '分析问题和回答要求'],
+  ['verify', '正在核对医疗建议'],
+  ['safety', '风险提示'],
   ['medical', '结合本次对话，确认健康咨询的重点'],
   ['chat', '理解你的消息，准备直接回复'],
   ['clarify', '判断还需要哪些信息才能回答'],

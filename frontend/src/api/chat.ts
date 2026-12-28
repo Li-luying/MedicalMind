@@ -1,9 +1,11 @@
 import api from './client'
+import type { AnswerStyle } from '../types'
 import type { ReasoningEffort } from '../utils/reasoningEffort'
 
 export interface ChatRequest {
   question: string
   reasoning_effort?: ReasoningEffort
+  answer_style?: AnswerStyle
   session_id?: string
   context?: Record<string, unknown>
 }

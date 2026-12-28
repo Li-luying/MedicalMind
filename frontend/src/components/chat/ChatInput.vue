@@ -2,17 +2,22 @@
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { uploadImage, validateImage } from '../../api/image'
 
-import { effortOptions, type ReasoningEffort } from '../../utils/reasoningEffort'
+import { DEFAULT_EFFORT, effortOptions, type ReasoningEffort } from '../../utils/reasoningEffort'
+import { answerStyles } from '../../utils/answerStyle'
+import type { AnswerStyle } from '../../types'
 
-const effort = defineModel<ReasoningEffort>('effort', { default: 'high' })
+const effort = defineModel<ReasoningEffort>('effort', { default: DEFAULT_EFFORT })
+const answerStyle = defineModel<AnswerStyle>('answerStyle', { default: 'auto' })
 const effortHint = computed(() => effortOptions.find((item) => item.value === effort.value)?.hint)
 
 const emit = defineEmits<{
   send: [question: string, images?: string[]]
+  stop: []
 }>()
 
 const props = defineProps<{
   disabled?: boolean
+  streaming?: boolean
   initialValue?: string
 }>()
 
@@ -39,6 +44,7 @@ const hasImages = computed(() => selectedImages.value.length > 0)
 const canSend = computed(
   () =>
     !props.disabled &&
+    !props.streaming &&
     (!!input.value.trim() || hasImages.value) &&
     selectedImages.value.every((img) => img.url && !img.uploading && !img.error),
 )
@@ -83,7 +89,7 @@ function handleDrop(e: DragEvent) {
 }
 
 function addImages(files: File[]) {
-  if (props.disabled) return
+  if (props.disabled || props.streaming) return
   for (const file of files) {
     // 限制最多 5 张
     if (selectedImages.value.length >= 5) break
@@ -127,7 +133,16 @@ function reset() {
   clearImages()
 }
 
-defineExpose({ reset })
+const textarea = ref<HTMLElement>()
+const hasDraft = computed(() => !!input.value.trim() || hasImages.value || !!props.initialValue)
+
+function prepareFollowup(question: string) {
+  if (hasDraft.value || props.disabled || props.streaming) return
+  input.value = question
+  textarea.value?.focus()
+}
+
+defineExpose({ reset, hasDraft, prepareFollowup })
 
 function handleSend() {
   if (!canSend.value) return
@@ -212,9 +227,10 @@ function handleKeydown(e: KeyboardEvent) {
       </div>
     </div>
 
-    <div class="effort-bar mx-auto mb-2 flex max-w-3xl items-center gap-2">
+    <div class="effort-bar mx-auto mb-2 flex flex-wrap max-w-3xl items-center gap-1.5 sm:gap-2">
       <label
-        class="relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-blue-100 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 focus-within:ring-2 focus-within:ring-blue-400"
+        :title="effortHint"
+        class="relative flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-blue-100 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 focus-within:ring-2 focus-within:ring-blue-400"
       >
         <svg
           aria-hidden="true"
@@ -229,7 +245,7 @@ function handleKeydown(e: KeyboardEvent) {
           <circle cx="9" cy="7" r="2.5" />
           <circle cx="15" cy="17" r="2.5" />
         </svg>
-        <span>推理强度</span>
+        <span>推理<span class="hidden sm:inline">强度</span></span>
         <span class="font-semibold">{{
           effortOptions.find((item) => item.value === effort)?.label
         }}</span>
@@ -246,22 +262,51 @@ function handleKeydown(e: KeyboardEvent) {
         <select
           v-model="effort"
           aria-label="推理强度"
-          :disabled="disabled"
+          :aria-description="effortHint"
+          :disabled="disabled || streaming"
           class="absolute inset-0 h-full w-full cursor-pointer text-base opacity-0 disabled:cursor-not-allowed"
         >
           <option v-for="item in effortOptions" :key="item.value" :value="item.value">
-            {{ item.label }}{{ item.value === 'high' ? '（默认）' : '' }}
+            {{ item.label }}{{ item.value === DEFAULT_EFFORT ? '（默认）' : '' }}
           </option>
         </select>
       </label>
-      <span class="min-w-0 truncate text-xs text-slate-500">{{ effortHint }}</span>
+      <label
+        title="回答篇幅"
+        class="relative flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2 text-xs font-medium text-slate-700 focus-within:ring-2 focus-within:ring-blue-400"
+      >
+        <span>篇幅</span><span>{{ answerStyles[answerStyle] }}</span>
+        <svg
+          aria-hidden="true"
+          class="size-3"
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+        >
+          <path d="m2 4 4 4 4-4" />
+        </svg>
+        <select
+          v-model="answerStyle"
+          aria-label="回答篇幅"
+          :disabled="disabled || streaming"
+          class="absolute inset-0 h-full w-full cursor-pointer text-base opacity-0 disabled:cursor-not-allowed"
+        >
+          <option v-for="(label, value) in answerStyles" :key="value" :value="value">
+            {{ label }}{{ value === 'auto' ? '（默认）' : '' }}
+          </option>
+        </select>
+      </label>
+      <span class="hidden min-w-0 flex-1 truncate text-xs text-slate-500 sm:block">{{
+        effortHint
+      }}</span>
     </div>
     <!-- 输入区域 -->
     <div class="flex min-w-0 max-w-3xl items-end gap-2 mx-auto sm:gap-3">
       <!-- 图片选择按钮 -->
       <button
         @click="triggerImageSelect"
-        :disabled="disabled"
+        :disabled="disabled || streaming"
         class="shrink-0 size-11 rounded-xl border border-slate-300 text-slate-500 flex items-center justify-center hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600 disabled:opacity-50 transition"
         title="添加图片"
       >
@@ -285,18 +330,32 @@ function handleKeydown(e: KeyboardEvent) {
       />
 
       <textarea
+        ref="textarea"
         v-model="input"
         @keydown="handleKeydown"
         @paste="handlePaste"
         :disabled="disabled"
         aria-label="咨询内容"
-        placeholder="请输入健康问题…"
+        :placeholder="streaming ? '可以先写下追问…' : '请输入健康问题…'"
         enterkeyhint="send"
         rows="1"
         class="min-w-0 min-h-11 max-h-28 flex-1 field-sizing-content resize-none rounded-xl border border-slate-300 px-3 py-2 text-base leading-6 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-slate-100 disabled:cursor-not-allowed"
       />
 
       <button
+        v-if="streaming"
+        type="button"
+        class="shrink-0 size-11 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-design-sm hover:bg-blue-700 transition-colors"
+        title="停止生成"
+        aria-label="停止生成"
+        @click="$emit('stop')"
+      >
+        <svg class="size-5" aria-hidden="true" fill="currentColor" viewBox="0 0 20 20">
+          <rect x="3" y="3" width="14" height="14" rx="2" />
+        </svg>
+      </button>
+      <button
+        v-else
         @click="handleSend"
         :disabled="!canSend"
         class="shrink-0 size-11 rounded-xl bg-gradient-to-br from-blue-600 to-blue-500 text-white flex items-center justify-center shadow-design-sm hover:from-blue-500 hover:to-blue-400 hover:shadow-design-md disabled:from-slate-300 disabled:to-slate-300 disabled:shadow-none disabled:cursor-not-allowed transition-all"
@@ -324,6 +383,16 @@ function handleKeydown(e: KeyboardEvent) {
 </template>
 
 <style scoped>
+@media (max-width: 420px) {
+  .effort-bar label {
+    padding-inline: 6px;
+    gap: 3px;
+  }
+  .effort-bar label > svg.size-4 {
+    display: none;
+  }
+}
+
 /* 横屏键盘弹出后，预览和多行草稿也要给发送按钮留出空间。 */
 @container conversation (max-height: 230px) {
   .composer {

@@ -13,8 +13,9 @@ const emit = defineEmits<{
     <button
       v-for="(s, i) in suggestions"
       :key="i"
+      type="button"
       @click="emit('select', s)"
-      class="text-xs px-3 py-1.5 bg-blue-50 text-blue-600 rounded-full hover:bg-blue-100 transition border border-blue-200"
+      class="min-h-10 max-w-full wrap-anywhere text-left text-sm px-3 py-2 bg-blue-50 text-blue-800 rounded-xl hover:bg-blue-100 transition border border-blue-200"
     >
       {{ s }}
     </button>

@@ -3,6 +3,7 @@ import { useMarkdown } from '../useMarkdown'
 
 describe('useMarkdown', () => {
   const { render } = useMarkdown()
+  const sources = new Set([1, 2, 3])
 
   it('应渲染基本 Markdown 为 HTML', () => {
     const html = render('**粗体**')
@@ -21,16 +22,23 @@ describe('useMarkdown', () => {
   })
 
   it('应将引用标注 [N] 转换为可点击上标', () => {
-    const html = render('详见 [1] 和 [2,3]')
+    const html = render('详见 [1] 和 [2,3]', sources)
     expect(html).toContain('citation-ref')
     expect(html).toContain('data-refs="1"')
     expect(html).toContain('data-refs="2,3"')
   })
 
   it('应处理范围引用 [1-3]', () => {
-    const html = render('详见 [1-3]')
+    const html = render('详见 [1-3]', sources)
     expect(html).toContain('citation-ref')
     expect(html).toContain('data-refs="1,2,3"')
+  })
+
+  it('无证据、编号不全、链接或代码里的数字不创建引用按钮', () => {
+    expect(render('[1]')).not.toContain('citation-ref')
+    const raw = '[2-4] [1,9] [0] [1](https://example.org) [a [2]](https://example.org) `[2]`'
+    expect(render(raw, sources)).not.toContain('citation-ref')
+    expect(render('[1， 2 - 3]', sources)).toContain('data-refs="1,2,3"')
   })
 
   it('应过滤危险 HTML', () => {
@@ -54,7 +62,7 @@ describe('useMarkdown', () => {
       '[1-50,51]',
       '[999999999999999999-999999999999999999]',
     ]) {
-      const html = render(citation)
+      const html = render(citation, new Set(Array.from({ length: 500 }, (_, i) => i + 1)))
       expect(html).not.toContain('citation-ref')
       expect(html).toContain(citation)
     }

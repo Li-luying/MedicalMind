@@ -8,8 +8,11 @@ export async function getSessions(limit: number = 50, offset: number = 0) {
   return data.sessions
 }
 
-export async function getSessionDetail(sessionId: string) {
-  const { data } = await api.get(`/sessions/${sessionId}`)
+export async function getSessionDetail(
+  sessionId: string,
+  options?: { timeout: number; signal: AbortSignal },
+) {
+  const { data } = await api.get(`/sessions/${sessionId}`, options)
   return data
 }
 

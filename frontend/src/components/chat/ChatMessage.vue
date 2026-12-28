@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useMarkdown } from '../../composables/useMarkdown'
 import { useChatStore } from '../../stores/chat'
 import { usePortal } from '../../composables/usePortal'
@@ -8,24 +8,57 @@ import ThinkingBlockItem from './ThinkingBlock.vue'
 import ThinkingProgress from './ThinkingProgress.vue'
 import QuestionnaireCard from './QuestionnaireCard.vue'
 import CitationPopover from './CitationPopover.vue'
+import SuggestionChips from './SuggestionChips.vue'
 import { getFeedback, submitFeedback, type FeedbackRating } from '../../api/evolution'
 
 const props = defineProps<{
   message: ChatMessage
   showDisclaimer?: boolean
+  allowFollowup?: boolean
 }>()
 
 defineEmits<{
   'preview-image': [url: string]
+  retry: []
+  followup: [question: string]
 }>()
 
 const chatStore = useChatStore()
 const { showInternalDetails } = usePortal()
 const { render } = useMarkdown()
 
+const sources = computed(() => {
+  const all = props.message.citations
+  if (!Array.isArray(all)) return []
+  const seen = new Set<number>()
+  return all.filter((item) => {
+    if (!Number.isSafeInteger(item?.index) || item.index <= 0 || seen.has(item.index)) return false
+    const text = [item.content, item.snippet].some(
+      (value) => typeof value === 'string' && value.trim(),
+    )
+    if (!text) return false
+    seen.add(item.index)
+    return true
+  })
+})
+const sourceIds = computed(() => new Set(sources.value.map((item) => item.index)))
+const followups = computed(() => {
+  const items = props.message.suggestions
+  if (!Array.isArray(items) || props.message.interrupted || props.message.warnings?.length)
+    return []
+  return [
+    ...new Set(
+      items.filter((item) => typeof item === 'string' && item.trim() && item.length <= 100),
+    ),
+  ].slice(0, 3)
+})
 const renderedContent = computed(() => {
   if (!props.message.content) return ''
-  return render(props.message.content)
+  // 流式草稿每帧会替换 HTML，终态与真实来源核对后才允许打开引用。
+  return render(
+    props.message.content,
+    props.message.isStreaming || props.message.interrupted ? undefined : sourceIds.value,
+  )
 })
 
 const isUser = computed(() => props.message.role === 'user')
@@ -44,8 +77,20 @@ const reasonOptions = [
   ['not_personalized', '不够个性化'],
 ] as const
 
+const feedbackArea = ref<HTMLElement>()
+let observer: IntersectionObserver | undefined
+let feedbackRequested = false
+
 async function loadFeedback() {
-  if (!props.message.assistantMessageId) return
+  if (
+    !props.message.fromHistory ||
+    !props.message.assistantMessageId ||
+    feedbackRequested ||
+    feedbackChanged
+  )
+    return
+  feedbackRequested = true
+  observer?.disconnect()
   try {
     const feedback = await getFeedback(props.message.assistantMessageId)
     if (feedback && !feedbackChanged) {
@@ -85,7 +130,20 @@ async function saveFeedback() {
   }
 }
 
-watch(() => props.message.assistantMessageId, loadFeedback, { immediate: true })
+// 实时回答尚无反馈。历史记录滚到评分区域时才读取，旧浏览器在聚焦时读取。
+onMounted(() => {
+  if (
+    !props.message.fromHistory ||
+    !feedbackArea.value ||
+    typeof IntersectionObserver === 'undefined'
+  )
+    return
+  observer = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) void loadFeedback()
+  })
+  observer.observe(feedbackArea.value)
+})
+onBeforeUnmount(() => observer?.disconnect())
 
 // 引用 Popover 状态
 const activeCitationRefs = ref<number[]>([])
@@ -100,6 +158,7 @@ function handleCitationClick(event: MouseEvent) {
     .split(',')
     .map(Number)
     .filter((n) => !isNaN(n))
+  if (!refNumbers.length || !refNumbers.every((n) => sourceIds.value.has(n))) return
   activeCitationRefs.value = refNumbers
   citationAnchorEl.value = target
 }
@@ -109,13 +168,11 @@ function closeCitationPopover() {
   citationAnchorEl.value = null
 }
 
-// 流式内容更新后，等待 DOM 更新
+// 只有打开的引用浮层需要在正文替换前解除锚点。
 watch(
   () => props.message.content,
   () => {
-    nextTick(() => {
-      closeCitationPopover()
-    })
+    if (citationAnchorEl.value) closeCitationPopover()
   },
 )
 
@@ -245,7 +302,7 @@ watch(
         <!-- 回答内容 -->
         <div class="flex gap-3">
           <div
-            class="w-9 h-9 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 text-white flex items-center justify-center shrink-0 shadow-design-sm"
+            class="w-9 h-9 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 text-white hidden sm:flex items-center justify-center shrink-0 shadow-design-sm"
           >
             <svg class="w-4.5 h-4.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
@@ -259,12 +316,22 @@ watch(
           <div
             class="flex-1 min-w-0 surface-card rounded-2xl border shadow-design-sm px-4 py-4 sm:px-5"
           >
+            <aside
+              v-if="message.warnings?.length"
+              class="mb-3 rounded-xl border border-red-200 bg-red-50 p-3 text-sm leading-6 text-red-950"
+              role="alert"
+            >
+              <strong class="block text-red-800">风险提示</strong>
+              <p v-for="warning in message.warnings" :key="warning" class="whitespace-pre-wrap">
+                {{ warning }}
+              </p>
+            </aside>
             <ThinkingProgress v-if="!showInternalDetails" :message="message" />
             <div
               v-else-if="message.isStreaming && !message.content && !message.questionnaire"
               class="flex items-center gap-1 text-slate-400 text-sm"
             >
-              <span class="animate-pulse">思考中</span>
+              <span class="animate-pulse">{{ message.isConnecting ? '正在发送' : '思考中' }}</span>
               <span class="flex gap-0.5">
                 <span
                   class="w-1 h-1 bg-slate-400 rounded-full animate-bounce"
@@ -555,14 +622,56 @@ watch(
             <div
               v-if="message.content"
               class="markdown-body text-sm text-slate-700 leading-relaxed mt-2"
+              :class="{ 'answer-sections': !message.isGeneral && !message.interrupted }"
               v-html="renderedContent"
               @click="handleCitationClick"
             />
 
+            <div
+              v-if="message.interruptionReason"
+              role="status"
+              class="mt-3 flex flex-wrap items-center gap-2 text-sm text-slate-600"
+            >
+              <span>{{ message.interruptionReason }}</span>
+              <button
+                v-if="showDisclaimer"
+                type="button"
+                class="min-h-10 rounded-xl border border-blue-200 bg-blue-50 px-3 font-medium text-blue-800 disabled:opacity-60"
+                :disabled="chatStore.checkingRetry"
+                @click="$emit('retry')"
+              >
+                {{ chatStore.checkingRetry ? '正在检查已保存的回答…' : '重新回答' }}
+              </button>
+            </div>
+
+            <details
+              v-if="sources.length && !message.isStreaming && !message.interrupted"
+              class="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-700"
+            >
+              <summary class="cursor-pointer py-3 font-medium">
+                知识库参考资料（{{ sources.length }}）
+              </summary>
+              <ol class="max-h-[45dvh] overflow-y-auto pb-3">
+                <li
+                  v-for="item in sources"
+                  :key="item.index"
+                  class="border-t border-slate-200 py-2"
+                >
+                  <p class="font-medium text-slate-800">
+                    [{{ item.index }}]
+                    {{ item.source || item.filename || item.disease || '知识库片段' }}
+                  </p>
+                  <p class="mt-1 whitespace-pre-wrap text-xs leading-5">
+                    {{ item.snippet || item.content }}
+                  </p>
+                </li>
+              </ol>
+            </details>
+
             <!-- 引用 Popover -->
             <CitationPopover
               v-if="activeCitationRefs.length > 0 && citationAnchorEl"
-              :citations="message.citations || []"
+              :citations="sources"
               :ref-numbers="activeCitationRefs"
               :anchor-el="citationAnchorEl"
               @close="closeCitationPopover"
@@ -602,8 +711,19 @@ watch(
               <span>以上信息仅供参考，不能替代专业医生的诊断和治疗。如有疑虑，请及时就医。</span>
             </div>
 
+            <section
+              v-if="showDisclaimer && allowFollowup && followups.length"
+              aria-label="追问建议"
+              class="mt-4"
+            >
+              <p class="mb-2 text-xs font-medium text-slate-600">继续了解 · 点选后可编辑</p>
+              <SuggestionChips :suggestions="followups" @select="$emit('followup', $event)" />
+            </section>
             <div
               v-if="message.assistantMessageId && !message.isStreaming"
+              ref="feedbackArea"
+              @focusin="loadFeedback"
+              @pointerenter="loadFeedback"
               class="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-400"
             >
               <div class="flex flex-wrap items-center gap-1.5">
@@ -710,3 +830,26 @@ watch(
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 保留原答案的语义和顺序。长回答突出首段，后续风险和限制始终展开。 */
+.answer-sections :deep(> p:first-child:not(:only-child)) {
+  padding: 0.625rem 0.75rem;
+  border-left: 3px solid #60a5fa;
+  background: #eff6ff;
+  border-radius: 0 0.625rem 0.625rem 0;
+  font-weight: 500;
+  color: #1e3a5f;
+}
+.answer-sections :deep(> h2),
+.answer-sections :deep(> h3) {
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.markdown-body :deep(ul) {
+  list-style: disc;
+}
+.markdown-body :deep(ol) {
+  list-style: decimal;
+}
+</style>

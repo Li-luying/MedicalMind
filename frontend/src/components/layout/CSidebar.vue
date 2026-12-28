@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, ref, onBeforeUnmount, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useChatStore } from '../../stores/chat'
 import { useAuthStore } from '../../stores/auth'
@@ -35,23 +35,47 @@ const navItems = [
   },
 ]
 
-const sessions = ref<SessionItem[]>([])
+const PAGE_SIZE = 20
+type RecentSession = Pick<SessionItem, 'session_id' | 'first_question' | 'created_at'>
+const sessions = ref<RecentSession[]>([])
 const loading = ref(false)
+const hasMore = ref(true)
 const listError = ref('')
-let refreshTimer: ReturnType<typeof setTimeout> | undefined
+const deleting = ref(false)
+const deleteError = ref('')
+const pendingCount = ref(0)
 let sessionRequest = 0
 let pendingRequest = 0
-const deleting = ref(false)
+let deleteRequest = 0
+
 function invalidateRequests() {
-  clearTimeout(refreshTimer)
   sessionRequest++
   pendingRequest++
+  deleteRequest++
   loading.value = false
   listError.value = ''
+  deleting.value = false
+  deleteError.value = ''
 }
 onBeforeUnmount(invalidateRequests)
-const pendingCount = ref(0)
-const newSessionId = ref<string | null>(null) // 追踪最新创建的会话 ID，用于 loadSessions 后重新标记
+
+function currentSession(id: string): RecentSession {
+  const first = chatStore.messages[0]
+  return {
+    session_id: id,
+    first_question: chatStore.sessionTitle || first?.content || '新会话',
+    created_at: first?.timestamp || new Date().toISOString(),
+  }
+}
+
+// 未保存的占位条目不计入分页偏移。中断后自动移除，重试时仍显示同一会话。
+const visibleSessions = computed(() => {
+  const id = chatStore.sessionId
+  if (!id || !chatStore.isStreaming || sessions.value.some((item) => item.session_id === id)) {
+    return sessions.value
+  }
+  return [currentSession(id), ...sessions.value]
+})
 
 async function loadPendingCount() {
   const request = ++pendingRequest
@@ -68,23 +92,21 @@ async function loadPendingCount() {
 }
 
 async function loadSessions() {
-  if (!auth.isAuthenticated) return
+  if (!auth.isAuthenticated || loading.value || !hasMore.value) return
   const request = ++sessionRequest
   loading.value = true
   listError.value = ''
   try {
-    const items = await getSessions(200, 0)
+    // 只有已保存的会话占用服务端 offset，新增和删除会同步改变列表长度。
+    const items = await getSessions(PAGE_SIZE, sessions.value.length)
     if (request !== sessionRequest) return
-    const recent = newSessionId.value
-    if (recent) {
-      const saved = items.find((s) => s.session_id === recent)
-      if (saved) saved._isNew = true
-      else if (chatStore.isStreaming) {
-        const placeholder = sessions.value.find((s) => s.session_id === recent)
-        if (placeholder) items.unshift(placeholder)
-      }
+    const known = new Set(sessions.value.map((item) => item.session_id))
+    for (const item of items) {
+      if (known.has(item.session_id)) continue
+      sessions.value.push(item)
+      known.add(item.session_id)
     }
-    sessions.value = items
+    hasMore.value = items.length === PAGE_SIZE
   } catch {
     if (request === sessionRequest) listError.value = '会话列表加载失败，点击重试'
   } finally {
@@ -92,30 +114,32 @@ async function loadSessions() {
   }
 }
 
-function openSession(session: SessionItem) {
+function openSession(session: RecentSession) {
+  if (chatStore.sessionId === session.session_id && route.path.startsWith('/chat')) return
   void router.push({ name: 'ChatSession', params: { sessionId: session.session_id } })
 }
 
 async function handleDelete(sessionId: string, e: Event) {
   e.stopPropagation()
   if (deleting.value || !window.confirm('确定删除这条会话吗？')) return
-  const user = auth.user?.user_id
+  const request = ++deleteRequest
   deleting.value = true
+  deleteError.value = ''
   try {
     await deleteSession(sessionId)
-    if (user !== auth.user?.user_id) return
+    if (request !== deleteRequest) return
+    // 正在请求的分页结果可能仍包含被删项，不允许其复活。
     sessionRequest++
     loading.value = false
-    if (sessionId === newSessionId.value) newSessionId.value = null
     sessions.value = sessions.value.filter((s) => s.session_id !== sessionId)
     if (chatStore.sessionId === sessionId || route.params.sessionId === sessionId) {
       chatStore.clearChat()
       if (route.params.sessionId === sessionId) void router.replace('/chat')
     }
   } catch {
-    if (user === auth.user?.user_id) listError.value = '删除未完成，点击刷新列表'
+    if (request === deleteRequest) deleteError.value = '删除未完成，请稍后重试'
   } finally {
-    deleting.value = false
+    if (request === deleteRequest) deleting.value = false
   }
 }
 
@@ -149,80 +173,49 @@ function truncate(str: string, len: number): string {
   return str.length > len ? str.slice(0, len) + '…' : str
 }
 
-onMounted(() => {
-  if (auth.isAuthenticated) {
-    loadSessions()
-    loadPendingCount()
-  }
-})
-
 watch(
   () => auth.user?.user_id,
   (userId) => {
     invalidateRequests()
-    newSessionId.value = null
     sessions.value = []
+    hasMore.value = true
     pendingCount.value = 0
     if (userId) {
-      loadSessions()
-      loadPendingCount()
+      void loadSessions()
+      void loadPendingCount()
     }
   },
+  { immediate: true, flush: 'sync' },
 )
 
-// 新会话创建时（sessionId 从 null 变为值）立即在列表头部插入占位条目
 watch(
   () => chatStore.sessionId,
-  (newId, oldId) => {
-    if (newId && !oldId && chatStore.isStreaming) {
-      const firstQ = chatStore.messages.find((m) => m.role === 'user')?.content || '新会话'
-      const placeholder: SessionItem = {
-        session_id: newId,
-        first_question: firstQ,
-        created_at: new Date().toISOString(),
-        message_count: 1,
-        mode: '',
-        total_tokens: 0,
-        parallel_efficiency: 0,
-        information_coverage: 0,
-        redundancy: 0,
-        _isNew: true,
-      }
-      if (!sessions.value.some((s) => s.session_id === newId)) {
-        sessions.value.unshift(placeholder)
-      }
-      newSessionId.value = newId
-      chatStore.sessionTitle = firstQ
+  (id) => {
+    if (id && chatStore.isStreaming && !chatStore.sessionTitle) {
+      chatStore.sessionTitle = currentSession(id).first_question
     }
   },
+  { flush: 'sync' },
 )
 
-// 对话流结束后刷新列表，确保数据库已持久化
+// done 在持久化之后才有消息 ID。重试恢复已保存的回答也可走这里，浏览旧记录则跳过。
 watch(
-  () => chatStore.isStreaming,
-  (streaming, wasStreaming) => {
-    if (wasStreaming && !streaming && chatStore.sessionId) {
-      // 延迟刷新，确保后端持久化已完成
-      clearTimeout(refreshTimer)
-      refreshTimer = setTimeout(() => {
-        loadSessions()
-        loadPendingCount()
-      }, 500)
-    }
+  () => chatStore.messages.at(-1)?.assistantMessageId,
+  (messageId) => {
+    const id = chatStore.sessionId
+    if (!messageId || !id || !auth.isAuthenticated || chatStore.loadingHistory) return
+    const index = sessions.value.findIndex((item) => item.session_id === id)
+    if (index === 0) return
+    const item = index < 0 ? currentSession(id) : sessions.value.splice(index, 1)[0]
+    sessions.value.unshift(item)
   },
+  { flush: 'sync' },
 )
 
-// 切换到其他会话时，清除乐观高亮并刷新列表（清除 _isNew 标记）
 watch(
-  () => route.params.sessionId,
-  (newId, oldId) => {
-    if (newId && newSessionId.value && newId !== newSessionId.value) {
-      newSessionId.value = null
-    }
-    // 切换会话时刷新列表，用 API 数据替换带 _isNew 标记的对象
-    if (newId && newId !== oldId) {
-      loadSessions()
-    }
+  () => route.path,
+  (path, previous) => {
+    if (previous === '/personal' && path !== previous) void loadPendingCount()
   },
 )
 </script>
@@ -296,20 +289,17 @@ watch(
         最近会话
       </div>
       <div class="flex-1 min-h-0 overflow-y-auto pb-2 scrollbar-thin relative space-y-0.5">
-        <button v-if="listError" class="py-2 text-xs text-amber-200" @click="loadSessions">
-          {{ listError }}
-        </button>
+        <p v-if="deleteError" role="alert" class="py-2 text-xs text-amber-200">{{ deleteError }}</p>
         <div
-          v-for="s in sessions"
+          v-for="s in visibleSessions"
           :key="s.session_id"
           @click="openSession(s)"
           class="group flex items-center justify-between px-3 py-2 text-sm rounded-lg cursor-pointer transition"
-          :class="[
-            route.params.sessionId === s.session_id
+          :class="
+            (chatStore.sessionId || route.params.sessionId) === s.session_id
               ? 'bg-white/10 text-white'
-              : 'text-slate-300 hover:bg-white/5 hover:text-white',
-            s._isNew ? 'bg-white/10 text-white' : '',
-          ]"
+              : 'text-slate-300 hover:bg-white/5 hover:text-white'
+          "
         >
           <div class="flex-1 min-w-0">
             <div class="truncate">{{ truncate(s.first_question, 18) }}</div>
@@ -335,8 +325,17 @@ watch(
             </button>
           </div>
         </div>
+        <button
+          v-if="!loading && hasMore && auth.isAuthenticated"
+          class="w-full py-2 text-xs hover:bg-white/5 rounded-lg"
+          :class="listError ? 'text-amber-200' : 'text-slate-300'"
+          @click="loadSessions"
+        >
+          {{ listError || '加载更多会话' }}
+        </button>
         <div
           v-if="loading"
+          role="status"
           class="sticky bottom-0 text-center py-1.5 text-xs text-slate-500 bg-slate-900/90 backdrop-blur-sm"
         >
           加载中...

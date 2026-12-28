@@ -52,7 +52,22 @@ watch([expanded, () => steps.value.length], async () => {
 </script>
 
 <template>
-  <div v-if="visible" class="thinking-progress">
+  <div
+    v-if="active && message.isConnecting"
+    role="status"
+    class="flex min-h-9 items-center gap-2 text-sm font-medium text-blue-700"
+  >
+    <span class="size-2 rounded-full bg-current motion-safe:animate-pulse" />
+    正在发送…
+  </div>
+  <p
+    v-else-if="message.verifying && message.content"
+    role="status"
+    class="py-2 text-sm font-medium text-blue-700"
+  >
+    正在核对医疗建议
+  </p>
+  <div v-else-if="visible" class="thinking-progress">
     <button
       type="button"
       class="flex w-full items-center gap-2 rounded-md text-left text-sm font-medium text-blue-700 min-h-9 focus-visible:outline-2 focus-visible:outline-blue-500"

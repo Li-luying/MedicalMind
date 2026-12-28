@@ -13,6 +13,17 @@ const chatStore = useChatStore()
 const messagesContainer = ref<HTMLElement | null>(null)
 const composer = useTemplateRef('composer')
 const triageSuggestion = ref('')
+const examples = [
+  { topic: '睡眠', question: '怎样改善睡眠质量？' },
+  { topic: '用药', question: '服用布洛芬有哪些注意事项？' },
+  { topic: '饮食', question: '高血压患者饮食要注意什么？' },
+]
+
+function retryAnswer() {
+  atBottom = true
+  scrollToBottom()
+  void chatStore.retryLast()
+}
 const previewUrl = ref('')
 const preview = useTemplateRef('preview')
 async function previewImage(url: string) {
@@ -66,6 +77,8 @@ watch(
   [
     () => chatStore.messages.at(-1)?.content,
     () => chatStore.messages.at(-1)?.thinkingSteps?.length,
+    () => chatStore.messages.at(-1)?.warnings?.length,
+    () => chatStore.messages.at(-1)?.interrupted,
   ],
   () => {
     if (atBottom) scrollToBottom()
@@ -171,29 +184,27 @@ watch(
         <p class="text-sm max-w-md text-center text-slate-500 leading-5 sm:leading-6">
           适合了解疾病知识、用药常识和日常健康管理，不替代诊断或线下就医。
         </p>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-2.5 mt-4 sm:mt-7 max-w-lg w-full">
-          <button
-            v-for="q in ['高血压患者饮食注意事项', '服用布洛芬有哪些注意事项', '怎样改善睡眠质量']"
-            :key="q"
-            @click="handleSend(q)"
-            class="flex min-h-11 items-center gap-2 text-left text-sm text-slate-600 px-3 py-2 sm:py-3 bg-white border border-slate-200 rounded-xl shadow-sm hover:border-blue-300 hover:shadow-md hover:-translate-y-px hover:text-blue-600 transition-all"
-          >
-            <svg
-              class="w-4 h-4 shrink-0 text-blue-400"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
+        <section
+          v-if="!initialQuestion && !composer?.hasDraft"
+          aria-label="示例问题"
+          class="mt-4 sm:mt-7 max-w-lg w-full"
+        >
+          <h3 class="mb-2 text-xs font-medium text-slate-500">点选示例，直接提问</h3>
+          <div class="grid gap-2 sm:grid-cols-3">
+            <button
+              v-for="{ topic, question } in examples"
+              :key="topic"
+              type="button"
+              @click="handleSend(question)"
+              class="flex min-h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-left text-sm text-slate-700 shadow-sm hover:border-blue-300 hover:text-blue-700 sm:block sm:py-3"
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="1.5"
-                d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z"
-              />
-            </svg>
-            <span>{{ q }}</span>
-          </button>
-        </div>
+              <span class="shrink-0 text-xs font-semibold text-blue-700 sm:mb-1 sm:block">{{
+                topic
+              }}</span>
+              <span>{{ question }}</span>
+            </button>
+          </div>
+        </section>
         <button
           type="button"
           class="mt-3 sm:mt-4 flex w-full max-w-lg items-center justify-between gap-2 sm:gap-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 sm:px-4 sm:py-3 text-left transition hover:border-amber-300 hover:bg-amber-100/70"
@@ -216,6 +227,9 @@ watch(
           :key="msg.id"
           :message="msg"
           @preview-image="previewImage"
+          @retry="retryAnswer"
+          :allow-followup="!composer?.hasDraft"
+          @followup="composer?.prepareFollowup($event)"
           :show-disclaimer="
             msg.role === 'assistant' && index === chatStore.messages.length - 1 && !msg.isStreaming
           "
@@ -256,9 +270,12 @@ watch(
     <ChatInput
       ref="composer"
       v-model:effort="chatStore.effort"
+      v-model:answer-style="chatStore.answerStyle"
       class="shrink-0"
-      :disabled="chatStore.isStreaming || chatStore.loadingHistory || historyFailed"
+      :disabled="chatStore.loadingHistory || historyFailed || chatStore.checkingRetry"
+      :streaming="chatStore.isStreaming"
       :initial-value="initialQuestion"
+      @stop="chatStore.stopGenerating"
       @send="handleSend"
     />
     <dialog

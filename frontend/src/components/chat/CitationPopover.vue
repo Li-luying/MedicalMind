@@ -24,22 +24,13 @@ const matchedCitations = computed(() => {
 })
 
 function recalcPosition() {
-  if (!props.anchorEl) return
+  if (!props.anchorEl || !popoverRef.value) return
   const rect = props.anchorEl.getBoundingClientRect()
-  const popW = popoverRef.value?.offsetWidth ?? 320
-
-  let left = rect.left - 100
-  if (left < 4) left = 4
-  if (left + popW > window.innerWidth - 4) left = window.innerWidth - popW - 4
-
-  // 如果下方空间不够，显示在上方
-  const spaceBelow = window.innerHeight - rect.bottom
-  if (spaceBelow > 220 || spaceBelow > rect.top) {
-    popTop.value = rect.bottom + 4
-  } else {
-    popTop.value = rect.top - 4
-  }
-  popLeft.value = left
+  const { offsetWidth: width, offsetHeight: height } = popoverRef.value
+  const below = rect.bottom + 6
+  const top = below + height < window.innerHeight - 8 ? below : rect.top - height - 6
+  popTop.value = Math.max(8, Math.min(top, window.innerHeight - height - 8))
+  popLeft.value = Math.max(8, Math.min(rect.left - 100, window.innerWidth - width - 8))
 }
 
 let recalcTimer: ReturnType<typeof setTimeout> | null = null
@@ -68,6 +59,7 @@ watch(
       nextTick(() => {
         recalcPosition()
         popVisible.value = true
+        popoverRef.value?.focus({ preventScroll: true })
       })
     } else {
       popVisible.value = false
@@ -77,19 +69,26 @@ watch(
 )
 
 onMounted(() => {
-  document.addEventListener('mousedown', handleClickOutside, true)
+  document.addEventListener('keydown', onKey)
+  document.addEventListener('pointerdown', handleClickOutside, true)
   window.addEventListener('scroll', onScrollOrResize, true)
   window.addEventListener('resize', onScrollOrResize)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('mousedown', handleClickOutside, true)
+  if (recalcTimer !== null) clearTimeout(recalcTimer)
+  document.removeEventListener('keydown', onKey)
+  document.removeEventListener('pointerdown', handleClickOutside, true)
   window.removeEventListener('scroll', onScrollOrResize, true)
   window.removeEventListener('resize', onScrollOrResize)
 })
 
-function formatScore(score: number): string {
-  return `${(score * 100).toFixed(0)}%`
+function close() {
+  props.anchorEl?.focus({ preventScroll: true })
+  emit('close')
+}
+function onKey(event: KeyboardEvent) {
+  if (event.key === 'Escape') close()
 }
 
 defineExpose({ popoverRef })
@@ -98,8 +97,12 @@ defineExpose({ popoverRef })
 <template>
   <Teleport to="body">
     <div
+      v-if="matchedCitations.length"
       ref="popoverRef"
-      class="citation-popover fixed z-50 bg-white rounded-xl shadow-xl border border-slate-200 p-4 max-w-md transition-opacity duration-150"
+      role="dialog"
+      aria-label="引用来源"
+      tabindex="-1"
+      class="citation-popover fixed z-50 bg-white rounded-xl shadow-xl border border-slate-200 p-4 w-[calc(100vw-1rem)] max-w-md max-h-[65dvh] overflow-y-auto wrap-anywhere transition-opacity duration-150"
       :style="{
         top: `${popTop}px`,
         left: `${popLeft}px`,
@@ -109,7 +112,9 @@ defineExpose({ popoverRef })
     >
       <div class="flex items-center justify-between mb-2">
         <span class="text-xs font-semibold text-slate-500 uppercase tracking-wide">引用来源</span>
-        <span class="text-xs text-blue-500 font-medium"> [{{ refNumbers.join(', ') }}] </span>
+        <button type="button" class="min-h-9 px-2 text-sm text-blue-700" @click="close">
+          关闭
+        </button>
       </div>
       <div
         v-for="cite in matchedCitations"
@@ -120,12 +125,12 @@ defineExpose({ popoverRef })
           <span class="text-xs font-bold text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded"
             >[{{ cite.index }}]</span
           >
-          <span class="text-xs text-slate-400">{{ formatScore(cite.score) }} 相关</span>
+          <span class="text-xs text-slate-600">{{ cite.filename || cite.source }}</span>
         </div>
         <div
           class="text-sm text-slate-700 leading-relaxed mb-1.5 max-h-48 overflow-y-auto bg-slate-50 rounded-md p-2 whitespace-pre-wrap break-words"
         >
-          {{ cite.content || cite.snippet || '(无内容预览)' }}
+          {{ cite.content || cite.snippet || cite.filename }}
         </div>
         <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-400">
           <span v-if="cite.source">来源：{{ cite.source }}</span>

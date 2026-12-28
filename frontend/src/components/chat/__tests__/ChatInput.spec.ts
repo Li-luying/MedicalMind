@@ -49,11 +49,16 @@ it('部分上传失败时保留文字和成功图片，移除失败项后可发�
   view.unmount()
 })
 
-it('推理强度默认高，五档都可选，发送期间保持当前选择', async () => {
+it('推理强度默认自动，仍能手选原来的五档，发送期间保持当前选择', async () => {
   const view = mount(ChatInput)
   const select = view.get('select[aria-label="推理强度"]')
-  expect((select.element as HTMLSelectElement).value).toBe('high')
-  expect(view.findAll('option').map((option) => option.attributes('value'))).toEqual([
+  expect((select.element as HTMLSelectElement).value).toBe('auto')
+  expect(select.get('option[value="auto"]').text()).toBe('自动（默认）')
+  expect(select.get('option[value="high"]').text()).toBe('高')
+  expect(select.attributes('aria-description')).toContain('简单问候和日常科普优先快速作答')
+  expect(select.attributes('aria-description')).toContain('复杂问诊采用高强度推理')
+  expect(select.findAll('option').map((option) => option.attributes('value'))).toEqual([
+    'auto',
     'none',
     'low',
     'medium',
@@ -62,7 +67,7 @@ it('推理强度默认高，五档都可选，发送期间保持当前选择', a
   ])
   await select.setValue('none')
   expect(view.emitted('update:effort')).toEqual([['none']])
-  await view.setProps({ disabled: true })
+  await view.setProps({ streaming: true })
   expect(select.attributes('disabled')).toBeDefined()
   view.unmount()
 })
