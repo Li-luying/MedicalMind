@@ -9,6 +9,7 @@ LangGraph 工具执行节点
 - 收集知识库 references（doc_id 去重）
 - 按当前逻辑计入/不计入 tool_call_count
 """
+import asyncio
 import json
 from contextlib import nullcontext
 from typing import Dict, Any, List, Optional, Callable
@@ -16,6 +17,7 @@ from loguru import logger
 
 from mediZJ.lgraph.agent_state import AgentState
 from mediZJ.lgraph.tool_registry import ToolRegistry, is_education_lookup
+from mediZJ.knowledge.evidence import evidence_excerpt
 
 # 约束验证（可选）
 try:
@@ -39,7 +41,7 @@ except ImportError:
 _NON_COUNTED_TOOLS = frozenset({"activate_skill"})
 
 
-def _model_tool_result(name: str, result: Any) -> Any:
+def _model_tool_result(name: str, result: Any, focus: str = "") -> Any:
     """仅压缩发给模型的知识库载荷。完整引用仍由事件、会话和界面使用。"""
     if not isinstance(result, dict) or name not in ("search_knowledge", "clinical_guideline"):
         return result
@@ -54,6 +56,23 @@ def _model_tool_result(name: str, result: Any) -> Any:
             "evidence_status": result["evidence_status"],
             "total_found": len(refs),
         }
+
+    if focus and refs and not result.get("error") and result.get("success") is not False:
+        # 经典检索仍使用原排名和原编号。并行分支只分析相关原文，不能截断的资料沿用原载荷。
+        passages = []
+        for ref in refs:
+            if not isinstance(ref, dict) or type(ref.get("index")) is not int:
+                break
+            content = ref.get("content")
+            excerpt = evidence_excerpt(focus, content) if isinstance(content, str) else ""
+            if not excerpt:
+                break
+            passages.append({
+                "index": ref["index"], "type": ref.get("type", ""),
+                "disease": ref.get("disease", ""), "content": excerpt,
+            })
+        else:
+            return {"references": passages, "total_found": len(passages)}
 
     def compact(ref: Any) -> Any:
         if not isinstance(ref, dict):
@@ -132,6 +151,7 @@ def make_tool_execution_node(
     validator: Optional[Any] = None,
     on_tool_step: Optional[Callable] = None,
     max_tool_calls: Optional[int] = None,
+    compact_knowledge: bool = False,
 ):
     """
     创建工具执行节点函数
@@ -258,11 +278,18 @@ def make_tool_execution_node(
                 )
 
             # 生成与 assistant.tool_calls 配对的 tool 消息
+            if compact_knowledge and tc.name in ("clinical_guideline", "search_knowledge"):
+                query = tc.arguments.get("query") if isinstance(tc.arguments, dict) else None
+                question = state.get("question") or ""
+                focus = f"{question} {query}" if query and query != question else question
+                payload = await asyncio.to_thread(_model_tool_result, tc.name, result, focus)
+            else:
+                payload = _model_tool_result(tc.name, result)
             tool_results.append({
                 "role": "tool",
                 "tool_call_id": tc.id,
                 "name": tc.name,
-                "content": json.dumps(_model_tool_result(tc.name, result), ensure_ascii=False, default=str),
+                "content": json.dumps(payload, ensure_ascii=False, default=str),
             })
 
         # 整理引用列表

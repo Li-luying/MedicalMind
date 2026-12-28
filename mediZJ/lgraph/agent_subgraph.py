@@ -65,11 +65,13 @@ def build_agent_subgraph(
     Returns:
         编译后的 CompiledStateGraph
     """
+    parallel_analysis = getattr(worker, "parallel_analysis", False) is True
     # 工具执行节点
     _tool_execution_node = make_tool_execution_node(
         tool_registry=tool_registry,
         max_tool_calls=max_tool_calls,
         on_tool_step=on_tool_step,
+        compact_knowledge=parallel_analysis,
     )
 
     if getattr(worker, "evidence_only", False) is True:
@@ -300,6 +302,11 @@ def build_agent_subgraph(
             usage["completion_tokens"] += llm_response.usage.get("completion_tokens", 0)
             usage["total_tokens"] += llm_response.usage.get("total_tokens", 0)
 
+        if parallel_analysis and (
+            llm_response.finish_reason not in ("stop", "tool_calls") or llm_response.malformed_tool_text
+        ):
+            return {"completed": True, "error": "incomplete", "usage": usage}
+
         # 构建 assistant 消息
         assistant_msg: Dict[str, Any] = {
             "role": "assistant",
@@ -393,7 +400,7 @@ def build_agent_subgraph(
 
         # 添加强制总结提示
         force_prompt = PromptLoader.render(
-            "lgraph/force_answer.j2",
+            "lgraph/parallel_result.j2" if parallel_analysis else "lgraph/force_answer.j2",
             education=state.get("subtask_type") == "education",
             compact=getattr(worker, "education_mode", None),
             has_sources=bool(state.get("references")),
@@ -420,7 +427,7 @@ def build_agent_subgraph(
                 response = await worker.llm_client.chat_with_tools_stream(
                     messages=openai_messages,
                     tools=None,
-                    temperature=0.7,
+                    temperature=0.2 if parallel_analysis else 0.7,
                     on_content_token=emit_body if on_content_token else None,
                     on_reasoning_token=(
                         (lambda token: on_thinking(content=token, iteration=answer_iteration))
@@ -431,14 +438,21 @@ def build_agent_subgraph(
                 response = await worker.llm_client.chat_with_tools_retry(
                     messages=openai_messages,
                     tools=None,
-                    temperature=0.7,
+                    temperature=0.2 if parallel_analysis else 0.7,
                 )
 
             for name, value in (response.usage or {}).items():
                 usage[name] = usage.get(name, 0) + value
+            if parallel_analysis and (
+                response.finish_reason != "stop" or response.malformed_tool_text
+                or response.tool_calls or not (response.content or "").strip()
+            ):
+                return {"completed": True, "error": "incomplete", "usage": usage}
             final_answer = response.content or "抱歉，未能完成任务。"
         except Exception as e:
             logger.error("强制收尾 LLM 调用失败 ({})", type(e).__name__)
+            if parallel_analysis:
+                return {"completed": True, "error": "failed", "usage": usage}
             if emitted:
                 # 已下发部分回答时不能重放或将半截回答当成功保存。
                 raise

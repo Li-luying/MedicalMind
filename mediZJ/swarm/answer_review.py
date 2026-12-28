@@ -96,7 +96,10 @@ def _select_sources(draft: str, refs: list[dict[str, Any]]) -> list[dict[str, An
             body = max(windows, key=lambda chunk: len(keywords.intersection(_terms(chunk))))
         if body.strip():
             kind = "clinical_guideline" if ref.get("type") == "clinical_guideline" else "general"
-            excerpts.append({"index": index, "type": kind, "content": body})
+            excerpts.append({
+                "index": index, "type": kind, "content": body,
+                "disease": str(ref.get("disease") or "")[:80],
+            })
     return excerpts
 
 
@@ -234,7 +237,7 @@ async def review_excerpts(
 async def review_answer(
     client: LLMClient, state: Mapping[str, Any], reason: str, draft: str,
     refs: list[dict[str, Any]], usage: dict[str, int],
-    *, allow_excerpts: bool = False,
+    *, allow_excerpts: bool = False, merge_notes: bool = False,
 ) -> tuple[str, bool]:
     """返回可展示正文和原追问能否保留。高风险复核失败时不放行未核实的草稿。"""
     public = reason == "complex" and public_evidence_question(state)
@@ -252,7 +255,7 @@ async def review_answer(
 
     draft_risk = review_reason({"question": draft}) if public else ""
     full_sources = public and bool(refs) and not state.get("timeout_occurred")
-    independent = full_sources and not draft_risk
+    independent = full_sources and not draft_risk and not merge_notes
     deadline = asyncio.get_running_loop().time() + _REVIEW_TIMEOUT
     decision = None
     try:
@@ -262,6 +265,8 @@ async def review_answer(
             policy += "\n" + PromptLoader.load("swarm/review_sources.j2")
         if independent:
             policy += "\n" + PromptLoader.load("swarm/review_points.j2")
+        if merge_notes:
+            policy += "\n" + PromptLoader.load("swarm/review_notes.j2")
         response = await asyncio.wait_for(reviewer.chat_with_tools(
             messages=[
                 {"role": "system", "content": policy},
@@ -275,6 +280,8 @@ async def review_answer(
             raise ValueError("incomplete review")
         verdict = json.loads(response.content or "")
         decision = verdict["decision"]
+        if merge_notes and decision not in ("revise", "clarify"):
+            raise ValueError("internal notes cannot be published")
         if independent and decision == "points":
             text = _reviewed_points(verdict, refs, draft)
         elif decision == "keep":

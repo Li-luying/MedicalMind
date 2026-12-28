@@ -76,6 +76,7 @@ class Worker:
         self.channel_instructions = ""
         self.education_mode: Optional[Literal["brief", "medication"]] = None
         self.evidence_only = False
+        self.parallel_analysis = False
         self.config = {
             "temperature": 0.7,
             "max_iterations": 5,
@@ -115,7 +116,10 @@ class Worker:
         if self.education_mode == "brief":
             # 独立科普已经确定唯一工具，作答时无须再传技能目录、选工具步骤及完整问诊模板。
             return PromptLoader.load("agents/quick_education.j2") + self.channel_instructions
-        base = PromptLoader.load(self._system_prompt_template)
+        if self.parallel_analysis:
+            base = PromptLoader.render("agents/parallel_worker.j2", role=self.agent_id)
+        else:
+            base = PromptLoader.load(self._system_prompt_template)
         catalog = self._format_skills_catalog()
         if catalog:
             base += f"\n\n---\n## 可用 Skills\n{catalog}\n\n"
@@ -149,7 +153,7 @@ class Worker:
         consultation Worker 使用模板渲染（含背景信息块）；
         diagnostic / research Worker 与旧默认实现一致，直接返回问题文本。
         """
-        if not self._user_input_template:
+        if self.parallel_analysis or not self._user_input_template:
             return input_data.get("question") or input_data.get("query") or str(input_data)
         raw_ctx = input_data.get("context", {})
         ctx_text = ""

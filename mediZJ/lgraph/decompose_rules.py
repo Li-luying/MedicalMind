@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from loguru import logger
 
 from mediZJ.swarm.intent_classifier import education_topic
-from mediZJ.swarm.turn_policy import review_reason
+from mediZJ.swarm.turn_policy import review_reason, urgent_answers, urgent_input
 
 # 单点诉求的问题长度上限（超过则认为可能含多个诉求，交给 LLM 判断）
 _MAX_SINGLE_POINT_LEN = 60
@@ -79,6 +79,25 @@ def public_evidence_question(state: Mapping[str, Any]) -> bool:
                 and re.search(r"如何|怎么|怎样|安排|计划|食谱|执行|实践|建议|注意什么|顺便|具体|同时|日常|还想", question))
 
 
+def general_lifestyle_request(state: Mapping[str, Any]) -> bool:
+    """仅用于决定完整、多角色分析笔记能否直接送审，不用于跳过任何专业分支。"""
+    if (not _standalone(state) or state.get("personal_profile") or state.get("similar_memories")
+            or state.get("clarify_answers") or (state.get("context") or {}).get("verified_experiences")
+            or review_reason(state) in ("medication", "safety")):
+        return False
+    question = (state.get("question") or "").strip()
+    if not re.fullmatch(r"[一-鿿，。？、；,?！! ]{6,120}", question):
+        return False
+    if not re.search(r"一般原则|通用原则|一般人群|普通人群|一般成年|健康成年|普通成年|通用做法", question):
+        return False
+    # 仅可省掉重复撰稿。问合并病的一般生活方式仍由各专业角色先独立判断风险。
+    return bool(
+        _DAILY_REQUEST.search(question)
+        and not re.search(r"多少|数值|个案|某人|患者自述|血压值|血糖值|几次|几分钟|多久|多长|目标值", question)
+        and not _PERSONAL_OR_RISK.search(re.sub(r"合并|风险|比较|对比|区别", "", question))
+    )
+
+
 def confirmed_consultation(state: Mapping[str, Any], reply: Optional[str]) -> bool:
     """仅复用澄清模型已给出的单项科普分工，不跳过澄清，不替 Worker 选择工具。"""
     if (reply or "").strip() != "单项科普" or not _standalone(state):
@@ -89,6 +108,36 @@ def confirmed_consultation(state: Mapping[str, Any], reply: Optional[str]) -> bo
     if re.search(r"我|家人|孩子|孕|婴|患者|药|剂量|治疗|症状|疼|痛|发热|发烧|不适|难受|怎么办|严重|风险|就医|诊断|报告|和|及|与|又|还", question):
         return False
     return not any(word in question for word in _BLOCKING_WORDS)
+
+
+def required_parallel_tasks(state: Mapping[str, Any]) -> Optional[List[Dict[str, str]]]:
+    """完成澄清后的必要分工，不据此判断病情。其他问题仍由主模型决定。"""
+    if (state.get("intent") != "medical" or not state.get("clarify_complete")
+            or state.get("task_id") or state.get("task_type") or state.get("output_schema")
+            or (state.get("context") or {}).get("has_images")):
+        return None
+    question = (state.get("question") or "").strip()
+    emergency = urgent_input(question) or urgent_answers(state.get("clarify_answers"))
+    evidence = bool(_EVIDENCE_REQUEST.search(question) or re.search(
+        r"研究|证据|文献|诊疗规范|诊断标准|编码|分类体系|ICD", question, re.I,
+    ))
+    if not emergency:
+        # 只处理明确同时要求评估合并病风险、查证依据、落实行动的情况。
+        if (not evidence or not re.search(r"合并|共病|多病|同时患|并存|多种慢性病", question)
+                or not re.search(r"风险|鉴别|相互影响|相互作用", question)
+                or not re.search(r"怎么做|怎么办|做法|安排|行动|计划|怎么吃|如何吃|如何管理|怎么管理", question)
+                or re.search(r"不用|无需|不要|不必|只查|仅查|只想|不需要|不考虑", question)):
+            return None
+    tasks = [
+        ("diagnostic_agent", "核对危险信号、紧急程度及影响风险的关键条件"),
+        ("consultation_agent", "先给出必要的就医行动，再说明适用的日常做法与限制"),
+    ]
+    if evidence:
+        tasks.append(("research_agent", "核对本地医学依据、适用人群和资料局限"))
+    return [
+        {"id": role, "assigned_agent": role, "description": task, "type": "medical_analysis"}
+        for role, task in tasks
+    ]
 
 
 def try_rule_decompose(state: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:

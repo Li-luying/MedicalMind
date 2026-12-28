@@ -14,5 +14,5 @@
 {% endif %}
 
 ## 输出格式
-输出 JSON 对象，包含 subtasks 数组和简短的分工摘要 reason。subtasks 必须有 1 至 3 个对象。
+输出 JSON 对象，包含 subtasks 数组和一句简短的分工摘要 reason。subtasks 必须有 1 至 3 个对象。原问题和已确认信息会传给每个角色，description 通常用 12 至 30 字说明分工即可，reason 不展开推理。不要复制病史或列一长串监测项目。
 每个对象只包含非空的 description 和 assigned_agent。assigned_agent 每次只能选择一个值，取自 consultation_agent、diagnostic_agent、research_agent。不要把多个名字拼接到同一个字段中。

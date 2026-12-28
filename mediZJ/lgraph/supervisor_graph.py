@@ -27,6 +27,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from mediZJ.core.education_search import index_revision
 from mediZJ.core.prompt_loader import PromptLoader
 from mediZJ.knowledge.adaptive import add_source
+from mediZJ.knowledge.evidence import plan_followup
 from mediZJ.lgraph.supervisor_state import SupervisorState, WorkerInput
 from mediZJ.lgraph.agent_subgraph import build_agent_subgraph
 from mediZJ.lgraph.tool_registry import ToolRegistry, prefetch_education
@@ -34,7 +35,8 @@ from mediZJ.swarm.turn_policy import QUICK_TOPICS, clear_followup, urgent_answer
 from mediZJ.swarm.citations import normalize_citations
 from mediZJ.swarm.answer_review import review_answer
 from mediZJ.lgraph.decompose_rules import (
-    confirmed_consultation, first_turn_education, public_evidence_question, try_rule_decompose,
+    confirmed_consultation, first_turn_education, general_lifestyle_request, public_evidence_question,
+    required_parallel_tasks, try_rule_decompose,
 )
 from mediZJ.lgraph.evidence_tasks import evidence_tasks
 from mediZJ.swarm.events import Event, EventType
@@ -187,7 +189,7 @@ def build_supervisor_graph(
     initial_revision = index_revision()
     short_budget = review_enabled and getattr(coordinator.llm_client, "reasoning_effort", None) in ("low", "none")
 
-    async def finalize_body(state, answer, refs, usage, reason, agent_id, *, excerpts=False):
+    async def finalize_body(state, answer, refs, usage, reason, agent_id, *, excerpts=False, merge_notes=False):
         # 先复核，再产生可见正文、摘要与历史。用户不会先收到高风险草稿。
         if not review_enabled:
             return normalize_citations(answer, refs), True
@@ -197,7 +199,7 @@ def build_supervisor_graph(
             ))
         checked, keep_followups = await review_answer(
             coordinator.llm_client, state, reason, answer, refs, usage,
-            allow_excerpts=excerpts,
+            allow_excerpts=excerpts, merge_notes=merge_notes,
         )
         if reason and event_callback:
             event_callback(Event(
@@ -614,6 +616,10 @@ def build_supervisor_graph(
         """节点: 任务分解（替代 coordinator._do_assess_decompose）"""
         if review_enabled and state.get("evidence_plan") is True and public_evidence_question(state):
             return {"subtasks": evidence_tasks()}
+        if review_enabled:
+            required = required_parallel_tasks(state)
+            if required:
+                return {"subtasks": required}
         # 独立科普、单点追问直接交给咨询 Worker。
         # 有历史不代表在延续旧问题。换题、补充症状及用药风险重新判断分工。
         rule_subtasks = (
@@ -969,6 +975,8 @@ def build_supervisor_graph(
             # 此处已注入主会话上下文，子任务的中间草稿无需写入短期记忆。
             worker.short_term_memory = None
             worker.evidence_only = state.get("evidence_only") is True
+            worker.parallel_analysis = not worker.evidence_only
+            worker.config = {**worker.config, "temperature": 0.2}
 
         if adaptive:
             adaptive.parallel = True
@@ -1045,6 +1053,9 @@ def build_supervisor_graph(
         status = "timeout" if timeout_occurred else "completed"
         if status == "completed" and result.get("error"):
             status = "failed"
+        if review_enabled and status != "completed":
+            # 失败、超时和半条回答都不能成为另一个分支的依据。
+            result = {**result, "final_answer": "", "references": []}
         # 发射 AGENT_COMPLETE
         if event_callback:
             event_callback(Event(
@@ -1159,6 +1170,15 @@ def build_supervisor_graph(
         from mediZJ.swarm.shared_context import SharedContext
         shared_ctx = SharedContext(session_id=session_id)
         shared_ctx.data["review_required"] = review_enabled
+        if review_enabled and not evidence_only:
+            shared_ctx.data["confirmed"] = state.get("collected_info") or ""
+            shared_ctx.data["recent"] = [
+                {"role": m["role"], "content": m["content"]}
+                for m in (state.get("recent_history") or [])[-4:]
+                if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                and isinstance(m.get("content"), str)
+            ]
+            shared_ctx.data["incomplete"] = "failed" in state.get("swarm_subtasks_status", {}).values()
         if adaptive:
             shared_ctx.data["evidence_status"] = evidence_status
         if evidence_only:
@@ -1170,7 +1190,7 @@ def build_supervisor_graph(
                 and len(contributions) == 2
                 and all(c["result"].get("references") for group in contributions.values() for c in group)
             )
-        if adaptive or evidence_only:
+        if adaptive or review_enabled:
             shared_ctx.data["evidence"] = swarm_citations
         for agent_id, contribs in contributions.items():
             shared_ctx.agent_contributions[agent_id] = []
@@ -1187,11 +1207,31 @@ def build_supervisor_graph(
 
         timeout_occurred = state.get("timeout_occurred", False)
         reason = review_reason(state, swarm=True) if review_enabled else ""
+        notes = [
+            part.result["answer"].strip() for part in shared_ctx.get_contributions()
+            if part.result.get("answer") and part.result["answer"].strip()
+        ]
+        # 每个角色已按用户选定的档位完成独立分析。明确只问一般原则时，复核员可以直接合并。
+        review_notes_directly = (
+            short_budget and reason == "complex" and not evidence_only and not timeout_occurred
+            and not lead_agent.answer_instructions and not shared_ctx.data.get("incomplete")
+            and evidence_status in (None, "retrieved") and bool(swarm_citations)
+            and len(notes) == len(state.get("subtasks", [])) >= 2
+            and all(len(note) <= 800 for note in notes)
+            and general_lifestyle_request(state)
+        )
+        if review_notes_directly and not adaptive:
+            # 经典策略只本地检查明显的分歧，不启动额外检索。
+            conflict = await asyncio.to_thread(
+                plan_followup, state["question"], [*swarm_citations, *({"content": n} for n in notes)],
+            )
+            if conflict and conflict[0] == "conflict":
+                review_notes_directly = False
         # 无原文的指南查询不能让模型编造依据。超时也不发送半截草稿。
         final_answer = ""
         synthesis_started = time.monotonic()
         try:
-            if not evidence_only or swarm_citations:
+            if not review_notes_directly and (not review_enabled or (swarm_citations if evidence_only else notes)):
                 synthesis = lead_agent.synthesize_results(
                     question=state["question"],
                     shared_context=shared_ctx,
@@ -1227,9 +1267,16 @@ def build_supervisor_graph(
             parse_followups,
         )
         final_answer, followups = parse_followups(final_answer)
+        merge_notes = review_enabled and not evidence_only and not final_answer.strip() and bool(notes)
+        if merge_notes:
+            # 复核只能另行给出完整修订，不能把内部笔记直接作为答复。
+            final_answer = "\n\n".join(parse_followups(part)[0] for part in notes)
+            if len(final_answer) > 4800:
+                final_answer = ""
         final_answer, keep_followups = await finalize_body(
             state, final_answer, swarm_citations, swarm_usage, reason, "lead_agent",
             excerpts=evidence_only and evidence_status != "conflict",
+            merge_notes=merge_notes,
         )
 
         # 只保留正文真正引用过的来源：模型没标注 [N] 就不挂参考资料

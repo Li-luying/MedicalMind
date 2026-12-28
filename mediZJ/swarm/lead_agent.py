@@ -255,6 +255,7 @@ class LeadAgent:
                 collected_info=(context or {}).get("collected_info"),
                 recent_history=(context or {}).get("recent_history"),
                 historical_cases=(context or {}).get("historical_cases"),
+                verified_experiences=(context or {}).get("verified_experiences"),
             )}
         ]
 
@@ -432,14 +433,22 @@ class LeadAgent:
 以下是基于已完成的 {len(completed_agents)} 个 Agent 的部分分析结果。"""
 
         evidence_only = bool(shared_context.data.get("evidence_only"))
+        review_required = bool(shared_context.data.get("review_required"))
+        template = "swarm/synthesis.j2"
+        if evidence_only:
+            template = "swarm/evidence_summary.j2"
+        elif review_required:
+            template = "swarm/parallel_summary.j2"
         synthesis_prompt = PromptLoader.render(
-            "swarm/evidence_summary.j2" if evidence_only else "swarm/synthesis.j2",
+            template,
             question=question,
             contributions_text=contributions_text,
+            confirmed=shared_context.data.get("confirmed", ""),
+            recent=shared_context.data.get("recent", []),
             evidence_status=shared_context.data.get("evidence_status"),
             evidence=shared_context.data.get("evidence", []),
             timeout_note=timeout_note,
-            timeout_occurred=timeout_occurred,
+            timeout_occurred=timeout_occurred or bool(shared_context.data.get("incomplete")),
         )
 
         try:
@@ -449,7 +458,9 @@ class LeadAgent:
                 messages.insert(0, {"role": "system", "content": instructions})
             if evidence_only:
                 # 分片读取以便上层及时取消。未复核的草稿和半截输出均不进入 SSE。
-                options = {"reasoning_effort": "none"} if shared_context.data.get("quick_extract") else {}
+                options: Dict[str, Any] = {}
+                if shared_context.data.get("quick_extract"):
+                    options["reasoning_effort"] = "none"
                 response = await self.llm_client.chat_with_tools_stream(
                     messages=messages, tools=None, temperature=0.1, **options,
                 )
@@ -479,6 +490,8 @@ class LeadAgent:
                     ),
                 )
                 response_text = response.content or ""
+            elif review_required:
+                response_text = await self.llm_client.chat(messages, temperature=0.2, require_complete=True)
             else:
                 response_text = await self.llm_client.chat(messages)
 

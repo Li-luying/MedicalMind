@@ -135,6 +135,8 @@ class LLMClient:
         messages: List[Dict[str, str]],
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        *,
+        require_complete: bool = False,
         **kwargs
     ) -> str:
         """
@@ -150,6 +152,11 @@ class LLMClient:
             max_tokens=max_tokens,
             **kwargs
         )
+        if require_complete and (
+            response.finish_reason != "stop" or response.tool_calls
+            or response.malformed_tool_text or not (response.content or "").strip()
+        ):
+            raise ValueError("incomplete model answer")
         return response.content or ""
 
     async def chat_with_retry(
