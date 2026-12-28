@@ -77,6 +77,13 @@ _EDUCATION_PATTERNS = {
 EDUCATION_TOPICS = frozenset(_EDUCATION_PATTERNS)
 
 
+QUICK_TOPICS = frozenset({"sleep", "activity", "hydration", "diet", "prevention", "definition"})
+_BRIEF_PREFIX = re.compile(
+    r"^请?(?:用?一句话(?:告诉我|说明|解释|回答|说说)?|(?:简短|简要|简单)(?:地)?(?:说说|说一下|回答|解释|告诉我))[，,：: ]*"
+)
+_BRIEF_SUFFIX = re.compile(r"[，,。？? ]+请?(?:用?一句话回答|简短回答|简短点|简洁点|说重点|别长篇大论)$")
+
+
 def education_topic(question: str) -> str | None:
     """返回经过白名单校验的主题标识，绝不把输入内容当作主题。"""
     text = question.strip()
@@ -86,7 +93,12 @@ def education_topic(question: str) -> str | None:
     text = re.sub(r"^(?:你好|您好)[，, ]+", "", text)
     text = re.sub(r"^(?:请问一下|想了解一下|请问|请教一下)[，, ]*", "", text)
     text = text.rstrip("？?。").removesuffix("呢")
-    return next((topic for topic, rule in _EDUCATION_PATTERNS.items() if re.fullmatch(rule, text)), None)
+    # 只忽略首尾的篇幅要求，仍须整句匹配。后续检索和作答继续使用原问题。
+    core = _BRIEF_SUFFIX.sub("", _BRIEF_PREFIX.sub("", text)).rstrip("？?。")
+    for topic, rule in _EDUCATION_PATTERNS.items():
+        if re.fullmatch(rule, core if topic in QUICK_TOPICS else text):
+            return topic
+    return None
 
 
 _SOCIAL = re.compile(

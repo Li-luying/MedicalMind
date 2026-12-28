@@ -183,9 +183,11 @@ class SwarmCoordinator:
             base_client.with_reasoning_effort(reasoning_effort) if reasoning_effort else base_client
         )
         self.review_answers = review_answers
+        self.answer_style = answer_style
+        web_chat = review_answers and temporary_history is None
         self.answer_instructions = (
             "\n\n" + PromptLoader.render("swarm/answer_style.j2", style=answer_style)
-            if answer_style in ("concise", "detailed") else ""
+            if web_chat or answer_style in ("concise", "detailed") else ""
         )
         self.event_callback = event_callback
         self.questionnaire_manager = questionnaire_manager

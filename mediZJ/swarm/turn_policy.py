@@ -3,9 +3,8 @@ import re
 from typing import Any, Mapping
 
 from mediZJ.api.services.triage_rules import RED_FLAG_RULES
+from mediZJ.swarm.intent_classifier import QUICK_TOPICS as QUICK_TOPICS
 from mediZJ.swarm.intent_classifier import is_plain_chat, try_rule_classify
-
-QUICK_TOPICS = frozenset({"sleep", "activity", "hydration", "diet", "prevention", "definition"})
 
 # 共用分诊词表。只产生条件式提醒，未命中不能据此判为无风险。
 _URGENT = re.compile("|".join(re.escape(term) for rule in RED_FLAG_RULES for term in rule.terms))

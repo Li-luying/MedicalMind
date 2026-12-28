@@ -51,7 +51,7 @@ def web(monkeypatch):
     )
     monkeypatch.setattr(sc, "SessionSummaryManager", Mock)
 
-    def create(adaptive=False, review=True):
+    def create(adaptive=False, review=True, style="auto"):
         verifier = AsyncMock(
             return_value=response(json.dumps({"decision": "points", "points": [POINT]}))
         )
@@ -71,6 +71,7 @@ def web(monkeypatch):
             questionnaire_manager=Mock(),
             review_answers=review,
             adaptive_rag=adaptive,
+            answer_style=style,
         )
         coordinator.intent_classifier = SimpleNamespace(
             classify=AsyncMock(return_value=IntentResult("medical", 1.0, "rule"))
@@ -276,6 +277,46 @@ def test_empty_and_unbounded_sources_are_never_used():
     refs = [{"content": s} for s in (None, " ", "甲" * 35000, SOURCE)]
     result = collect_excerpts({"question": QUESTION, "references": refs})
     assert [r["content"] for r in result["references"]] == [SOURCE]
+
+
+@pytest.mark.parametrize(
+    ("style", "marker", "fast"),
+    [("auto", "默认短答", True), ("concise", "简洁回答", True), ("detailed", "详细解释", False)],
+)
+async def test_web_style_reaches_summary_and_review_without_extra_calls(web, style, marker, fast):
+    case = web(style=style)
+    await case.run()
+    planner, synth = case.client.chat_with_tools_stream.call_args_list
+    case.verifier.assert_awaited_once()
+    assert "reasoning_effort" not in planner.kwargs
+    assert case.client.reasoning_effort == "low"
+    assert synth.kwargs.get("reasoning_effort") == ("none" if fast else None)
+    for call in (synth, case.verifier.call_args):
+        system = call.kwargs["messages"][0]
+        assert system["role"] == "system"
+        assert marker in system["content"] and "禁忌" in system["content"]
+        assert "明确要求展开" in system["content"]
+    assert "逐句引文" in case.verifier.call_args.kwargs["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("style", "marker", "compact"),
+    [("auto", "默认短答", True), ("concise", "简洁回答", True), ("detailed", "详细解释", False)],
+)
+async def test_short_education_keeps_original_lookup_and_one_generation(web, style, marker, compact):
+    case = web(style=style)
+    question = "用一句话告诉我怎样改善睡眠质量" if compact else "怎样改善睡眠质量"
+    case.client.chat_with_tools_stream.side_effect = [response("作息建议。")]
+    await case.run(question=question)
+    lookup = case.registry.get("search_knowledge").func
+    lookup.assert_awaited_once()
+    assert lookup.call_args.kwargs["query"] == question
+    case.client.chat_with_tools_stream.assert_awaited_once()
+    case.verifier.assert_not_awaited()
+    messages = case.client.chat_with_tools_stream.call_args.kwargs["messages"]
+    assert marker in messages[0]["content"]
+    assert ("不再列第二点" in messages[-1]["content"]) == compact
+    assert "危险信号" in messages[-1]["content"]
 
 
 @pytest.mark.parametrize("effort", ["none", "low", "medium", "high", "xhigh"])

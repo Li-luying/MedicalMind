@@ -298,8 +298,9 @@ async def test_final_stream_failure_does_not_replay_partial_text(partial):
 
 
 @pytest.mark.parametrize(("mode", "question", "guide"), [
-    ("brief", "怎样改善睡眠质量", "150 字"),
-    ("medication", "服用布洛芬有哪些注意事项", "200 字"),
+    ("brief", "怎样改善睡眠质量", "100 字"),
+    ("brief", "用一句话告诉我怎样改善睡眠质量", "不再列第二点"),
+    ("medication", "服用布洛芬有哪些注意事项", "150 字"),
     (None, "服用布洛芬有哪些注意事项", None),
 ])
 async def test_public_answer_size_does_not_override_safety_or_manual_style(mode, question, guide):
@@ -313,7 +314,8 @@ async def test_public_answer_size_does_not_override_safety_or_manual_style(mode,
     assert len(worker.llm_client.calls) == 1
     prompt = worker.llm_client.calls[0]["messages"][-1]["content"]
     assert "禁忌" in prompt and "危险信号" in prompt and "不编造引用" in prompt
+    assert ("不再列第二点" in prompt) == ("一句话" in question)
     if guide:
         assert guide in prompt
     else:
-        assert "150 字" not in prompt and "200 字" not in prompt
+        assert "100 字" not in prompt and "150 字" not in prompt

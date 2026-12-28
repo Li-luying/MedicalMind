@@ -188,6 +188,12 @@ def build_supervisor_graph(
     adaptive = tool_registry.adaptive if isinstance(tool_registry, ToolRegistry) and not temporary else None
     initial_revision = index_revision()
     short_budget = review_enabled and getattr(coordinator.llm_client, "reasoning_effort", None) in ("low", "none")
+    answer_style = getattr(coordinator, "answer_style", "auto")
+    answer_instructions = getattr(coordinator, "answer_instructions", "")
+
+    def compact_allowed(instructions: str) -> bool:
+        # 按需和简洁不增加推理步骤。附加的渠道要求或详细模式仍须走完整提示。
+        return answer_style in ("auto", "concise") and (not instructions or instructions == answer_instructions)
 
     async def finalize_body(state, answer, refs, usage, reason, agent_id, *, excerpts=False, merge_notes=False):
         # 先复核，再产生可见正文、摘要与历史。用户不会先收到高风险草稿。
@@ -199,7 +205,7 @@ def build_supervisor_graph(
             ))
         checked, keep_followups = await review_answer(
             coordinator.llm_client, state, reason, answer, refs, usage,
-            allow_excerpts=excerpts, merge_notes=merge_notes,
+            allow_excerpts=excerpts, merge_notes=merge_notes, answer_style=answer_style,
         )
         if reason and event_callback:
             event_callback(Event(
@@ -738,7 +744,7 @@ def build_supervisor_graph(
         if (
             review_enabled and agent_id == "consultation_agent"
             and task.get("id") == "rule" and task.get("type") == "education"
-            and not worker.channel_instructions and not worker.user_context
+            and compact_allowed(worker.channel_instructions) and not worker.user_context
         ):
             topic = first_turn_education(state)
             if not reason and topic in QUICK_TOPICS:
@@ -976,6 +982,9 @@ def build_supervisor_graph(
             worker.short_term_memory = None
             worker.evidence_only = state.get("evidence_only") is True
             worker.parallel_analysis = not worker.evidence_only
+            # 展示偏好只约束最终答复，子任务仍按内部笔记格式返回材料。
+            if worker.channel_instructions == answer_instructions:
+                worker.channel_instructions = ""
             worker.config = {**worker.config, "temperature": 0.2}
 
         if adaptive:
@@ -1186,6 +1195,7 @@ def build_supervisor_graph(
             # 低档只在通用生活方式问答中快速整理原文，不降低问诊或高档请求的推理设置。
             shared_ctx.data["quick_extract"] = (
                 getattr(coordinator.llm_client, "reasoning_effort", None) == "low"
+                and compact_allowed(lead_agent.answer_instructions)
                 and not state.get("timeout_occurred") and evidence_status != "conflict"
                 and len(contributions) == 2
                 and all(c["result"].get("references") for group in contributions.values() for c in group)
@@ -1214,7 +1224,7 @@ def build_supervisor_graph(
         # 每个角色已按用户选定的档位完成独立分析。明确只问一般原则时，复核员可以直接合并。
         review_notes_directly = (
             short_budget and reason == "complex" and not evidence_only and not timeout_occurred
-            and not lead_agent.answer_instructions and not shared_ctx.data.get("incomplete")
+            and compact_allowed(lead_agent.answer_instructions) and not shared_ctx.data.get("incomplete")
             and evidence_status in (None, "retrieved") and bool(swarm_citations)
             and len(notes) == len(state.get("subtasks", [])) >= 2
             and all(len(note) <= 800 for note in notes)

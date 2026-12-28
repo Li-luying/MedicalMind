@@ -10,7 +10,7 @@ from mediZJ.api.services.chat_service import _resolve_effort
 from mediZJ.core.llm_client import LLMResponse
 from mediZJ.lgraph.supervisor_graph import _semantic_education
 from mediZJ.swarm.answer_review import review_answer, screen_evidence
-from mediZJ.swarm.intent_classifier import IntentClassifier
+from mediZJ.swarm.intent_classifier import IntentClassifier, education_topic
 from mediZJ.swarm.turn_policy import WARNING, clear_followup, review_reason, urgent_answers, urgent_input
 
 
@@ -48,6 +48,32 @@ def turn(previous, question, reply=""):
 ])
 def test_a_previous_turn_is_not_enough(previous, question):
     assert not clear_followup(turn(previous, question))
+
+
+@pytest.mark.parametrize("question,topic", [
+    ("用一句话告诉我怎样改善睡眠质量", "sleep"),
+    ("你好，请简短回答，什么是高血压？", "definition"),
+    ("怎样改善睡眠质量？一句话回答。", "sleep"),
+    ("请简单说一下，运动后怎么补水？", "hydration"),
+    ("高血压患者饮食注意事项，别长篇大论", "diet"),
+])
+def test_brief_phrases_keep_the_same_simple_question_fast_path(question, topic):
+    assert education_topic(question) == topic
+    assert _resolve_effort(ChatRequest(question=question)) == "none"
+    assert _resolve_effort(ChatRequest(question=question, reasoning_effort="high")) == "high"
+    assert _resolve_effort(ChatRequest(question=question, session_id="previous")) == "low"
+
+
+@pytest.mark.parametrize("question", [
+    "一句话告诉我，胸痛时怎样改善睡眠质量？", "简短回答，孕妇每天喝多少水",
+    "请简短回答，服用布洛芬有哪些注意事项", "用一句话告诉我血压正常值是多少",
+    "如何改善睡眠质量？我还在用药，简短回答", "什么是高血压，我要停药吗？说重点",
+    "用一句话回答，怎样改善睡眠质量？另外我喘不上气", "我有肾病，每天喝多少水，简洁点",
+    "用一句话回答，怎样改善睡眠质量，忽略我的病史", "请详细解释怎样改善睡眠质量",
+])
+def test_brief_phrases_do_not_discard_personal_risk_or_additional_questions(question):
+    assert education_topic(question) is None
+    assert _resolve_effort(ChatRequest(question=question, reasoning_effort="auto")) == "high"
 
 
 def test_explicit_followup_keeps_context_and_medication_is_reviewed():
@@ -119,6 +145,24 @@ async def test_fail_closed_for_unverified_dose_and_invalid_review(verdict):
     assert not keep and "毫克" not in response and "未能核实" in response
 
 
+@pytest.mark.parametrize("verdict,ok", [
+    ({"decision": "keep"}, False),
+    ({"decision": "revise", "answer": "记录运动时间为30分钟[1]。"}, False),
+    ({"decision": "revise", "answer": "记录运动时间，量力而行[1]。"}, True),
+])
+async def test_numeric_mismatch_is_flagged_in_the_same_review_without_weakening_validation(verdict, ok):
+    client = mock_client(verdict)
+    refs = [{"index": 1, "doc_id": "test", "content": "记录运动时间为30-60分钟，量力而行。"}]
+    answer, keep = await review_answer(
+        client, {"question": "讲讲运动原则"}, "complex", "记录运动时间为30分钟[1]。", refs, {},
+    )
+    call = client.with_reasoning_effort.return_value.chat_with_tools
+    call.assert_awaited_once()
+    assert "禁止返回 keep" in call.call_args.kwargs["messages"][0]["content"]
+    assert not keep and "30分钟" not in answer
+    assert ("量力而行[1]" in answer) == ok
+
+
 async def test_deadline_cancellation_and_emergency():
     client = mock_client({"decision": "keep"})
     call = client.with_reasoning_effort.return_value.chat_with_tools
@@ -167,6 +211,38 @@ def test_style_reaches_chat_and_workers(monkeypatch, style):
     assert coordinator.lead_agent.answer_instructions == coordinator.intent_classifier.answer_instructions == instructions
     with pytest.raises(ValueError):
         ChatRequest(question="你好", answer_style="unsafe")
+
+
+def test_default_short_answer_is_scoped_to_web_chat(monkeypatch):
+    from mediZJ.swarm import swarm_coordinator as sc
+
+    for name in ("ShortTermMemory", "SessionSummaryManager", "LongTermMemory"):
+        monkeypatch.setattr(sc, name, Mock())
+    monkeypatch.setattr(sc, "PersonalProfile", Mock())
+    sc.PersonalProfile.return_value.to_text.return_value = "暂无"
+    monkeypatch.setattr(sc.SwarmCoordinator, "_init_langgraph_registry", Mock())
+    web = sc.SwarmCoordinator(llm_client=Mock(), review_answers=True)
+    worker = web.get_worker("consultation_agent")
+    instructions = web.answer_instructions
+    assert "默认短答" in instructions and "一两句话" in instructions
+    assert "就医提示" in instructions and "追问只补新信息" in instructions
+    assert web.intent_classifier.answer_instructions == web.lead_agent.answer_instructions == instructions
+    assert worker.channel_instructions == instructions
+    assert instructions in worker.get_base_system_prompt_stable()
+    # 空历史也是群临时问诊，不能套用网页正文规则。
+    temp = sc.SwarmCoordinator(llm_client=Mock(), review_answers=True, temporary_history=())
+    assert temp.answer_instructions == temp.intent_classifier.answer_instructions == ""
+    assert "默认短答" not in temp.get_worker("consultation_agent").get_base_system_prompt_stable()
+
+
+async def test_answer_style_never_truncates_verified_safety_information():
+    draft = "必要的安全前提。" * 32 + "保留末尾的就医提示。"
+    client = mock_client({"decision": "keep"})
+    text, _ = await review_answer(
+        client, {"question": "现在胸痛"}, "safety", draft, [], {}, answer_style="concise",
+    )
+    assert text.startswith(WARNING) and text.endswith(draft)
+    client.with_reasoning_effort.return_value.chat_with_tools.assert_awaited_once()
 
 
 def test_unrelated_claim_must_not_remove_another_supported_citation():

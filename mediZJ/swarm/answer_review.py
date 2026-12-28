@@ -119,12 +119,27 @@ def _review_payload(state: Mapping[str, Any], reason: str, draft: str, refs: lis
 
 def _claims_unverified_guideline(text: str, refs: list[dict[str, Any]]) -> bool:
     """一条资料能支持日常做法，不代表它能证明这是指南建议。"""
-    for sentence in re.split(r"[。！？\n]", text):
-        if not _GUIDELINE.search(sentence) or _GUIDELINE_GAP.search(sentence):
-            continue
-        cited = filter_used_citations(sentence, refs)
-        if not any(ref.get("type") == "clinical_guideline" for ref in cited):
+    if not _GUIDELINE.search(text):
+        return False
+    guideline_ids = {r["index"] for r in refs if r.get("type") == "clinical_guideline"}
+    # 与 _preceding_claim 一致，标注可以紧跟句号。按整段解析以排除链接、代码等伪标注。
+    markers = iter(citation_spans(text))
+    marker = next(markers, None)
+    start = 0
+    for boundary in re.finditer(r"[。！？\n]|\Z", text):
+        end = boundary.end()
+        supported = False
+        while marker:
+            pos, stop, ids = marker
+            if pos >= end and (boundary[0] == "\n" or text[end:pos].strip(" \t")):
+                break
+            supported |= bool(guideline_ids.intersection(ids))
+            end = max(end, stop)
+            marker = next(markers, None)
+        sentence = text[start:end]
+        if not supported and _GUIDELINE.search(sentence) and not _GUIDELINE_GAP.search(sentence):
             return True
+        start = end
     return False
 
 
@@ -237,7 +252,7 @@ async def review_excerpts(
 async def review_answer(
     client: LLMClient, state: Mapping[str, Any], reason: str, draft: str,
     refs: list[dict[str, Any]], usage: dict[str, int],
-    *, allow_excerpts: bool = False, merge_notes: bool = False,
+    *, allow_excerpts: bool = False, merge_notes: bool = False, answer_style: str = "auto",
 ) -> tuple[str, bool]:
     """返回可展示正文和原追问能否保留。高风险复核失败时不放行未核实的草稿。"""
     public = reason == "complex" and public_evidence_question(state)
@@ -260,13 +275,17 @@ async def review_answer(
     decision = None
     try:
         reviewer = client.with_reasoning_effort("none")
-        policy = PromptLoader.load("swarm/answer_review.j2")
+        policy = PromptLoader.render("swarm/answer_style.j2", style=answer_style)
+        policy += "\n" + PromptLoader.load("swarm/answer_review.j2")
         if public:
             policy += "\n" + PromptLoader.load("swarm/review_sources.j2")
         if independent:
             policy += "\n" + PromptLoader.load("swarm/review_points.j2")
         if merge_notes:
             policy += "\n" + PromptLoader.load("swarm/review_notes.j2")
+        if missing:
+            # 复核前已能确定草稿有引文不合格。让同一次复核修正，发布前仍按原规则逐条检查。
+            policy += "\n" + PromptLoader.load("swarm/review_mismatch.j2")
         response = await asyncio.wait_for(reviewer.chat_with_tools(
             messages=[
                 {"role": "system", "content": policy},

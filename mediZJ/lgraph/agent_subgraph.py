@@ -403,6 +403,7 @@ def build_agent_subgraph(
             "lgraph/parallel_result.j2" if parallel_analysis else "lgraph/force_answer.j2",
             education=state.get("subtask_type") == "education",
             compact=getattr(worker, "education_mode", None),
+            one_sentence="一句话" in (state.get("question") or ""),
             has_sources=bool(state.get("references")),
         )
         messages.append({"role": "user", "content": force_prompt})

@@ -8,7 +8,7 @@ import pytest
 
 from mediZJ.core.llm_client import LLMResponse
 from mediZJ.lgraph.decompose_rules import public_evidence_question
-from mediZJ.swarm.answer_review import _FALLBACK, review_answer
+from mediZJ.swarm.answer_review import _FALLBACK, _claims_unverified_guideline, review_answer
 
 QUESTION = "饮食指南如何用于日常选菜？"
 STATE = {"intent": "medical", "question": QUESTION}
@@ -196,6 +196,38 @@ async def test_general_sources_must_not_be_attributed_to_guidelines(decision):
     refs[0]["type"] = "clinical_guideline"
     text, _ = await review_answer(client, STATE, "complex", claim, refs, {})
     assert claim in text
+
+
+@pytest.mark.parametrize(
+    ("text", "supported"),
+    [
+        ("指南建议记录食材[1]。", True),
+        ("指南建议记录食材。[1]", True),
+        ("指南建议记录食材。 [2][1]日常做法见下文。", True),
+        ("指南建议记录食材。 [2] [1]第二句。[2]", True),
+        ("记录食材。[1]指南建议记录运动时间[2]。", False),
+        ("指南建议记录食材[1]。指南还建议记录运动时间。", False),
+        ("指南建议记录食材。\n[1]后文", False),
+        ("指南建议记录食材。详情见[1]。", False),
+        ("指南建议记录食材。[1](url)", False),
+        ("指南建议记录食材。`[1]`", False),
+        ("指南建议记录食材。<!-- [1] -->", False),
+        ("指南建议记录食材。[2]", False),
+        ("指南建议记录食材。[99]", False),
+        ("未核实指南依据。记录运动时间[2]。", True),
+    ],
+)
+def test_after_period_citations_belong_only_to_the_preceding_sentence(text, supported):
+    refs = [{**REFS[0], "type": "clinical_guideline"}, REFS[1]]
+    assert _claims_unverified_guideline(text, refs) is not supported
+
+
+async def test_verified_after_period_guide_can_be_kept_without_another_call():
+    text = "指南建议选菜时记录食材名称。[1]记录每次运动的时间。[2]"
+    client = reviewer({"decision": "keep"})
+    refs = [{**REFS[0], "type": "clinical_guideline"}, REFS[1]]
+    assert await review_answer(client, STATE, "complex", text, refs, {}) == (text, True)
+    client.with_reasoning_effort.return_value.chat_with_tools.assert_awaited_once()
 
 
 async def test_general_points_survive_with_source_limit():
