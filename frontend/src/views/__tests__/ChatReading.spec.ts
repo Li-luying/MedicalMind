@@ -268,3 +268,68 @@ describe('问答的阅读和追问', () => {
     expect(chat.answerStyle).toBe('detailed')
   })
 })
+
+describe('多屏回答的阅读位置', () => {
+  function simulateViewport(el: HTMLElement) {
+    let top = 600
+    Object.defineProperties(el, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: {
+        configurable: true,
+        get: () => top,
+        set: (value: number) => {
+          top = Math.max(0, Math.min(value, el.scrollHeight - el.clientHeight))
+        },
+      },
+    })
+  }
+
+  it('用户上滑后保留阅读位置和未发送草稿，可一键回到底部', async () => {
+    const { view, emit } = await setup()
+    await view.get('[aria-label="示例问题"] button').trigger('click')
+    emit('start', { session_id: 'scroll-test' })
+    await flushPromises()
+    const list = view.get<HTMLElement>('[aria-label="对话记录"]')
+    const el = list.element
+    simulateViewport(el)
+    el.scrollTop = 135
+    await list.trigger('scroll')
+    expect(view.text()).toContain('回到底部')
+    await view.get('textarea').setValue('先写下的追问')
+    emit('agent_content_delta', { data: { token: '首句' } })
+    await flushPromises()
+    expect(el.scrollTop).toBe(135)
+    emit('done', { answer: '首句和后续内容', citations: [] })
+    await flushPromises()
+    expect(el.scrollTop).toBe(135)
+    const latest = view.findAll('button').find((btn) => btn.text() === '查看新内容')!
+    await latest.trigger('click')
+    await flushPromises()
+    expect(el.scrollTop).toBe(600)
+    expect(view.text()).not.toContain('查看新内容')
+    expect(view.get('textarea').element.value).toBe('先写下的追问')
+    view.unmount()
+  })
+
+  it('一次性到达的长回复从头开始阅读，清空会话后按钮消失', async () => {
+    const { view, chat, emit } = await setup()
+    await view.get('[aria-label="示例问题"] button').trigger('click')
+    emit('start', { session_id: 'checked' })
+    emit('thinking_progress', { stage: 'verify' })
+    await flushPromises()
+    const el = view.get<HTMLElement>('[aria-label="对话记录"]').element
+    simulateViewport(el)
+    const answer = view.get<HTMLElement>('[data-latest-reply]').element
+    Object.defineProperty(answer, 'offsetHeight', { configurable: true, value: 700 })
+    vi.spyOn(answer, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -300, 360, 700))
+    emit('done', { answer: '请先读开头。'.repeat(80), citations: [] })
+    await flushPromises()
+    expect(el.scrollTop).toBe(300)
+    expect(view.text()).toContain('回到底部')
+    chat.clearChat()
+    await flushPromises()
+    expect(view.text()).not.toContain('回到底部')
+    view.unmount()
+  })
+})

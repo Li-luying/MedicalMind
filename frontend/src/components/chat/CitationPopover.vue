@@ -1,12 +1,21 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import type { Citation } from '../../types'
+import OriginalSourceLink from './OriginalSourceLink.vue'
+import { originalSource } from '../../utils/citationDisplay'
 
 const props = defineProps<{
   citations: Citation[]
   refNumbers: number[]
   anchorEl: HTMLElement | null
 }>()
+
+const labels = new Map([
+  ['clinical_guideline', '临床指南'],
+  ['disease_classification', '疾病分类'],
+  ['lifestyle', '健康科普'],
+  ['general', '医学知识'],
+])
 
 const emit = defineEmits<{
   close: []
@@ -132,12 +141,13 @@ defineExpose({ popoverRef })
         >
           {{ cite.content || cite.snippet || cite.filename }}
         </div>
-        <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-400">
-          <span v-if="cite.source">来源：{{ cite.source }}</span>
-          <span v-if="cite.disease">疾病：{{ cite.disease }}</span>
-          <span v-if="cite.type">类型：{{ cite.type }}</span>
-          <span v-if="cite.filename" class="truncate max-w-[200px]">文件：{{ cite.filename }}</span>
+        <div class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
+          <span v-if="cite.disease">主题为{{ cite.disease }}</span>
+          <span v-if="originalSource(cite)">用药资料</span>
+          <span v-else-if="cite.type">{{ labels.get(cite.type) || cite.type }}</span>
+          <span v-if="cite.filename && cite.source" class="break-all">{{ cite.source }}</span>
         </div>
+        <OriginalSourceLink :citation="cite" />
       </div>
     </div>
   </Teleport>

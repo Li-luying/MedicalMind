@@ -58,7 +58,7 @@ watch([expanded, () => steps.value.length], async () => {
     class="flex min-h-9 items-center gap-2 text-sm font-medium text-blue-700"
   >
     <span class="size-2 rounded-full bg-current motion-safe:animate-pulse" />
-    正在发送…
+    {{ seconds >= 8 ? '连接较慢，正在等待服务器响应…' : '正在发送…' }}
   </div>
   <p
     v-else-if="message.verifying && message.content"
@@ -125,6 +125,13 @@ watch([expanded, () => steps.value.length], async () => {
         {{ step }}
       </li>
     </ol>
+    <p
+      v-if="active && (message.verifying || seconds >= 8)"
+      role="status"
+      class="mt-1 text-xs leading-5 text-slate-600"
+    >
+      {{ message.verifying ? '核对完成后将一次显示回答。' : '仍在生成，可以先写下追问。' }}
+    </p>
   </div>
 </template>
 

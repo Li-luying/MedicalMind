@@ -8,6 +8,8 @@ import ThinkingBlockItem from './ThinkingBlock.vue'
 import ThinkingProgress from './ThinkingProgress.vue'
 import QuestionnaireCard from './QuestionnaireCard.vue'
 import CitationPopover from './CitationPopover.vue'
+import OriginalSourceLink from './OriginalSourceLink.vue'
+import { withoutDuplicateReferences } from '../../utils/citationDisplay'
 import SuggestionChips from './SuggestionChips.vue'
 import { getFeedback, submitFeedback, type FeedbackRating } from '../../api/evolution'
 
@@ -55,10 +57,8 @@ const followups = computed(() => {
 const renderedContent = computed(() => {
   if (!props.message.content) return ''
   // 流式草稿每帧会替换 HTML，终态与真实来源核对后才允许打开引用。
-  return render(
-    props.message.content,
-    props.message.isStreaming || props.message.interrupted ? undefined : sourceIds.value,
-  )
+  if (props.message.isStreaming || props.message.interrupted) return render(props.message.content)
+  return render(withoutDuplicateReferences(props.message.content, sources.value), sourceIds.value)
 })
 
 const isUser = computed(() => props.message.role === 'user')
@@ -664,6 +664,7 @@ watch(
                   <p class="mt-1 whitespace-pre-wrap text-xs leading-5">
                     {{ item.snippet || item.content }}
                   </p>
+                  <OriginalSourceLink :citation="item" />
                 </li>
               </ol>
             </details>

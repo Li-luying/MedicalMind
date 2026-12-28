@@ -20,8 +20,7 @@ const examples = [
 ]
 
 function retryAnswer() {
-  atBottom = true
-  scrollToBottom()
+  followLatest()
   void chatStore.retryLast()
 }
 const previewUrl = ref('')
@@ -32,18 +31,39 @@ async function previewImage(url: string) {
   preview.value?.showModal()
 }
 let viewportObserver: ResizeObserver | undefined
-let atBottom = true
+const atBottom = ref(true)
+const hasNewContent = ref(false)
 
 function trackScroll() {
   const el = messagesContainer.value
-  if (el) atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 32
+  if (!el) return
+  atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 32
+  if (atBottom.value) hasNewContent.value = false
 }
 
-function scrollToBottom() {
+function followLatest() {
+  atBottom.value = true
+  hasNewContent.value = false
+  scrollToBottom()
+}
+
+function jumpToLatest() {
+  followLatest()
+  messagesContainer.value?.focus({ preventScroll: true })
+}
+
+function scrollToBottom(startOfReply = false) {
   nextTick(() => {
-    if (messagesContainer.value) {
-      messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
+    const el = messagesContainer.value
+    if (!el || !atBottom.value) return
+    // 复核后的整段回答或长问卷可能一次超过一屏，保留开头和风险提示。
+    const reply = startOfReply && el.querySelector<HTMLElement>('[data-latest-reply]')
+    if (reply && el.clientHeight && reply.offsetHeight > el.clientHeight + 32) {
+      el.scrollTop += reply.getBoundingClientRect().top - el.getBoundingClientRect().top
+      trackScroll()
+      return
     }
+    el.scrollTop = el.scrollHeight
   })
 }
 
@@ -66,34 +86,37 @@ function openTriage(symptom = '') {
   })
 }
 
-watch(
-  () => chatStore.messages.length,
-  () => {
-    atBottom = true
-    scrollToBottom()
-  },
-)
+watch(() => chatStore.messages.length, followLatest)
 watch(
   [
     () => chatStore.messages.at(-1)?.content,
     () => chatStore.messages.at(-1)?.thinkingSteps?.length,
     () => chatStore.messages.at(-1)?.warnings?.length,
     () => chatStore.messages.at(-1)?.interrupted,
+    () => chatStore.messages.at(-1)?.isStreaming,
   ],
-  () => {
-    if (atBottom) scrollToBottom()
+  ([content], [previous]) => {
+    const message = chatStore.messages.at(-1)
+    if (!atBottom.value) {
+      if (content && content !== previous) hasNewContent.value = true
+      return
+    }
+    scrollToBottom(!!content && !previous && !message?.fromHistory && message?.role === 'assistant')
   },
 )
 watch(
   () => chatStore.messages.at(-1)?.questionnaire?.questionnaire_id,
   (id) => {
-    if (id && atBottom) scrollToBottom()
+    if (!id) return
+    if (atBottom.value) scrollToBottom(true)
+    else hasNewContent.value = true
   },
 )
 // 清空和切换会话会替换消息数组，流式更新只修改当前数组。
 watch(
   () => chatStore.messages,
   () => {
+    followLatest()
     preview.value?.close()
     composer.value?.reset()
     triageSuggestion.value = ''
@@ -104,7 +127,8 @@ onMounted(() => {
   // 键盘和输入区高度变化时，只跟随原本就在末尾的对话。
   if (messagesContainer.value && typeof ResizeObserver !== 'undefined') {
     viewportObserver = new ResizeObserver(() => {
-      if (atBottom && chatStore.messages.length) scrollToBottom()
+      if (atBottom.value && chatStore.messages.length) scrollToBottom()
+      else trackScroll()
     })
     viewportObserver.observe(messagesContainer.value)
   }
@@ -141,6 +165,9 @@ watch(
     <!-- 消息列表 -->
     <div
       ref="messagesContainer"
+      tabindex="-1"
+      aria-label="对话记录"
+      role="region"
       class="flex-1 min-h-0 overflow-y-auto overscroll-contain wrap-anywhere"
       @scroll="trackScroll"
     >
@@ -225,6 +252,9 @@ watch(
         <ChatMessage
           v-for="(msg, index) in chatStore.messages"
           :key="msg.id"
+          :data-latest-reply="
+            msg.role === 'assistant' && index === chatStore.messages.length - 1 ? '' : undefined
+          "
           :message="msg"
           @preview-image="previewImage"
           @retry="retryAnswer"
@@ -264,6 +294,30 @@ watch(
           </button>
         </div>
       </div>
+    </div>
+
+    <div v-if="!atBottom && chatStore.messages.length" class="relative z-10 h-0 shrink-0">
+      <button
+        type="button"
+        class="absolute bottom-2 left-1/2 flex min-h-11 -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-blue-200 bg-white px-4 text-sm font-medium text-blue-800 shadow-md hover:bg-blue-50 focus-visible:outline-2"
+        @click="jumpToLatest"
+      >
+        <svg
+          aria-hidden="true"
+          class="size-4"
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+        >
+          <path
+            d="M10 3v13m-6-6 6 6 6-6"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        {{ hasNewContent ? '查看新内容' : '回到底部' }}
+      </button>
     </div>
 
     <!-- 输入框 -->

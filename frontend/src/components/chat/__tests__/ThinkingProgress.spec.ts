@@ -87,3 +87,20 @@ describe('用户可见的思考摘要', () => {
     expect(describeProgress()).toBeUndefined()
   })
 })
+
+it('长等待说明可以先写追问，复核后才展示正文，问卷和历史不显示等待提示', async () => {
+  vi.useFakeTimers()
+  const wrapper = mount(ThinkingProgress, { props: { message: assistant() } })
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  await vi.advanceTimersByTimeAsync(8200)
+  expect(wrapper.get('[role="status"]').text()).toContain('先写下追问')
+  await wrapper.setProps({ message: assistant({ verifying: true }) })
+  expect(wrapper.get('[role="status"]').text()).toContain('核对完成')
+  await wrapper.setProps({
+    message: assistant({ questionnaire: { questionnaire_id: 'form', questions: [] } }),
+  })
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  await wrapper.setProps({ message: assistant({ content: '正文', isStreaming: false }) })
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  wrapper.unmount()
+})
