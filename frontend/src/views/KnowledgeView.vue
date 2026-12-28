@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
+import { useAuthStore } from '../stores/auth'
+import RagStrategyPanel from '../components/knowledge/RagStrategyPanel.vue'
 import { useLatestRequest, requestMessage } from '../composables/useLatestRequest'
 import {
   searchKnowledge,
@@ -10,6 +12,8 @@ import {
   updateDocument,
 } from '../api/knowledge'
 import type { KnowledgeItem, DocumentSummary, ChunkDetail } from '../types'
+
+const auth = useAuthStore()
 
 // Tab 控制
 type TabKey = 'search' | 'documents' | 'upload'
@@ -285,6 +289,7 @@ const tabs = [
 <template>
   <div class="h-full min-w-0 overflow-y-auto break-words p-3 sm:p-6">
     <div class="max-w-5xl mx-auto">
+      <RagStrategyPanel v-if="auth.isAdmin" :key="auth.user?.user_id" />
       <!-- Tab 导航 -->
       <div class="flex gap-1 mb-6 border-b border-slate-200">
         <button

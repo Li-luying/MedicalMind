@@ -4,7 +4,7 @@ import threading
 import time
 from collections import defaultdict, deque
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
 
 from mediZJ.api.models.knowledge import (
     KnowledgeSearchRequest,
@@ -19,6 +19,7 @@ from mediZJ.api.models.knowledge import (
     ContinueChatRequest,
     ContinueChatResponse,
 )
+from mediZJ.api.services import rag_strategy
 from mediZJ.api.services.knowledge_service import (
     search_knowledge_for_user, get_knowledge_types,
     get_consumer_knowledge_categories,
@@ -88,6 +89,34 @@ async def get_types():
 async def get_categories():
     """Consumer-facing category list."""
     return KnowledgeTypesResponse(types=get_consumer_knowledge_categories())
+
+
+@router.get("/rag-strategy")
+def get_rag_strategy(
+    response: Response,
+    _admin: dict = Depends(require_admin),
+) -> rag_strategy.StrategySettings:
+    """读取管理员设置的检索策略。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return rag_strategy.StrategySettings(strategy=rag_strategy.get_strategy())
+    except rag_strategy.StrategyUnavailableError:
+        raise HTTPException(503, "检索策略读取失败，请检查配置或重新保存") from None
+
+
+@router.put("/rag-strategy")
+def update_rag_strategy(
+    request: rag_strategy.StrategySettings,
+    response: Response,
+    _admin: dict = Depends(require_admin),
+) -> rag_strategy.StrategySettings:
+    """保存本机服务使用的检索策略。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        rag_strategy.set_strategy(request.strategy)
+    except rag_strategy.StrategyUnavailableError:
+        raise HTTPException(503, "检索策略保存失败，请检查存储权限后重试") from None
+    return request
 
 
 @router.get("/documents", response_model=DocumentListResponse)

@@ -12,6 +12,7 @@ from loguru import logger
 
 from starlette.requests import Request as StarletteRequest
 
+from mediZJ.api.services import rag_strategy
 from mediZJ.swarm.swarm_coordinator import SwarmCoordinator, split_marker_stream
 from mediZJ.swarm.events import Event
 from mediZJ.swarm.intent_classifier import education_topic, is_plain_chat, try_rule_classify
@@ -228,6 +229,15 @@ async def chat_non_stream(request: ChatRequest) -> ChatResponse:
         ) from None
 
 
+async def _use_adaptive_rag() -> bool:
+    """只读服务端配置，在接收本轮时固定，不采信客户端 context。"""
+    try:
+        return await asyncio.to_thread(rag_strategy.get_strategy) == "adaptive"
+    except rag_strategy.StrategyUnavailableError:
+        logger.warning("无法读取管理员检索策略，本轮沿用经典检索")
+        return False
+
+
 def _resolve_effort(request: ChatRequest) -> Optional[ReasoningEffort]:
     """在创建本次会话的协调器前解析自动档。未指定档位的旧客户端沿用服务端配置。"""
     if request.reasoning_effort != "auto":
@@ -282,6 +292,7 @@ async def _prepare_context(request: ChatRequest, session_id: str) -> Dict[str, A
 
 async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> ChatResponse:
     """非流式问答（持锁后的实际处理）"""
+    adaptive_rag = await _use_adaptive_rag()
     manager = get_manager(session_id)
     trace_id = str(uuid.uuid4())
     runtime_context = await _prepare_context(request, session_id)
@@ -301,6 +312,7 @@ async def _chat_non_stream_locked(request: ChatRequest, session_id: str) -> Chat
         reasoning_effort=_resolve_effort(request),
         answer_style=request.answer_style,
         review_answers=True,
+        adaptive_rag=adaptive_rag,
         experience_reader=None if _preload_medical(request) else lambda: _read_experiences(request),
         user_id=request.user_id
     )
@@ -397,6 +409,7 @@ async def _chat_stream_impl(
     import time as _time
 
     stream_started_at = _time.monotonic()
+    adaptive_rag = await _use_adaptive_rag()
     # 澄清问卷挂起期间是用户填写时间，不属于系统延迟，累计后从指标中扣除
     clarify_wait_seconds = 0.0
     first_token_time_ms: Optional[float] = None
@@ -467,6 +480,7 @@ async def _chat_stream_impl(
         reasoning_effort=_resolve_effort(chat_req),
         answer_style=chat_req.answer_style,
         review_answers=True,
+        adaptive_rag=adaptive_rag,
         experience_reader=None if _preload_medical(chat_req) else lambda: _read_experiences(chat_req),
         user_id=chat_req.user_id
     )

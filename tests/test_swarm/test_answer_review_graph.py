@@ -9,6 +9,7 @@ import pytest
 
 from mediZJ.core.llm_client import LLMResponse
 from mediZJ.lgraph import supervisor_graph
+from mediZJ.lgraph.tool_registry import ToolRegistry
 from mediZJ.lgraph.worker import create_worker
 from mediZJ.swarm.events import EventType
 from mediZJ.swarm.intent_classifier import IntentResult
@@ -26,12 +27,13 @@ _SOURCES = [
 ]
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
 @pytest.mark.parametrize(("question", "reason"), [
     ("服用布洛芬有哪些注意事项", "medication"),
     ("高血压合并糖尿病，饮食和运动应该注意什么？", "complex"),
     ("怎样改善睡眠质量", ""),
 ])
-async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question, reason):
+async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question, reason, adaptive):
     swarm = reason == "complex"
     events = []
     history = []
@@ -76,6 +78,8 @@ async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question,
     )
 
     def build_subgraph(*, on_content_token, **kwargs):
+        assert ("evidence_status" in kwargs["worker"].channel_instructions) == adaptive
+
         async def invoke(state):
             # 如果上层错误地接通高风险草稿的流式通道，这里会立刻泄漏到正文。
             streamable[state["agent_id"]] = on_content_token is not None
@@ -93,7 +97,8 @@ async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question,
         return SimpleNamespace(ainvoke=invoke)
 
     monkeypatch.setattr(supervisor_graph, "build_agent_subgraph", build_subgraph)
-    graph = supervisor_graph.build_supervisor_graph(coordinator, tool_registry=None, event_callback=events.append)
+    registry = ToolRegistry(adaptive=True) if adaptive else None
+    graph = supervisor_graph.build_supervisor_graph(coordinator, tool_registry=registry, event_callback=events.append)
     started = datetime.now()
     state = await graph.ainvoke({"question": question, "session_id": "test"})
     result = SwarmCoordinator.compose_result(coordinator, question, state, started, "test")
@@ -111,6 +116,8 @@ async def test_stream_memory_and_sources_use_checked_body(monkeypatch, question,
     if swarm:
         client.chat.assert_awaited_once()
         prompt = client.chat.call_args.args[0][-1]["content"]
+        for i, ref in enumerate(_SOURCES, 1):
+            assert (f"[{i}] {ref['content']}" in prompt) == adaptive
         assert "分支草稿a[1]" in prompt and "分支草稿b[2]" in prompt
         coordinator._save_session_summary.assert_not_called()
     else:

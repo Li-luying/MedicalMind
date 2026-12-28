@@ -2,6 +2,7 @@
 Clinical Guideline Skill
 临床指南检索 Skill（自包含，无需依赖tools）
 """
+import asyncio
 from typing import Dict, Any
 from loguru import logger
 
@@ -34,10 +35,10 @@ async def clinical_guideline(query: str, max_results: int = 1) -> Dict[str, Any]
     logger.info(f"Searching clinical guidelines for: {query} (max_results={max_results})")
 
     # 使用知识库单例
-    kb = get_knowledge_base()
-
-    # 使用 Milvus 检索临床指南
-    results = kb.search(
+    # 编码与本地数据库访问会阻塞，移出事件循环以便并行问答和补检超时生效。
+    kb = await asyncio.to_thread(get_knowledge_base)
+    results = await asyncio.to_thread(
+        kb.search,
         query=f"{query} 临床指南 诊疗规范",
         top_k=max_results,  # 使用传入的 max_results 参数
         filter_type="clinical_guideline"
@@ -100,5 +101,4 @@ def format_guideline(content: str, metadata: Dict[str, Any], score: float = 0.0)
 
 
 def clinical_guideline_sync(query: str, max_results: int = 1) -> Dict[str, Any]:
-    import asyncio
     return asyncio.run(clinical_guideline(query, max_results))

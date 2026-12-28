@@ -24,6 +24,8 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send, interrupt
 from langgraph.checkpoint.memory import MemorySaver
 
+from mediZJ.core.prompt_loader import PromptLoader
+from mediZJ.knowledge.adaptive import add_source
 from mediZJ.lgraph.supervisor_state import SupervisorState, WorkerInput
 from mediZJ.lgraph.agent_subgraph import build_agent_subgraph
 from mediZJ.lgraph.tool_registry import ToolRegistry, prefetch_education
@@ -171,6 +173,7 @@ def build_supervisor_graph(
     temporary = isinstance(temporary_history, tuple)
 
     review_enabled = getattr(coordinator, "review_answers", False) is True and not temporary
+    adaptive = tool_registry.adaptive if isinstance(tool_registry, ToolRegistry) and not temporary else None
 
     async def finalize_body(state, answer, refs, usage, reason, agent_id):
         # 先复核，再产生可见正文、摘要与历史。用户不会先收到高风险草稿。
@@ -261,6 +264,8 @@ def build_supervisor_graph(
 
     async def _retrieve_memories(state: SupervisorState) -> dict:
         """节点: 检索短期记忆 + 长期记忆（位于 clarify 之前，供澄清判断参考）"""
+        if adaptive:
+            adaptive.question = state["question"]
         prepare = getattr(coordinator, "prepare_medical", None)
         if prepare:
             prepare()
@@ -686,6 +691,8 @@ def build_supervisor_graph(
         if review_enabled:
             # 此处已注入主会话上下文，子任务的中间草稿无需写入短期记忆。
             worker.short_term_memory = None
+        if adaptive:
+            worker.channel_instructions += "\n\n" + PromptLoader.render("swarm/adaptive_worker.j2", parallel=False)
         reason = review_reason(state) if review_enabled else ""
         if review_enabled and agent_id == "diagnostic_agent" and not reason:
             reason = "complex"
@@ -916,6 +923,9 @@ def build_supervisor_graph(
             # 此处已注入主会话上下文，子任务的中间草稿无需写入短期记忆。
             worker.short_term_memory = None
 
+        if adaptive:
+            adaptive.parallel = True
+            worker.channel_instructions += "\n\n" + PromptLoader.render("swarm/adaptive_worker.j2", parallel=True)
         subtask = state.get("subtask", {})
         sub_session_id = state.get("sub_session_id", "")
 
@@ -1068,8 +1078,14 @@ def build_supervisor_graph(
                 refs = contrib["result"].get("references", [])
                 for ref in refs:
                     doc_id = ref.get("doc_id", "")
-                    if doc_id and doc_id not in all_refs:
+                    if doc_id and adaptive:
+                        add_source(all_refs, ref)
+                    elif doc_id and doc_id not in all_refs:
                         all_refs[doc_id] = ref
+
+        if adaptive:
+            answers = [c["result"].get("answer", "") for group in contributions.values() for c in group]
+            evidence_status = await adaptive.complete_swarm(state["question"], all_refs, answers)
 
         # Step 2: 按原始 index 排序后重新编号
         sorted_refs = sorted(all_refs.values(), key=lambda r: r.get("index", 0))
@@ -1084,6 +1100,9 @@ def build_supervisor_graph(
         # 每个子任务的引用编号独立，同一 Worker 的不同子任务都可能从 [1] 开始。
         from mediZJ.swarm.shared_context import SharedContext
         shared_ctx = SharedContext(session_id=session_id)
+        if adaptive:
+            shared_ctx.data["evidence_status"] = evidence_status
+            shared_ctx.data["evidence"] = swarm_citations
         for agent_id, contribs in contributions.items():
             shared_ctx.agent_contributions[agent_id] = []
             from mediZJ.swarm.shared_context import Contribution

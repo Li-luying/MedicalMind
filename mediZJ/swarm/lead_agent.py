@@ -435,6 +435,8 @@ class LeadAgent:
             "swarm/synthesis.j2",
             question=question,
             contributions_text=contributions_text,
+            evidence_status=shared_context.data.get("evidence_status"),
+            evidence=shared_context.data.get("evidence", []),
             timeout_note=timeout_note,
             timeout_occurred=timeout_occurred,
         )

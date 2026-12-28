@@ -17,6 +17,7 @@ from loguru import logger
 
 from mediZJ.core.education_search import index_revision, public_query
 from mediZJ.core.skill_registry import SkillParameter
+from mediZJ.knowledge.adaptive import AdaptiveRetrieval
 
 
 @dataclass
@@ -93,7 +94,8 @@ class ToolRegistry:
         result = await registry.execute(tool_name, **args)
     """
 
-    def __init__(self):
+    def __init__(self, *, adaptive: bool = False):
+        self.adaptive = AdaptiveRetrieval() if adaptive else None
         # name -> VisibleTool
         self._tools: Dict[str, VisibleTool] = {}
         self._education: Optional[_EducationLookup] = None
@@ -258,10 +260,15 @@ class ToolRegistry:
         try:
             logger.debug(f"[ToolRegistry] executing: {tool_name}")
 
-            if inspect.iscoroutinefunction(tool.func):
-                result = await tool.func(**kwargs)
+            async def invoke(**params: Any) -> Dict[str, Any]:
+                if inspect.iscoroutinefunction(tool.func):
+                    return await tool.func(**params)
+                return await asyncio.to_thread(tool.func, **params)
+
+            if self.adaptive and tool_name in ("search_knowledge", "clinical_guideline"):
+                result = await self.adaptive.search(tool_name, invoke, kwargs)
             else:
-                result = await asyncio.to_thread(tool.func, **kwargs)
+                result = await invoke(**kwargs)
 
             logger.debug(f"[ToolRegistry] {tool_name} completed")
             return result

@@ -8,6 +8,7 @@ from typing import Any
 
 # asyncio.to_thread 会传递 ContextVar，普通工具、知识中心和评测均不设此值。
 public_query: ContextVar[str | None] = ContextVar("public_education_query", default=None)
+supplemental_search: ContextVar[bool] = ContextVar("supplemental_search", default=False)
 _revision = object()
 
 

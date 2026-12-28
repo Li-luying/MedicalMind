@@ -172,6 +172,7 @@ class SwarmCoordinator:
         reasoning_effort: Optional[ReasoningEffort] = None,
         answer_style: str = "auto",
         review_answers: bool = False,
+        adaptive_rag: bool = False,
         experience_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         temporary_history: Optional[tuple[dict[str, str], ...]] = None,
     ):
@@ -206,7 +207,9 @@ class SwarmCoordinator:
         self.intent_classifier = IntentClassifier(llm_client=self.llm_client)
         self.intent_classifier.answer_instructions = self.answer_instructions
         self._workers: Dict[str, Worker] = {}
-        self._tool_registry: Optional["ToolRegistry"] = ToolRegistry() if _LANGGRAPH_AVAILABLE else None
+        self._tool_registry: Optional["ToolRegistry"] = (
+            ToolRegistry(adaptive=adaptive_rag and temporary_history is None) if _LANGGRAPH_AVAILABLE else None
+        )
         if not defer_medical:
             self.prepare_medical()
 

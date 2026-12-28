@@ -27,7 +27,7 @@ from pymilvus import (
     AnnSearchRequest, RRFRanker,
     Function, FunctionType,
 )
-from mediZJ.core.education_search import EducationSearchCache, index_revision, invalidate_index, public_query
+from mediZJ.core.education_search import EducationSearchCache, index_revision, invalidate_index, public_query, supplemental_search
 from mediZJ.knowledge.entity_index import MedicalEntityIndex
 from mediZJ.knowledge.passage_relevance import ENTITY_BONUS, RRF_K, verify_passages
 from mediZJ.memory.embedding import load_embedding_model
@@ -76,8 +76,13 @@ def _serialized(func):
     """串行化 Milvus 客户端调用（pymilvus 对本地文件型客户端无线程安全保证）"""
     @wraps(func)
     def wrapper(self, *args, **kwargs):
-        with self._client_lock:
+        # 补检属于可选工作，不能和主请求一起排队等待同一个本地客户端。
+        if not self._client_lock.acquire(blocking=not supplemental_search.get()):
+            raise TimeoutError("知识库忙，跳过补充检索")
+        try:
             return func(self, *args, **kwargs)
+        finally:
+            self._client_lock.release()
     return wrapper
 
 
