@@ -47,6 +47,8 @@ _PUBLIC_SKILLS = frozenset({
     "search-knowledge", "analyze-symptoms", "assess-risk",
     "clinical-guideline", "disease-code", "recommend-lifestyle",
 })
+# 网页保留会话记忆，网页和论文抓取不进入对话工具目录。
+_CHAT_SKILLS = _PUBLIC_SKILLS | {"search-history", "search-similar-cases"}
 
 
 async def shutdown_memory_saves(grace_seconds: float = 5.0) -> None:
@@ -240,6 +242,8 @@ class SwarmCoordinator:
         # 注意：LeadAgent 不继承 Worker，没有 short_term_memory 属性，不需要注入
         personal_text = self.personal_profile.to_text()
         for worker in self._workers.values():
+            if self.review_answers:
+                worker.allowed_skills = _CHAT_SKILLS
             worker.channel_instructions += self.answer_instructions
             worker.short_term_memory = self.short_term_memory
             if personal_text != "暂无":
@@ -269,6 +273,8 @@ class SwarmCoordinator:
         discovered = discover_skills(project_root)
         if self.temporary_history is not None:
             discovered = [skill for skill in discovered if skill["name"] in _PUBLIC_SKILLS]
+        elif self.review_answers:
+            discovered = [skill for skill in discovered if skill["name"] in _CHAT_SKILLS]
         if not discovered:
             logger.warning("未发现任何 Skill，LangGraph 模式将只有基础工具")
 
