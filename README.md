@@ -9,9 +9,12 @@ MedicalMind 是一个支持多轮追问的中文健康助手。用户可以咨�
 > 本项目用于学习与研究，不能替代专业诊疗。体验时请使用虚构或脱敏信息。模型服务和启用的第三方记忆服务可能处理请求内容。
 
 <details>
-<summary>查看健康咨询界面</summary>
+<summary>查看桌面端和手机端界面</summary>
 
-![MedicalMind 健康咨询界面](mediZJ/assets/image.png)
+<p>
+  <img src="docs/assets/chat-desktop.png" width="72%" alt="桌面端健康咨询首页，包含示例问题、分诊和回答偏好">
+  <img src="docs/assets/chat-mobile.png" width="25%" alt="手机端健康咨询首页，输入框位于底部导航上方">
+</p>
 
 </details>
 
@@ -39,7 +42,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-图片识别可另配 `VISION_*`，跨会话召回可选配 `MEM0_API_KEY`。请勿提交 `.env`。
+图片识别可另配 `VISION_*`，跨会话召回可选配 `MEM0_API_KEY`。请勿提交 `.env`。升级已有知识库时，请[增量导入两份用药资料](docs/rag_introduction.md#已有索引补充用药资料)。
 
 打开 [本地网页](http://localhost:5173)。用 `member` 试问「怎样改善睡眠质量」，点击回答中的引用编号查看依据。用 `operator` 打开[管理端](http://localhost:5173/o/dashboard)，可查看调用链、切换检索策略或运行评测。
 
@@ -82,6 +85,8 @@ npm run lint && npm test && npm run build
 - **响应速度**　网页默认低档推理。低档和自动档仅对独立寒暄及白名单内的低风险科普关闭推理。用户可以手选推理强度和回答篇幅。
 - **检索依据**　经典策略用 BM25 和向量检索召回，经过 RRF 融合和医学实体加权。自适应策略还会核对证据覆盖，必要时补查一次。管理员可在「知识库运营」切换。
 - **多轮记忆**　Redis 保存近期对话并增量压缩较早内容，SQLite 保存历史和个人档案。可选接入 Mem0 召回跨会话信息。
+
+[小样本响应测试](docs/chat-latency.md#简洁回答与用药引用复测)中，默认经典检索下，睡眠和饮食两个示例首次出现正文的中位时间分别为 1.89 秒、2.27 秒。布洛芬问题先复核再显示，中位时间为 9.39 秒。每题仅测三次，未计入浏览器和公网传输。
 
 ## 离线评测
 
