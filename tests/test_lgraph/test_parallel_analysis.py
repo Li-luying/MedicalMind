@@ -272,3 +272,29 @@ def test_personal_treatment_and_history_never_use_direct_note_review(extra):
     state = {"intent": "medical", "question": "饮食有哪些一般原则？"}
     assert general_lifestyle_request(state)
     assert not general_lifestyle_request({**state, **extra})
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"question": "我有高血压合并糖尿病，有哪些风险？请结合指南说说日常怎么管理"},
+        {"question": "高血压合并糖尿病，有哪些风险？请结合指南详细说说日常怎么管理"},
+        {"question": "高血压合并糖尿病，有哪些用药风险？请结合指南说说日常怎么管理"},
+        {"question": "高血压合并糖尿病，有哪些风险？日常怎么管理"},
+        {"question": "高血压合并糖尿病，请结合指南说说日常怎么管理"},
+        {"clarify_complete": False},
+        {"personal_profile": "已确认信息"},
+        {"recent_history": [{"role": "user", "content": "上一轮"}]},
+        {"clarify_round": 1},
+    ],
+)
+def test_direct_comorbidity_review_requires_general_question_and_complete_routing(extra):
+    from mediZJ.lgraph.decompose_rules import general_lifestyle_request
+
+    state = {
+        "intent": "medical",
+        "clarify_complete": True,
+        "question": "高血压合并糖尿病，有哪些风险？请结合指南说说日常怎么管理",
+    }
+    assert general_lifestyle_request(state)
+    assert not general_lifestyle_request({**state, **extra})

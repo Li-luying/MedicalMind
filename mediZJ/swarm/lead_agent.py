@@ -499,7 +499,13 @@ class LeadAgent:
                 )
                 response_text = response.content or ""
             elif review_required:
-                response_text = await self.llm_client.chat(messages, temperature=0.2, require_complete=True)
+                options = {}
+                if shared_context.data.get("compact_synthesis"):
+                    # 专科已经分析，保留近轮背景，只生成待复核的短草稿。
+                    options = {"reasoning_effort": "none", "max_tokens": 1024}
+                response_text = await self.llm_client.chat(
+                    messages, temperature=0.2, require_complete=True, **options,
+                )
             else:
                 response_text = await self.llm_client.chat(messages)
 

@@ -40,7 +40,7 @@ from mediZJ.swarm.turn_policy import (
     urgent_input,
 )
 from mediZJ.swarm.citations import normalize_citations
-from mediZJ.swarm.answer_review import review_answer
+from mediZJ.swarm.answer_review import review_answer, screen_evidence
 from mediZJ.lgraph.decompose_rules import (
     confirmed_consultation, first_turn_education, general_lifestyle_request, public_evidence_question,
     required_parallel_tasks, try_rule_decompose,
@@ -1259,22 +1259,26 @@ def build_supervisor_graph(
             part.result["answer"].strip() for part in shared_ctx.get_contributions()
             if part.result.get("answer") and part.result["answer"].strip()
         ]
-        # 每个角色已按用户选定的档位完成独立分析。明确只问一般原则时，复核员可以直接合并。
-        review_notes_directly = (
+        # 用完整的专科笔记压缩撰稿。独立问题可由复核员直接整合。
+        compact_notes = (
             short_budget and reason == "complex" and not evidence_only and not timeout_occurred
             and compact_allowed(lead_agent.answer_instructions) and not shared_ctx.data.get("incomplete")
             and evidence_status in (None, "retrieved") and bool(swarm_citations)
             and len(notes) == len(state.get("subtasks", [])) >= 2
             and all(len(note) <= 800 for note in notes)
-            and general_lifestyle_request(state)
+            and not recent_urgent_history(state)
+            and general_lifestyle_request({**state, "recent_history": []})
         )
-        if review_notes_directly and not adaptive:
+        if compact_notes and not adaptive:
             # 经典策略只本地检查明显的分歧，不启动额外检索。
             conflict = await asyncio.to_thread(
                 plan_followup, state["question"], [*swarm_citations, *({"content": n} for n in notes)],
             )
             if conflict and conflict[0] == "conflict":
-                review_notes_directly = False
+                compact_notes = False
+        review_notes_directly = compact_notes and not state.get("recent_history")
+        if compact_notes and not review_notes_directly:
+            shared_ctx.data["compact_synthesis"] = True
         # 无原文的指南查询不能让模型编造依据。超时也不发送半截草稿。
         local_draft = ""
         if (symptom_plan and short_budget and compact_allowed(lead_agent.answer_instructions)
@@ -1326,6 +1330,11 @@ def build_supervisor_graph(
             parse_followups,
         )
         final_answer, followups = parse_followups(final_answer)
+        if shared_ctx.data.get("compact_synthesis") and final_answer:
+            _, citation_mismatch = screen_evidence(final_answer, swarm_citations)
+            if citation_mismatch:
+                # 保留已统一编号的笔记，让一次复核基于原材料重写。
+                final_answer, followups = "", []
         merge_notes = review_enabled and not evidence_only and not final_answer.strip() and bool(notes)
         if merge_notes:
             # 复核只能另行给出完整修订，不能把内部笔记直接作为答复。

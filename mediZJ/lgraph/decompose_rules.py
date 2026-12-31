@@ -88,14 +88,18 @@ def general_lifestyle_request(state: Mapping[str, Any]) -> bool:
     question = (state.get("question") or "").strip()
     if not re.fullmatch(r"[一-鿿，。？、；,?！! ]{6,120}", question):
         return False
-    if not re.search(r"一般原则|通用原则|一般人群|普通人群|一般成年|健康成年|普通成年|通用做法", question):
+    neutral = re.sub(r"^(?:请问|我想知道|我想了解)|(?:教|告诉|帮)我", "", question)
+    if (re.search(r"多少|数值|个案|某人|患者自述|血压值|血糖值|几次|几分钟|多久|多长|目标值|详细|展开|逐条", neutral)
+            or _PERSONAL_OR_RISK.search(re.sub(r"合并|风险|比较|对比|区别", "", neutral))):
         return False
-    # 仅可省掉重复撰稿。问合并病的一般生活方式仍由各专业角色先独立判断风险。
-    return bool(
-        _DAILY_REQUEST.search(question)
-        and not re.search(r"多少|数值|个案|某人|患者自述|血压值|血糖值|几次|几分钟|多久|多长|目标值", question)
-        and not _PERSONAL_OR_RISK.search(re.sub(r"合并|风险|比较|对比|区别", "", question))
-    )
+    if _DAILY_REQUEST.search(question) and re.search(
+        r"一般原则|通用原则|一般人群|普通人群|一般成年|健康成年|普通成年|通用做法", question
+    ):
+        return True
+    # 无个人背景的共病日常管理，只在规则已明确三项分工时复用完整笔记。
+    return bool(re.search(r"日常(?:怎么|如何|怎样)?管理", question)
+                and _EVIDENCE_REQUEST.search(question)
+                and len(required_parallel_tasks(state) or ()) == 3)
 
 
 def confirmed_consultation(state: Mapping[str, Any], reply: Optional[str]) -> bool:

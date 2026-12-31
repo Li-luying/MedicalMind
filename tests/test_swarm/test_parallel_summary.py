@@ -16,6 +16,7 @@ from mediZJ.swarm.lead_agent import LeadAgent
 from mediZJ.swarm.swarm_coordinator import SwarmCoordinator
 
 QUESTION = "合并多种慢性病，怎么安排运动？需要了解风险和指南依据。"
+MANAGEMENT_QUESTION = "高血压合并糖尿病，有哪些风险？请结合指南说说日常怎么管理"
 REVIEWED = "核实后的回复。"
 
 
@@ -28,6 +29,10 @@ REVIEWED = "核实后的回复。"
         "partial",
         "all_failed",
         "direct",
+        "general_management",
+        "management_with_history",
+        "management_with_invalid_draft_citation",
+        "management_after_urgent_history",
         "conflict",
         "high",
     ],
@@ -56,28 +61,36 @@ async def test_summary_requires_complete_material_and_checked_body(monkeypatch, 
         client.chat.side_effect = slow
     elif mode == "upstream":
         client.chat.side_effect = RuntimeError("private error")
+    elif mode == "management_with_invalid_draft_citation":
+        client.chat.return_value = "出处错配的草稿[99]"
 
     lead = LeadAgent(llm_client=client)
     lead.assess_and_decompose = AsyncMock(
         side_effect=AssertionError("已明确三项必要分工")
     )
     lead.answer_instructions = "用户选择详细解释"
-    general = mode in ("direct", "conflict", "high")
+    management = mode in (
+        "general_management", "management_with_history", "management_with_invalid_draft_citation",
+        "management_after_urgent_history",
+    )
+    compact_draft = mode in ("management_with_history", "management_with_invalid_draft_citation")
+    general = management or mode in ("direct", "conflict", "high")
     if general:
         lead.answer_instructions = ""
     if mode == "conflict":
         monkeypatch.setattr(sg, "plan_followup", lambda *_: ("conflict", ""))
     if mode == "high":
         client.reasoning_effort = "high"
+    recent = [] if general else [{"role": "user", "content": "上一轮已确认当事人"}]
+    if compact_draft:
+        recent = [{"role": "user", "content": "日常饮食怎么搭配"}]
+    elif mode == "management_after_urgent_history":
+        recent = [{"role": "user", "content": "我刚刚突然胸痛"}]
     memory = SimpleNamespace(
         storage_type="redis",
         add_message=AsyncMock(),
         clear_session=Mock(),
-        get_recent_messages=AsyncMock(
-            return_value=[]
-            if general
-            else [{"role": "user", "content": "上一轮已确认当事人"}]
-        ),
+        get_recent_messages=AsyncMock(return_value=recent),
     )
     workers = {
         role: create_worker(role, client)
@@ -134,6 +147,8 @@ async def test_summary_requires_complete_material_and_checked_body(monkeypatch, 
         coordinator, tool_registry=None, event_callback=events.append
     )
     question = QUESTION + "只问一般原则。" if general else QUESTION
+    if management:
+        question = MANAGEMENT_QUESTION
     result = await graph.ainvoke({"question": question, "session_id": "test"})
     assert visited == set(workers)
     assert all(
@@ -145,12 +160,13 @@ async def test_summary_requires_complete_material_and_checked_body(monkeypatch, 
         assert "未能完成" in result["final_answer"]
         client.chat.assert_not_awaited()
         verifier.assert_not_awaited()
-    elif mode == "direct":
+    elif mode in ("direct", "general_management"):
         client.chat.assert_not_awaited()
         verifier.assert_awaited_once()
         payload = verifier.call_args.kwargs["messages"]
         assert "分项笔记" in payload[0]["content"]
         assert payload[-1]["content"].count("已完成的笔记") == 3
+        assert json.loads(payload[-1]["content"])["sources"][0]["content"] == "仅作测试"
         assert result["final_answer"] == REVIEWED and not result["timeout_occurred"]
     else:
         assert result["final_answer"] == REVIEWED
@@ -158,16 +174,26 @@ async def test_summary_requires_complete_material_and_checked_body(monkeypatch, 
         messages = client.chat.call_args.args[0]
         if not general:
             assert "详细解释" in messages[0]["content"]
-            assert "上一轮已确认当事人" in messages[-1]["content"]
+        if recent:
+            assert recent[0]["content"] in messages[-1]["content"]
         assert "未完成的草稿" not in messages[-1]["content"]
-        assert client.chat.call_args.kwargs["require_complete"]
+        options = client.chat.call_args.kwargs
+        assert options["require_complete"]
+        if compact_draft:
+            assert options["reasoning_effort"] == "none" and options["max_tokens"] == 1024
+            assert client.reasoning_effort == "low"
+        else:
+            assert "reasoning_effort" not in options and "max_tokens" not in options
         assert ("部分分析未完成" in messages[-1]["content"]) == (mode == "partial")
         verifier.assert_awaited_once()
         payload = verifier.call_args.kwargs["messages"]
         assert ("分项笔记" in payload[0]["content"]) == (
-            mode in ("deadline", "upstream")
+            mode in ("deadline", "upstream", "management_with_invalid_draft_citation")
         )
         assert "private error" not in repr(payload)
+        if mode == "management_with_invalid_draft_citation":
+            assert "出处错配的草稿" not in payload[-1]["content"]
+            assert payload[-1]["content"].count("已完成的笔记") == 3
         assert result["timeout_occurred"] is (mode == "deadline")
     assert all(e.data.get("answer_preview", "") == "" for e in events)
     assert (
